@@ -535,22 +535,39 @@ HOSPITAL_CMO_HD_INDEX = {
 DEFAULT_GANACHE_MNEMONIC = "myth like bonus scare over problem client lizard pioneer submit female collect"
 
 
+def get_shc_env() -> str:
+    return (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower()
+
+
 def ensure_hospital_eth_keys(certs_dir: str = CERTS_DIR) -> Dict[str, Dict[str, Dict[str, str]]]:
     """
-    Derives unique Ethereum keys for each hospital node (HD 1..4) and each CMO signer (HD 5..8)
-    matching `ganache --wallet.deterministic` (or GANACHE_MNEMONIC env var).
-    Writes ONLY inside gitignored fl_core/certs/hospital_eth_keys.json.
+    Loads explicitly provisioned hospital Ethereum keys from `hospital_eth_keys.json` (never overwrites).
+    In production/staging (or when `ALLOW_DEV_MNEMONIC=1` is NOT explicitly set in development),
+    missing keys FAIL CLOSED instead of deriving predictable keys from the public Ganache mnemonic.
+    Private keys and mnemonics are NEVER logged.
     """
     from eth_account import Account
-    Account.enable_unaudited_hdwallet_features()
 
     os.makedirs(certs_dir, exist_ok=True)
     key_file = os.path.join(certs_dir, "hospital_eth_keys.json")
-    mnemonic = os.environ.get("GANACHE_MNEMONIC", DEFAULT_GANACHE_MNEMONIC).strip()
     if os.path.isfile(key_file) and os.path.getsize(key_file) > 0:
         with open(key_file, "r", encoding="utf-8") as f:
             return json.load(f)
 
+    env = get_shc_env()
+    allow_dev_mnemonic = (
+        env in ("development", "dev", "local")
+        and os.environ.get("ALLOW_DEV_MNEMONIC", "0") == "1"
+    )
+    if not allow_dev_mnemonic:
+        raise RuntimeError(
+            f"Hospital Ethereum keys missing at '{key_file}' and predictable dev mnemonic fallback is "
+            f"DISABLED (SHC_ENV={env}). Provision explicit institutional keys or set "
+            "SHC_ENV=development and ALLOW_DEV_MNEMONIC=1 strictly for local development."
+        )
+
+    Account.enable_unaudited_hdwallet_features()
+    mnemonic = os.environ.get("GANACHE_MNEMONIC", DEFAULT_GANACHE_MNEMONIC).strip()
     nodes: Dict[str, Dict[str, str]] = {}
     cmos: Dict[str, Dict[str, str]] = {}
     for hid, idx in HOSPITAL_NODE_HD_INDEX.items():

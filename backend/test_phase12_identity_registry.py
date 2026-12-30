@@ -29,7 +29,7 @@ from run_flower_network import discover_hospitals_for_round
 
 
 class _OfflineLedger:
-    def register_hospital_on_chain(self, hospital_id: str, hospital_name: str, hospital_hash: str):
+    def register_hospital_on_chain(self, hospital_id: str, hospital_name: str, hospital_hash: str, node_address=None):
         return {"success": True, "tx_hash": "0xLOCAL_FALLBACK_TX", "on_chain": False}
 
 

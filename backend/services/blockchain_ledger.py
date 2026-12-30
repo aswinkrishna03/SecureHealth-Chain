@@ -24,6 +24,52 @@ except ImportError:
 GANACHE_RPC_URL = os.getenv("GANACHE_URL", "http://127.0.0.1:7545")
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DEPLOYED_CONTRACT_PATH = os.path.join(PROJECT_ROOT, "blockchain", "build", "deployed_contract.json")
+CANONICAL_ABI_PATH = os.path.join(PROJECT_ROOT, "blockchain", "build", "SecureHealthRegistry.abi")
+
+REQUIRED_CONTRACT_FUNCTIONS = (
+    "registerHospitalWithNode",
+    "registerDoctorWithSigner",
+    "submitVerifiedModelUpdateSigned",
+    "getHospitalNodeAddress",
+    "getDoctorSignerAddress",
+    "getGlobalModelHash",
+    "verifyHospitalAndDoctorModel",
+    "publishGlobalModel",
+)
+
+
+def is_loopback_rpc_url(url: str) -> bool:
+    """Returns True strictly for localhost/loopback RPC URLs (never external hosts)."""
+    from urllib.parse import urlparse
+    host = (urlparse(str(url or "")).hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def create_web3_provider(rpc_url: str):
+    """
+    Creates a Web3 HTTPProvider. Bypasses HTTP_PROXY/HTTPS_PROXY ONLY for loopback RPC URLs
+    so external endpoints preserve standard proxy handling.
+    """
+    if is_loopback_rpc_url(rpc_url):
+        import requests
+        sess = requests.Session()
+        sess.trust_env = False
+        return Web3.HTTPProvider(rpc_url, session=sess)
+    return Web3.HTTPProvider(rpc_url)
+
+
+def validate_contract_interface(abi: Optional[list]) -> Dict[str, Any]:
+    """Validates that a contract ABI includes every required Phase 14/15A security function."""
+    if not isinstance(abi, list) or not abi:
+        return {"compatible": False, "missing_functions": list(REQUIRED_CONTRACT_FUNCTIONS)}
+    present = {item.get("name") for item in abi if isinstance(item, dict) and item.get("type") == "function"}
+    missing = [fn for fn in REQUIRED_CONTRACT_FUNCTIONS if fn not in present]
+    return {"compatible": len(missing) == 0, "missing_functions": missing, "function_count": len(present)}
+
+
+def _dev_legacy_enabled() -> bool:
+    env = (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "").strip().lower()
+    return env in ("development", "dev", "local") and os.environ.get("ALLOW_LEGACY_CONTRACT_PATHS", "0") == "1"
 
 def datetime_from_timestamp(ts: float) -> str:
     try:
@@ -94,6 +140,9 @@ class BlockchainLedger:
         self.contract_address: Optional[str] = None
         self.contract_abi: Optional[list] = None
         self.deployer_account: Optional[str] = None
+        self.abi_compatible: bool = False
+        self.missing_contract_functions: List[str] = []
+        self.last_rpc_error: Optional[str] = None
         
         # Local State Caches (Mirrors on-chain state for fast querying)
         self.registered_hospitals: Dict[str, Dict[str, Any]] = {}
@@ -107,7 +156,7 @@ class BlockchainLedger:
         self.pending_transactions: List[Transaction] = []
         self._init_genesis_block()
         
-        # Attempt connecting to live Ganache; if offline, still seed local identity cache
+        # Attempt read-only connection check to live Ganache; NEVER auto-register identities on connect!
         if not self._init_live_web3():
             self._seed_local_identity_cache()
 
@@ -122,35 +171,50 @@ class BlockchainLedger:
 
     def _init_live_web3(self) -> bool:
         if not HAS_WEB3:
+            self.last_rpc_error = "web3 package not installed."
             return False
 
         try:
-            self.w3 = Web3(Web3.HTTPProvider(GANACHE_RPC_URL))
+            self.w3 = Web3(create_web3_provider(GANACHE_RPC_URL))
             if not self.w3.is_connected():
+                self.last_rpc_error = f"RPC node unreachable at {GANACHE_RPC_URL}."
                 return False
 
             if not os.path.isfile(DEPLOYED_CONTRACT_PATH):
+                self.last_rpc_error = f"Deployment manifest missing: {DEPLOYED_CONTRACT_PATH}."
                 return False
 
             with open(DEPLOYED_CONTRACT_PATH, "r", encoding="utf-8") as f:
                 meta = json.load(f)
                 self.contract_address = meta.get("contractAddress")
-                self.contract_abi = meta.get("abi")
+                manifest_abi = meta.get("abi")
                 self.deployer_account = meta.get("deployer")
 
+            # Enforce canonical ABI interface check (fail closed on outdated deployed contract!)
+            iface = validate_contract_interface(manifest_abi)
+            self.abi_compatible = bool(iface["compatible"])
+            self.missing_contract_functions = list(iface["missing_functions"])
+            self.contract_abi = manifest_abi
+
             if not self.contract_address or not self.contract_abi:
+                self.last_rpc_error = "Deployment manifest missing contractAddress or abi."
+                return False
+
+            if not self.abi_compatible:
+                self.last_rpc_error = (
+                    f"Deployed contract ABI at {self.contract_address} is incompatible/legacy; "
+                    f"missing required security functions: {self.missing_contract_functions}. "
+                    f"Canonical ABI is at {CANONICAL_ABI_PATH}."
+                )
+                self.contract = None
                 return False
 
             self.contract_address = Web3.to_checksum_address(self.contract_address)
             self.contract = self.w3.eth.contract(address=self.contract_address, abi=self.contract_abi)
-
-            if not self.deployer_account and len(self.w3.eth.accounts) > 0:
-                self.deployer_account = self.w3.eth.accounts[0]
-
-            # Auto-bootstrap on-chain identity records
-            self.bootstrap_on_chain_identities()
+            self.last_rpc_error = None
             return True
         except Exception as e:
+            self.last_rpc_error = str(e)
             print(f"[BlockchainLedger Note] Ganache not connected ({e}), using resilient local ledger.")
             return False
 
@@ -174,17 +238,34 @@ class BlockchainLedger:
     # ==========================================
     # 1. HOSPITAL ON-CHAIN REGISTRATION & CHECK
     # ==========================================
-    def register_hospital_on_chain(self, hospital_id: str, hospital_name: str, hospital_hash: str) -> Dict[str, Any]:
+    def register_hospital_on_chain(self, hospital_id: str, hospital_name: str, hospital_hash: str,
+                                   node_address: Optional[str] = None, allow_legacy_dev: bool = False) -> Dict[str, Any]:
+        """
+        Registers a hospital on-chain.
+        - Active production path REQUIRES unique `node_address` via `registerHospitalWithNode`.
+        - Legacy `registerHospital` (shared deployer nodeAddress) is blocked unless explicitly enabled in dev.
+        """
+        if not node_address and not (allow_legacy_dev and _dev_legacy_enabled()):
+            return {
+                "success": False,
+                "on_chain": False,
+                "tx_hash": None,
+                "error": "Legacy registerHospital without unique node_address is disabled. Use registerHospitalWithNode.",
+            }
         is_live = self.check_live_ganache()
         b32_hash = to_bytes32(hospital_hash)
-        sender = self.deployer_account or "0xB52f7303852B523e4992DE6ED81Cd85Fb875Ff51"
+        sender = self.deployer_account
 
-        if is_live and self.contract and self.w3:
+        if is_live and self.contract and self.w3 and sender:
             try:
-                # Check if already registered
                 is_reg, _, _, _ = self.contract.functions.isHospitalRegistered(hospital_id).call()
                 if not is_reg:
-                    tx_call = self.contract.functions.registerHospital(hospital_id, hospital_name, b32_hash)
+                    if node_address:
+                        tx_call = self.contract.functions.registerHospitalWithNode(
+                            hospital_id, hospital_name, b32_hash, Web3.to_checksum_address(node_address)
+                        )
+                    else:
+                        tx_call = self.contract.functions.registerHospital(hospital_id, hospital_name, b32_hash)
                     tx_hash = tx_call.transact({'from': sender})
                     receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
                     tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
@@ -195,20 +276,14 @@ class BlockchainLedger:
                     "hospital_id": hospital_id,
                     "hospital_name": hospital_name,
                     "hospital_hash": hospital_hash,
+                    "node_address": node_address,
                     "is_registered": True
                 }
                 return {"success": True, "tx_hash": tx_hex, "on_chain": True}
             except Exception as e:
-                print(f"[Blockchain] registerHospital on-chain note: {e}")
+                return {"success": False, "tx_hash": None, "on_chain": False, "error": str(e)}
 
-        # Fallback
-        self.registered_hospitals[hospital_id] = {
-            "hospital_id": hospital_id,
-            "hospital_name": hospital_name,
-            "hospital_hash": hospital_hash,
-            "is_registered": True
-        }
-        return {"success": True, "tx_hash": "0xLOCAL_FALLBACK_TX", "on_chain": False}
+        return {"success": False, "tx_hash": None, "on_chain": False, "error": self.last_rpc_error or "Live compatible contract unavailable."}
 
     def verify_hospital_on_chain(self, hospital_id: str) -> Dict[str, Any]:
         is_live = self.check_live_ganache()
@@ -235,24 +310,49 @@ class BlockchainLedger:
     # ==========================================
     def register_doctor_on_chain(self, doctor_id: str, hospital_id: str, doctor_name: str,
                                  specialty: str, license_number: str, doctor_hash: str,
-                                 is_head_doctor: bool = False) -> Dict[str, Any]:
+                                 is_head_doctor: bool = False, signer_address: Optional[str] = None,
+                                 allow_legacy_dev: bool = False) -> Dict[str, Any]:
+        """
+        Registers a doctor on-chain.
+        - CMOs (is_head_doctor=True) REQUIRE a non-zero ECDSA `signer_address` via `registerDoctorWithSigner`.
+        - Legacy zero-signer registration is blocked unless explicitly enabled in dev.
+        """
+        if is_head_doctor and not signer_address and not (allow_legacy_dev and _dev_legacy_enabled()):
+            return {
+                "success": False,
+                "on_chain": False,
+                "tx_hash": None,
+                "error": "Zero-signer CMO registration is blocked. Provide signer_address for registerDoctorWithSigner.",
+            }
         is_live = self.check_live_ganache()
         b32_hash = to_bytes32(doctor_hash)
-        sender = self.deployer_account or "0xB52f7303852B523e4992DE6ED81Cd85Fb875Ff51"
+        sender = self.deployer_account
 
-        if is_live and self.contract and self.w3:
+        if is_live and self.contract and self.w3 and sender:
             try:
-                # Ensure hospital is registered first
                 is_h_reg, _, _, _ = self.contract.functions.isHospitalRegistered(hospital_id).call()
                 if not is_h_reg:
-                    fallback_h_hash = "0x" + hashlib.sha256(f"HOSPITAL:{hospital_id}:{hospital_id}:auto".encode("utf-8")).hexdigest()
-                    self.register_hospital_on_chain(hospital_id, hospital_id, fallback_h_hash)
+                    return {
+                        "success": False, "on_chain": False, "tx_hash": None,
+                        "error": f"Hospital '{hospital_id}' is not registered on-chain (automatic fallback hospital creation disabled).",
+                    }
 
                 is_doc_reg, _, _, _, _, _ = self.contract.functions.isDoctorVerified(doctor_id, hospital_id).call()
                 if not is_doc_reg:
-                    tx_call = self.contract.functions.registerDoctor(
-                        doctor_id, hospital_id, doctor_name, specialty, license_number, b32_hash, is_head_doctor
-                    )
+                    if signer_address:
+                        tx_call = self.contract.functions.registerDoctorWithSigner(
+                            doctor_id, hospital_id, doctor_name, specialty, license_number,
+                            b32_hash, is_head_doctor, Web3.to_checksum_address(signer_address),
+                        )
+                    elif allow_legacy_dev and _dev_legacy_enabled():
+                        tx_call = self.contract.functions.registerDoctor(
+                            doctor_id, hospital_id, doctor_name, specialty, license_number, b32_hash, is_head_doctor
+                        )
+                    else:
+                        return {
+                            "success": False, "on_chain": False, "tx_hash": None,
+                            "error": "Legacy registerDoctor disabled. Use registerDoctorWithSigner.",
+                        }
                     tx_hash = tx_call.transact({'from': sender})
                     receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
                     tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
@@ -266,12 +366,15 @@ class BlockchainLedger:
                     "specialty": specialty,
                     "license_number": license_number,
                     "doctor_hash": doctor_hash,
+                    "signer_address": signer_address,
                     "is_head_doctor": is_head_doctor,
                     "is_verified": True
                 }
                 return {"success": True, "tx_hash": tx_hex, "on_chain": True}
             except Exception as e:
-                print(f"[Blockchain] registerDoctor on-chain note: {e}")
+                return {"success": False, "tx_hash": None, "on_chain": False, "error": str(e)}
+
+        return {"success": False, "tx_hash": None, "on_chain": False, "error": self.last_rpc_error or "Live compatible contract unavailable."}
 
         self.registered_doctors[doctor_id] = {
             "doctor_id": doctor_id,
@@ -598,11 +701,14 @@ class BlockchainLedger:
     def submit_verified_fl_model_update_signed(
         self, round_num: int, hospital_id: str, doctor_id: str, head_doctor_id: str,
         model_hash: str, cmo_signature: bytes, hospital_node_address: str,
+        node_private_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Submits a model update strictly FROM the hospital's unique registered Ethereum nodeAddress
         with a verifiable 65-byte CMO ECDSA signature checked on-chain by Solidity `ecrecover`.
-        NEVER silently falls back to fake success when Ganache is offline or rejects a transaction.
+        Prefers local raw transaction signing (`node_private_key` -> sign_transaction + send_raw_transaction)
+        so the RPC node never needs an unlocked hospital account. Refuses unlocked `transact()` unless
+        `ALLOW_UNLOCKED_RPC_DEV=1` is explicitly set in development.
         """
         if not self.check_live_ganache() or not self.contract or not self.w3:
             return {
@@ -610,7 +716,7 @@ class BlockchainLedger:
                 "on_chain": False,
                 "tx_hash": None,
                 "block_number": None,
-                "error": "Live Ethereum Ganache RPC is offline; signed on-chain submission refused.",
+                "error": self.last_rpc_error or "Live compatible Ethereum RPC is offline; signed on-chain submission refused.",
             }
         try:
             sender = Web3.to_checksum_address(hospital_node_address)
@@ -618,7 +724,33 @@ class BlockchainLedger:
             tx_call = self.contract.functions.submitVerifiedModelUpdateSigned(
                 int(round_num), hospital_id, doctor_id, head_doctor_id, b32_model, bytes(cmo_signature)
             )
-            tx_hash = tx_call.transact({"from": sender, "gas": 2000000})
+            if node_private_key:
+                from eth_account import Account
+                acct = Account.from_key(node_private_key)
+                if acct.address.lower() != sender.lower():
+                    return {
+                        "success": False, "on_chain": False, "tx_hash": None, "block_number": None,
+                        "error": "Local signing key does not match hospital_node_address (impersonation blocked).",
+                    }
+                tx_dict = tx_call.build_transaction({
+                    "from": sender,
+                    "nonce": self.w3.eth.get_transaction_count(sender),
+                    "gas": 2000000,
+                    "gasPrice": self.w3.eth.gas_price,
+                    "chainId": self.w3.eth.chain_id,
+                })
+                signed = acct.sign_transaction(tx_dict)
+                tx_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            elif _dev_legacy_enabled() and os.environ.get("ALLOW_UNLOCKED_RPC_DEV", "0") == "1":
+                tx_hash = tx_call.transact({"from": sender, "gas": 2000000})
+            else:
+                return {
+                    "success": False,
+                    "on_chain": False,
+                    "tx_hash": None,
+                    "block_number": None,
+                    "error": "Local hospital private key required to sign transaction (unlocked RPC accounts disallowed).",
+                }
             receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
             tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
             block_hex = "0x" + receipt.blockHash.hex().replace("0x", "")
@@ -637,7 +769,17 @@ class BlockchainLedger:
 
     def submit_verified_fl_model_update(self, round_num: int, hospital_id: str,
                                         doctor_id: str, head_doctor_id: str,
-                                        model_hash: str, head_doctor_sig_hash: str) -> Dict[str, Any]:
+                                        model_hash: str, head_doctor_sig_hash: str,
+                                        allow_legacy_dev: bool = False) -> Dict[str, Any]:
+        """Legacy hash-only submission is disabled in production; use submit_verified_fl_model_update_signed."""
+        if not (allow_legacy_dev and _dev_legacy_enabled()):
+            return {
+                "success": False,
+                "on_chain": False,
+                "tx_hash": None,
+                "block_number": None,
+                "error": "Legacy hash-only submitVerifiedModelUpdate is disabled. Use submit_verified_fl_model_update_signed with a valid CMO ECDSA signature.",
+            }
         is_live = self.check_live_ganache()
         b32_model = to_bytes32(model_hash)
         b32_sig = to_bytes32(head_doctor_sig_hash)
@@ -721,22 +863,11 @@ class BlockchainLedger:
 
     def submit_fl_model_update(self, round_num: int, model_hash: str, hospital_name: str,
                                doctor_id: str = None, head_doctor_id: str = None) -> Dict[str, Any]:
-        hid = None
-        default_doc = default_head = None
-        if "Metro" in hospital_name or "Cleveland" in hospital_name or "HOSP-METRO-01" in hospital_name:
-            hid, default_doc, default_head = "HOSP-METRO-01", "DOC-METRO-01", "DOC-METRO-HEAD"
-        elif "Apollo" in hospital_name or "Hungarian" in hospital_name or "HOSP-APOLLO-02" in hospital_name:
-            hid, default_doc, default_head = "HOSP-APOLLO-02", "DOC-APOLLO-01", "DOC-APOLLO-HEAD"
-        elif "Aster" in hospital_name or "Zurich" in hospital_name or "HOSP-ASTER-03" in hospital_name:
-            hid, default_doc, default_head = "HOSP-ASTER-03", "DOC-ASTER-01", "DOC-ASTER-HEAD"
-        elif "City" in hospital_name or "VA" in hospital_name or "HOSP-CITY-04" in hospital_name:
-            hid, default_doc, default_head = "HOSP-CITY-04", "DOC-CITY-01", "DOC-CITY-HEAD"
-        if not hid:
-            raise ValueError(f"Unrecognized hospital for model submission: {hospital_name}")
-        doc_id = doctor_id or default_doc
-        head_id = head_doctor_id or default_head
-        head_sig = "0x" + hashlib.sha256(f"HEAD_DOCTOR_APPROVAL:{head_id}:{model_hash}:{hid}".encode()).hexdigest()
-        return self.submit_verified_fl_model_update(round_num, hid, doc_id, head_id, model_hash, head_sig)
+        """Disabled legacy convenience wrapper (previously fabricated deterministic SHA-256 approvals)."""
+        raise PermissionError(
+            "Legacy submit_fl_model_update (hash-only approval) is disabled. "
+            "Use submit_verified_fl_model_update_signed with a verified CMO ECDSA signature and local node key."
+        )
 
     def verify_hospital_and_doctor_model_on_chain(self, hospital_id: str, doctor_id: str,
                                                   head_doctor_id: str, model_hash: str) -> Dict[str, Any]:

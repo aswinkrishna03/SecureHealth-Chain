@@ -1307,11 +1307,13 @@ class IdentityTrustRegistry:
                 self._reconcile(conn, "HOSPITAL", hid, "GOVERNANCE_DB", "SYNCED", hosp["status"])
             if blockchain_ledger is not None:
                 id_hash = "0x" + hashlib.sha256(f"{hid}:{hosp['legal_registration_no']}:{hosp['institutional_licence_no']}:{hosp['node_address']}".encode()).hexdigest()
-                bc = blockchain_ledger.register_hospital_on_chain(hid, hosp["hospital_name"], id_hash)
+                bc = blockchain_ledger.register_hospital_on_chain(
+                    hid, hosp["hospital_name"], id_hash, node_address=hosp["node_address"]
+                )
                 is_live = bool(bc.get("on_chain", False))
-                results["blockchain"] = {"synced": is_live, "tx_hash": bc.get("tx_hash"), "status": "ON_CHAIN" if is_live else "PENDING_CHAIN_SYNC"}
+                results["blockchain"] = {"synced": is_live, "tx_hash": bc.get("tx_hash"), "status": "ON_CHAIN" if is_live else "PENDING_CHAIN_SYNC", "error": bc.get("error")}
                 conn.execute("UPDATE hospital_identities SET on_chain_synced = ?, on_chain_tx_hash = ? WHERE hospital_id = ?;", (1 if is_live else 0, bc.get("tx_hash"), hid))
-                self._reconcile(conn, "HOSPITAL", hid, "ETHEREUM_BLOCKCHAIN", "SYNCED" if is_live else "PENDING_CHAIN_SYNC", str(bc.get("tx_hash")))
+                self._reconcile(conn, "HOSPITAL", hid, "ETHEREUM_BLOCKCHAIN", "SYNCED" if is_live else "PENDING_CHAIN_SYNC", str(bc.get("tx_hash") or bc.get("error") or ""))
             conn.commit()
         finally:
             conn.close()

@@ -137,8 +137,14 @@ class DatabaseService:
         self.audit_cache: List[Dict[str, Any]] = []
         self.fl_cache: List[Dict[str, Any]] = []
         
-        # Populate initial default records only when DISABLE_DEMO_SEED is not enabled
-        if os.environ.get("DISABLE_DEMO_SEED", "0") != "1":
+        # Demo seeding is STRICTLY OPT-IN in explicit development mode only (never in production!).
+        env_name = (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower()
+        demo_seed_enabled = (
+            env_name in ("development", "dev", "local")
+            and os.environ.get("ENABLE_DEMO_SEED", "0") == "1"
+            and os.environ.get("DISABLE_DEMO_SEED", "0") != "1"
+        )
+        if demo_seed_enabled:
             self._seed_in_memory_defaults()
         else:
             boot_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
@@ -148,7 +154,7 @@ class DatabaseService:
                     "id": 1, "name": "System Administrator", "email": boot_email,
                     "password_hash": hash_password(boot_pw), "role": "admin",
                     "hospital_id": "CENTRAL-HQ", "hospital_name": "Health Network Central Coordinator",
-                    "specialty": "Central FL Architecture", "license_number": "ADMIN-0001",
+                    "specialty": "Central FL Architecture", "license_number": None,
                     "is_head_doctor": False, "doctor_hash": None, "is_verified": True,
                     "eth_address": None, "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
                 }
@@ -507,7 +513,7 @@ class DatabaseService:
                     license_number VARCHAR(50) DEFAULT NULL,
                     is_head_doctor BOOLEAN DEFAULT FALSE,
                     doctor_hash VARCHAR(66) DEFAULT NULL,
-                    is_verified BOOLEAN DEFAULT TRUE,
+                    is_verified BOOLEAN DEFAULT FALSE,
                     eth_address VARCHAR(42) DEFAULT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -519,7 +525,7 @@ class DatabaseService:
             self._ensure_column_exists(cursor, "users", "license_number", "VARCHAR(50) DEFAULT NULL")
             self._ensure_column_exists(cursor, "users", "is_head_doctor", "BOOLEAN DEFAULT FALSE")
             self._ensure_column_exists(cursor, "users", "doctor_hash", "VARCHAR(66) DEFAULT NULL")
-            self._ensure_column_exists(cursor, "users", "is_verified", "BOOLEAN DEFAULT TRUE")
+            self._ensure_column_exists(cursor, "users", "is_verified", "BOOLEAN DEFAULT FALSE")
             self._ensure_column_exists(cursor, "users", "mfa_enabled", "BOOLEAN DEFAULT FALSE")
             self._ensure_column_exists(cursor, "users", "mfa_secret", "VARCHAR(255) DEFAULT NULL")
             self._ensure_column_exists(cursor, "users", "mfa_recovery_hashes", "JSON DEFAULT NULL")
@@ -1020,16 +1026,25 @@ class DatabaseService:
 
     def create_user(self, name: str, email: str, password_hash: str, role: str = "patient",
                     hospital_id: str = "HOSP-METRO-01", hospital_name: str = "Metro Health General Hospital",
-                    specialty: str = "General Medicine", license_number: str = None, eth_address: str = None) -> Dict[str, Any]:
+                    specialty: str = "General Medicine", license_number: str = None, eth_address: str = None,
+                    is_verified: bool = False) -> Dict[str, Any]:
+        """
+        Creates a user record.
+        - NEVER generates fake medical licence numbers for doctors.
+        - Doctors default to `is_verified=False` until independent verification succeeds.
+        """
         email = email.strip().lower()
         new_id = max(self.users_by_id.keys(), default=0) + 1
         created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        
+
+        clean_lic = str(license_number).strip().upper() if license_number else None
         doctor_hash = None
-        if role == "doctor":
+        if role == "doctor" and clean_lic:
             doc_id = f"DOC-{secrets.token_hex(4).upper()}"
-            license_number = license_number or f"MD-{secrets.token_hex(3).upper()}"
-            doctor_hash = compute_doctor_hash(doc_id, hospital_id, license_number, specialty)
+            doctor_hash = compute_doctor_hash(doc_id, hospital_id, clean_lic, specialty)
+
+        # Doctors MUST stay unverified by default regardless of caller omission
+        effective_verified = bool(is_verified) if role != "doctor" else False
 
         user_record = {
             "id": new_id,
@@ -1040,10 +1055,10 @@ class DatabaseService:
             "hospital_id": hospital_id,
             "hospital_name": hospital_name,
             "specialty": specialty,
-            "license_number": license_number,
+            "license_number": clean_lic,
             "is_head_doctor": False,
             "doctor_hash": doctor_hash,
-            "is_verified": True,
+            "is_verified": effective_verified,
             "eth_address": eth_address,
             "created_at": created_at
         }
@@ -1055,7 +1070,7 @@ class DatabaseService:
                 cursor.execute("""
                     INSERT INTO users (name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-                """, (name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, False, doctor_hash, True, eth_address))
+                """, (name, email, password_hash, role, hospital_id, hospital_name, specialty, clean_lic, False, doctor_hash, effective_verified, eth_address))
                 user_record["id"] = cursor.lastrowid or new_id
                 cursor.close()
                 conn.close()

@@ -809,7 +809,7 @@ class HospitalDatabaseManager:
         conn = self._connect(hospital_id)
         try:
             row = conn.execute(
-                "SELECT round_number, global_model_hash, blockchain_tx_hash, blockchain_block, verified_hash_match, adopted_at, model_json FROM adopted_global_models ORDER BY id DESC LIMIT 1;"
+                "SELECT round_number, global_model_hash, blockchain_tx_hash, blockchain_block, verified_hash_match, adopted_at, model_json FROM adopted_global_models WHERE verified_hash_match = 1 ORDER BY id DESC LIMIT 1;"
             ).fetchone()
             if not row:
                 return None

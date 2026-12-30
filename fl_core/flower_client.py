@@ -205,10 +205,10 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             self.hospital_id, self.doctor_id, ct_hash,
         )
 
-        # 6. Submit signed update to live Ethereum Ganache strictly FROM this hospital's own unique nodeAddress
+        # 6. Submit signed update strictly FROM this hospital's own unique node key (local raw-tx signing!)
         receipt = blockchain_ledger.submit_verified_fl_model_update_signed(
             server_round, self.hospital_id, self.doctor_id, self.head_doctor_id,
-            ct_hash, cmo_sig, self.node_address,
+            ct_hash, cmo_sig, self.node_address, node_private_key=self.node_private_key,
         )
         if not receipt.get("success") or not receipt.get("on_chain"):
             raise RuntimeError(f"On-chain signed submission failed for {self.hospital_id}: {receipt.get('error')}")

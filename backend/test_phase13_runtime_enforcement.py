@@ -310,16 +310,16 @@ def run_tests():
             keys_file = os.path.join(tmp, "hospital_eth_keys.json")
             legacy_node = Account.create()
             with open(keys_file, "w", encoding="utf-8") as f:
-                json.dump({"nodes": {"HOSP-LEGACY-A": {"address": legacy_node.address, "private_key": "DO-NOT-TOUCH"}}, "cmos": {}}, f)
+                json.dump({"nodes": {"HOSP-LEGACY-A": {"address": legacy_node.address, "private_key": "0x" + legacy_node.key.hex().replace("0x", "")}}, "cmos": {}}, f)
 
             pre_hashes = (_sha256_file(db_a), _sha256_file(db_b), _sha256_file(keys_file))
             boot_reg = IdentityTrustRegistry(db_path=os.path.join(tmp, "boot_registry.db"), certs_dir=os.path.join(tmp, "boot_certs"))
 
-            # Dry run creates nothing
-            dry = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=True)
+            # Dry run creates nothing (explicitly testing legacy SQLite-only bootstrap with require_three_way_match=False)
+            dry = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=True, require_three_way_match=False)
             assert len(dry["would_create"]) == 2 and not boot_reg.list_hospitals()
             # First live run creates PENDING_VERIFICATION only
-            run1 = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=False)
+            run1 = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=False, require_three_way_match=False)
             assert len(run1["created"]) == 2
             assert all(h["status"] == "PENDING_VERIFICATION" for h in boot_reg.list_hospitals())
             assert boot_reg.get_hospital("HOSP-LEGACY-A")["node_address"] == legacy_node.address
@@ -330,7 +330,7 @@ def run_tests():
             except ValueError:
                 pass
             # Repeated execution is 100% idempotent
-            run2 = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=False)
+            run2 = bootstrap_hospitals(boot_reg, hospitals_dir=boot_dir, keys_file=keys_file, dry_run=False, require_three_way_match=False)
             assert not run2["created"] and len(run2["skipped_existing"]) == 2
             # Existing DBs & keys untouched byte-for-byte
             post_hashes = (_sha256_file(db_a), _sha256_file(db_b), _sha256_file(keys_file))

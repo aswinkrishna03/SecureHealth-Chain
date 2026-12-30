@@ -85,7 +85,7 @@ except Exception as e:
     print(f"[Warning] FL simulation engine not loaded: {e}")
 
 PORT = int(os.environ.get("SECUREHEALTH_PORT", os.environ.get("PORT", "5000")))
-DEMO_TAMPER_ENABLED = os.environ.get("SECUREHEALTH_ENABLE_TAMPER_DEMO", "true").strip().lower() in {"1", "true", "yes"}
+DEMO_TAMPER_ENABLED = os.environ.get("SECUREHEALTH_ENABLE_TAMPER_DEMO", "false").strip().lower() in {"1", "true", "yes"}
 
 # Dual-mode stores backed by MySQL
 USERS_DB = db_service.users_cache
@@ -545,7 +545,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "ganache_live": bc_ok,
                 "global_model_hash_valid": gm_ok,
                 "flower_tls_certs_present": tls_ok,
-                "demo_seed_active": os.environ.get("DISABLE_DEMO_SEED", "0") != "1",
+                "demo_seed_active": (
+                    (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower() in {"development", "dev", "local"}
+                    and os.environ.get("ENABLE_DEMO_SEED", "0") == "1"
+                    and os.environ.get("DISABLE_DEMO_SEED", "0") != "1"
+                ),
             })
             return
 
@@ -2185,21 +2189,53 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             hid = str(body.get("hospital_id", "")).strip().upper()
             hname = str(body.get("hospital_name", "")).strip()
             city = str(body.get("city", "")).strip() or "General"
+            legal_reg_no = str(body.get("legal_registration_no", "")).strip()
+            inst_lic_no = str(body.get("institutional_licence_no", "")).strip()
+            ev_sha256 = str(body.get("evidence_doc_sha256", "")).strip()
+            ev_ref = str(body.get("evidence_doc_ref", "")).strip()
+            node_addr = str(body.get("node_address", "")).strip() or None
             if not hid or not hname:
                 self.send_json(400, {"success": False, "message": "hospital_id and hospital_name are required."})
                 return
-            if db_service.get_hospital(hid):
+            if not legal_reg_no or not inst_lic_no or not ev_sha256:
+                self.send_json(400, {
+                    "success": False,
+                    "message": "Institutional registration requires legal_registration_no, institutional_licence_no, and evidence_doc_sha256 (legacy unverified registration disabled).",
+                })
+                return
+            if db_service.get_hospital(hid) or identity_registry.get_hospital(hid):
                 self.send_json(409, {"success": False, "message": f"Hospital {hid} is already registered."})
                 return
-            hosp = db_service.create_hospital(hid, hname, city)
+            try:
+                id_rec = identity_registry.submit_hospital_onboarding(
+                    hospital_id=hid,
+                    hospital_name=hname,
+                    legal_registration_no=legal_reg_no,
+                    institutional_licence_no=inst_lic_no,
+                    evidence_doc_sha256=ev_sha256,
+                    evidence_doc_ref=ev_ref,
+                    submitted_by=str(admin["id"]),
+                    node_address=node_addr,
+                    issue_cert=False,
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            hosp = db_service.create_hospital(hid, hname, city, eth_address=id_rec["node_address"])
             db_path = hospital_db_manager.ensure_hospital_db(hid)
-            bc = blockchain_ledger.register_hospital_on_chain(hid, hname, hosp["hospital_hash"])
             db_service.save_audit_log(
-                record_uuid=hid, action="HOSPITAL_REGISTERED", status="VERIFIED_AUTHENTIC",
-                details=f"Registered {hname} ({hid}) with isolated DB {os.path.basename(db_path)}.",
-                performed_by=admin["id"], tx_hash=bc.get("tx_hash"),
+                record_uuid=hid, action="HOSPITAL_ONBOARDING_SUBMITTED", status="PENDING_VERIFICATION",
+                details=f"Submitted {hname} ({hid}) for independent verification; isolated DB {os.path.basename(db_path)} prepared.",
+                performed_by=admin["id"],
             )
-            self.send_json(201, {"success": True, "hospital": hosp, "isolated_db": os.path.basename(db_path), "blockchain": bc})
+            self.send_json(201, {
+                "success": True,
+                "status": "PENDING_VERIFICATION",
+                "hospital": hosp,
+                "identity": id_rec,
+                "isolated_db": os.path.basename(db_path),
+                "blockchain_status": "AWAITING_INDEPENDENT_VERIFICATION_AND_ACTIVATION",
+            })
             return
 
         if path == "/api/hospitals/assign-doctor":
@@ -2212,7 +2248,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             password = str(body.get("password", ""))
             specialty = str(body.get("specialty", "General Medicine")).strip()
             license_number = str(body.get("license_number", "")).strip() or None
-            is_head = bool(body.get("is_head_doctor", False))
+            reg_council = str(body.get("registration_council", "")).strip()
+            ev_sha256 = str(body.get("evidence_doc_sha256", "")).strip()
+            if body.get("is_head_doctor"):
+                self.send_json(403, {
+                    "success": False,
+                    "message": "CMO authority cannot be granted during doctor creation. Submit independent verification and call POST /api/identity/doctors/cmo/authorize with a non-zero ECDSA signer_address.",
+                })
+                return
             hosp = db_service.get_hospital(hid)
             if not hosp:
                 self.send_json(404, {"success": False, "message": f"Hospital {hid} not found."})
@@ -2230,48 +2273,47 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             doc = db_service.create_user(
                 name=name, email=email, password_hash=hash_password(password),
                 role="doctor", hospital_id=hid, hospital_name=hosp["hospital_name"],
-                specialty=specialty, license_number=license_number,
+                specialty=specialty, license_number=license_number, is_verified=False,
             )
-            if is_head:
-                doc = db_service.assign_head_doctor(hid, doc["id"]) or doc
             doc_id_str = get_doctor_chain_id(doc)
-            bc = blockchain_ledger.register_doctor_on_chain(
-                doc_id_str, hid, doc["name"], doc["specialty"],
-                doc.get("license_number") or "MD-GEN", doc.get("doctor_hash") or "", is_head,
-            )
+            identity_status = "UNSUBMITTED_AWAITING_EVIDENCE"
+            if license_number and reg_council and ev_sha256 and identity_registry.get_hospital(hid):
+                try:
+                    identity_registry.submit_doctor_identity(
+                        doctor_id=doc_id_str,
+                        doctor_name=name,
+                        hospital_id=hid,
+                        medical_reg_no=license_number,
+                        registration_council=reg_council,
+                        specialty=specialty,
+                        evidence_doc_sha256=ev_sha256,
+                        submitted_by=str(admin["id"]),
+                    )
+                    identity_status = "PENDING_VERIFICATION"
+                except ValueError as err:
+                    self.send_json(400, {"success": False, "message": str(err)})
+                    return
             db_service.save_audit_log(
-                record_uuid=doc_id_str, action="DOCTOR_ASSIGNED", status="VERIFIED_AUTHENTIC",
-                details=f"Assigned {name} ({specialty}, CMO={is_head}) to {hosp['hospital_name']}.",
-                performed_by=admin["id"], tx_hash=bc.get("tx_hash"),
+                record_uuid=doc_id_str, action="DOCTOR_ACCOUNT_CREATED_UNVERIFIED", status=identity_status,
+                details=f"Created unverified doctor account for {name} ({specialty}) at {hosp['hospital_name']}.",
+                performed_by=admin["id"],
             )
-            self.send_json(201, {"success": True, "doctor": self._safe_user_payload(doc), "blockchain": bc})
+            self.send_json(201, {
+                "success": True,
+                "doctor": self._safe_user_payload(doc),
+                "identity_status": identity_status,
+                "blockchain_status": "AWAITING_INDEPENDENT_VERIFICATION",
+            })
             return
 
         if path == "/api/hospitals/assign-head-doctor":
             admin = self.require_role("admin")
             if not admin:
                 return
-            hid = str(body.get("hospital_id", "")).strip().upper()
-            try:
-                doctor_user_id = int(body.get("doctor_user_id"))
-            except (TypeError, ValueError):
-                self.send_json(400, {"success": False, "message": "Provide a valid doctor_user_id."})
-                return
-            updated = db_service.assign_head_doctor(hid, doctor_user_id)
-            if not updated:
-                self.send_json(404, {"success": False, "message": "Doctor not found in that hospital."})
-                return
-            doc_id_str = get_doctor_chain_id(updated)
-            blockchain_ledger.register_doctor_on_chain(
-                doc_id_str, hid, updated["name"], updated.get("specialty", "Chief Medical Officer"),
-                updated.get("license_number") or "MD-CHIEF", updated.get("doctor_hash") or "", True,
-            )
-            db_service.save_audit_log(
-                record_uuid=doc_id_str, action="HEAD_DOCTOR_ASSIGNED", status="VERIFIED_AUTHENTIC",
-                details=f"Assigned {updated['name']} as Head Doctor (CMO) for {hid}.",
-                performed_by=admin["id"],
-            )
-            self.send_json(200, {"success": True, "head_doctor": self._safe_user_payload(updated)})
+            self.send_json(410, {
+                "success": False,
+                "message": "Legacy zero-signer CMO assignment is disabled. Independently verify the doctor and affiliation, then call POST /api/identity/doctors/cmo/authorize with a unique non-zero ECDSA signer_address.",
+            })
             return
 
         # ==========================================
@@ -2946,84 +2988,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             current_round = (FL_STATE.get("total_rounds") or 0) + 1
             doc_id = get_doctor_chain_id(doctor)
             head_id = local_update.get("head_doctor_id")
-            head_sig = local_update.get("head_doctor_signature_hash")
-
-            receipt = blockchain_ledger.submit_verified_fl_model_update(current_round, hid, doc_id, head_id, update_hash, head_sig)
-            is_valid_hash = bool(update_hash and update_hash.startswith("0x") and len(update_hash) == 66)
-
-            on_chain_val = blockchain_ledger.verify_hospital_and_doctor_model_on_chain(hid, doc_id, head_id, update_hash)
-            is_hospital_ok = bool(on_chain_val.get("is_hospital_verified", False))
-            is_doctor_ok = bool(on_chain_val.get("is_doctor_verified", False))
-            is_head_ok = bool(on_chain_val.get("is_head_doctor_approved", False))
-            is_mod_ok = bool(on_chain_val.get("is_model_hash_committed", False))
-            is_fully_approved = bool(on_chain_val.get("is_fully_authentic", False) and is_valid_hash)
-
-            if local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS:
-                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["verified_on_chain"] = is_fully_approved
-                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["tx_hash"] = receipt["tx_hash"]
-                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["block_number"] = receipt["block_number"]
-
-            incoming_entry = {
-                "update_uuid": local_update.get("update_uuid"),
-                "hospital_id": hid,
-                "hospital": hosp,
-                "node_id": f"Hospital-Edge-{hid.lower()}",
-                "doctor_id": doc_id,
-                "doctor_name": doctor.get("name"),
-                "doctor_specialty": doctor.get("specialty"),
-                "doctor_license": doctor.get("license_number"),
-                "head_doctor_id": head_id,
-                "head_doctor_name": local_update.get("head_doctor_name"),
-                "head_doctor_signature": head_sig,
-                "update_hash": update_hash,
-                "samples": local_update.get("samples_count", 0),
-                "epsilon": local_update.get("epsilon", 1.0),
-                "noise_sigma": local_update.get("noise_scale_sigma", 0.0),
-                "hospital_verified_on_chain": is_hospital_ok,
-                "doctor_verified_on_chain": is_doctor_ok,
-                "head_doctor_approved_on_chain": is_head_ok,
-                "model_hash_committed_on_chain": is_mod_ok,
-                "is_verified": is_fully_approved,
-                "has_real_weights": local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS,
-                "status": "ACCEPTED IN AGGREGATION POOL" if is_fully_approved else "REJECTED: FAILED 4-POINT ON-CHAIN VERIFICATION",
-                "verification_details": f"4-point check verified on {on_chain_val.get('verification_mode')} (Block #{receipt['block_number']})." if is_fully_approved else "Rejected: one or more on-chain identity/commitment checks failed.",
-                "tx_hash": receipt["tx_hash"],
-                "block_number": receipt["block_number"],
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            }
-            existing_idx = next((i for i, u in enumerate(FL_STATE.get("incoming_updates", [])) if u.get("hospital_id") == hid), None)
-            if existing_idx is not None:
-                FL_STATE["incoming_updates"][existing_idx] = incoming_entry
-            else:
-                FL_STATE.setdefault("incoming_updates", []).insert(0, incoming_entry)
-
-            local_update["status"] = "COMMITTED_TO_BLOCKCHAIN" if is_fully_approved else "REJECTED_ON_CHAIN"
-            local_update["tx_hash"] = receipt["tx_hash"]
-            local_update["block_number"] = receipt["block_number"]
-            local_update["central_server_verified"] = is_fully_approved
-            local_update["central_server_status"] = "ACCEPTED_FOR_GLOBAL_ROUND" if is_fully_approved else "REJECTED"
-
-            db_service.save_audit_log(
-                record_uuid=f"FL-ROUND-{current_round}",
-                action="EDGE_NODE_MODEL_UPDATE_SUBMITTED",
-                status="COMMITTED_ON_LEDGER" if is_fully_approved else "REJECTED",
-                details=f"Hospital {hid} submitted update {update_hash[:12]}... (4-point on-chain={is_fully_approved}, block #{receipt['block_number']}).",
-                performed_by=doctor["id"],
-                tx_hash=receipt["tx_hash"],
-            )
-
-            self.send_json(200 if is_fully_approved else 403, {
-                "success": is_fully_approved,
-                "tx_hash": receipt["tx_hash"],
-                "block_number": receipt["block_number"],
-                "block_hash": receipt["block_hash"],
+            self.send_json(410, {
+                "success": False,
+                "message": (
+                    "Legacy hash-only model push is disabled. Submit encrypted CKKS updates with a "
+                    "hospital-local Ethereum signature and 65-byte ECDSA CMO signature through the "
+                    "genuine mTLS Flower workflow (fl_core/flower_client.py or POST /api/fl/run-flower-network)."
+                ),
                 "round_number": current_round,
-                "hospital_name": hosp,
-                "update_hash": update_hash,
-                "verification": on_chain_val,
-                "central_verified": is_fully_approved,
-                "central_status": "ACCEPTED_FOR_GLOBAL_ROUND" if is_fully_approved else "REJECTED",
-                "message": f"Update verified by 4-point on-chain gate and anchored on Block #{receipt['block_number']}." if is_fully_approved else "Update rejected by Central Server 4-point on-chain verification gate.",
+                "hospital_id": hid,
+                "doctor_id": doc_id,
+                "head_doctor_id": head_id,
             })
             return
 
@@ -3218,77 +3193,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/fl/trigger-round":
             if not self.require_role("admin"):
                 return
-            rounds = int(body.get("rounds", 3))
-            epsilon = float(body.get("epsilon", 1.0))
-            dataset_key = str(body.get("dataset", "uci_4hospitals")).strip()
-            
-            if HAS_FL_ENGINE:
-                try:
-                    results = run_federated_training(rounds=rounds, epsilon=epsilon, dataset=dataset_key)
-                except ValueError as error:
-                    self.send_json(400, {"success": False, "message": str(error)})
-                    return
-                except Exception as error:
-                    print(f"[FL simulation error] {error}")
-                    self.send_json(500, {"success": False, "message": "FL simulation failed; no result was recorded"})
-                    return
-                round_offset = FL_STATE["total_rounds"]
-                for round_data in results["history"]:
-                    global_round = round_offset + int(round_data["round"])
-                    round_data["round"] = global_round
-
-                    # Commit only DP-perturbed model hashes from virtual hospital edge nodes.
-                    for update in round_data.get("node_updates", []):
-                        receipt = blockchain_ledger.submit_fl_model_update(
-                            global_round, update["update_hash"], update["hospital"]
-                        )
-                        update["ledger_tx_hash"] = receipt["tx_hash"]
-                        update["ledger_block"] = receipt["block_number"]
-
-                    receipt = blockchain_ledger.publish_global_fl_model(
-                        global_round, round_data["global_model_hash"]
-                    )
-                    round_data["global_ledger_tx_hash"] = receipt["tx_hash"]
-                    round_data["global_ledger_block"] = receipt["block_number"]
-                    FL_STATE["history"].append(round_data)
-
-                    # Persist FL round into MySQL
-                    db_service.save_fl_round(
-                        round_number=global_round,
-                        global_model_hash=round_data["global_model_hash"],
-                        accuracy=round_data.get("accuracy", results["final_accuracy"]),
-                        tx_hash=receipt["tx_hash"],
-                        participating_nodes=len(round_data.get("node_updates", [])) or 3
-                    )
-
-                FL_STATE["total_rounds"] = round_offset + rounds
-                FL_STATE["current_accuracy"] = results["final_accuracy"]
-                FL_STATE["last_global_hash"] = results["final_global_hash"]
-                FL_STATE["last_tx_hash"] = (
-                    results["history"][-1].get("global_ledger_tx_hash")
-                    if results["history"] else results["latest_tx_hash"]
-                )
-                FL_STATE["latest_global_model"] = {
-                    "round": FL_STATE["total_rounds"],
-                    "accuracy": results["final_accuracy"],
-                    "global_hash": results["final_global_hash"],
-                    "tx_hash": FL_STATE["last_tx_hash"],
-                    "distributed": True,
-                    "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
-                }
-
-                # Update incoming updates status to mark as aggregated
-                for inc in FL_STATE.get("incoming_updates", []):
-                    inc["status"] = f"AGGREGATED_IN_ROUND_{FL_STATE['total_rounds']}"
-                    inc["is_verified"] = True
-
-                self.send_json(200, {
-                    "success": True,
-                    "results": results,
-                    "latest_global_model": FL_STATE["latest_global_model"]
-                })
-            else:
-                self.send_json(503, {"success": False, "message": "FL simulation dependencies are unavailable; no training result was generated."})
+            self.send_json(410, {
+                "success": False,
+                "message": (
+                    "Legacy single-host simulated FL round with hash-only blockchain commits is disabled. "
+                    "Use POST /api/fl/run-flower-network to execute genuine mTLS + CKKS + ECDSA Flower aggregation."
+                ),
+            })
             return
 
         self.send_error(404, "Endpoint not found")
@@ -3318,8 +3229,12 @@ def run_server():
         print(f" [*] Current Ethereum Block:    #{blockchain_ledger.w3.eth.block_number}")
     else:
         print(f" [*] Blockchain Network:        Local in-memory fallback ledger")
-    if os.environ.get("DISABLE_DEMO_SEED", "0") != "1":
-        print(" [*] Demo Seed Mode ACTIVE (set DISABLE_DEMO_SEED=1 in production)")
+    if (
+        (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower() in {"development", "dev", "local"}
+        and os.environ.get("ENABLE_DEMO_SEED", "0") == "1"
+        and os.environ.get("DISABLE_DEMO_SEED", "0") != "1"
+    ):
+        print(" [*] Demo Seed Mode ACTIVE (explicit local dev opt-in)")
     else:
         print(" [*] Production Seed Mode: Demo accounts disabled.")
     print("=" * 70)
