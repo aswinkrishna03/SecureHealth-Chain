@@ -503,16 +503,23 @@ def ckks_homomorphic_fedavg(pub_ctx, secret_ctx, items: List[Tuple[int, bytes]])
     if total <= 0:
         raise ValueError("Total sample count must be positive.")
     agg_ct = None
+    MAX_CKKS_CT_BYTES = 10 * 1024 * 1024  # 10 MB per client ciphertext DoS guard
+    MAX_PARAM_ABS = 1e4
     for n, ct_bytes in items:
-        if not ct_bytes or len(ct_bytes) < 64:
-            raise ValueError("Invalid CKKS ciphertext size.")
+        if not ct_bytes or len(ct_bytes) < 64 or len(ct_bytes) > MAX_CKKS_CT_BYTES:
+            raise ValueError("Invalid or oversized CKKS ciphertext.")
         enc_vec = ts.ckks_vector_from(pub_ctx, ct_bytes)
         weighted = enc_vec * float(n / total)
         agg_ct = weighted if agg_ct is None else (agg_ct + weighted)
     decrypted = np.asarray(agg_ct.decrypt(secret_ctx.secret_key()), dtype=np.float64)
     if decrypted.shape[0] < NUM_PARAMS:
         raise ValueError(f"Unexpected decrypted CKKS vector length: {decrypted.shape[0]}")
-    return decrypted[:NUM_PARAMS]
+    out = decrypted[:NUM_PARAMS]
+    if not np.all(np.isfinite(out)):
+        raise ValueError("Poisoned/corrupt CKKS aggregate rejected (contains NaN or Inf).")
+    if float(np.max(np.abs(out))) > MAX_PARAM_ABS:
+        raise ValueError(f"Anomalous CKKS aggregate magnitude rejected (max |w| > {MAX_PARAM_ABS}).")
+    return out
 
 
 # ==========================================

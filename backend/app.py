@@ -257,4 +257,9 @@ if __name__ == "__main__":
     print(" [*] Ganache Blockchain Connector Initialized")
     print(" [*] Ready to accept requests on http://127.0.0.1:5000")
     print("=" * 60)
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    if os.environ.get("ALLOW_LEGACY_FLASK_DEV", "0") != "1":
+        raise RuntimeError(
+            "Legacy backend/app.py is deprecated and disabled (use backend/server.py). "
+            "Set ALLOW_LEGACY_FLASK_DEV=1 only for isolated debugging."
+        )
+    app.run(host="127.0.0.1", port=5000, debug=False)

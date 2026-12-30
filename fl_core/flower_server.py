@@ -193,6 +193,9 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
                 _reject("invalid ciphertext encoding")
                 continue
             ct_bytes = nds[0].tobytes()
+            if len(ct_bytes) < 64 or len(ct_bytes) > 10 * 1024 * 1024:
+                _reject("invalid or oversized CKKS ciphertext payload")
+                continue
 
             # 3. Recompute SHA-256 over exact received CKKS ciphertext bytes
             recomputed_hash = ckks_hash_ciphertext(ct_bytes)
@@ -433,6 +436,7 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
             "accepted_hospitals": last_meta["accepted_hospitals"],
             "rejected_hospitals": last_meta["rejected_hospitals"],
             "distinct_accepted_count": len(set(last_meta["accepted_hospitals"])),
+            "required_quorum": int(self.min_verified_hospitals),
             "distributed_verified_count": verified_dist,
             "held_out_accuracy": round(w_acc, 2),
             "roc_auc": round(w_auc, 4),
@@ -453,7 +457,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--address", default="127.0.0.1:8085")
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--min-clients", type=int, default=4)
+    parser.add_argument("--min-clients", type=int, default=2)
     parser.add_argument("--epsilon", type=float, default=1.0)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--registry-db", default="")

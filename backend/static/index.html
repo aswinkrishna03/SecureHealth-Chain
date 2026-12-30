@@ -2336,30 +2336,30 @@
 
                 data.records.forEach(r => {
                     const metrics = r.clinical_metrics || {};
-                    const vitalSummary = Object.entries(metrics).map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`).join(' · ') || 'No vitals recorded';
+                    const vitalSummary = Object.entries(metrics).map(([key, value]) => `${escTxt(String(key).replaceAll('_', ' '))}: ${escTxt(value)}`).join(' · ') || 'No vitals recorded';
                     const tr = document.createElement('tr');
                     tr.className = "hover:bg-slate-800/40 transition";
                     tr.innerHTML = `
-                        <td class="px-4 py-3 font-mono font-semibold text-blue-400">${r.record_uuid}</td>
-                        <td class="px-4 py-3 font-medium text-white">${r.patient_name || 'Aswin Krishna'}</td>
+                        <td class="px-4 py-3 font-mono font-semibold text-blue-400">${escTxt(r.record_uuid)}</td>
+                        <td class="px-4 py-3 font-medium text-white">${escTxt(r.patient_name || 'Patient')}</td>
                         <td class="px-4 py-3 text-xs">
-                            <span class="text-white font-semibold block">${r.doctor_name || 'Dr. Sarah Jenkins'}</span>
-                            <span class="text-blue-400 text-[11px] block">${r.doctor_specialty || 'General Medicine'} · ${r.hospital_name}</span>
+                            <span class="text-white font-semibold block">${escTxt(r.doctor_name || 'Doctor')}</span>
+                            <span class="text-blue-400 text-[11px] block">${escTxt(r.doctor_specialty || 'General Medicine')} · ${escTxt(r.hospital_name || '')}</span>
                         </td>
-                        <td class="px-4 py-3 text-xs text-slate-200">${r.diagnosis}</td>
+                        <td class="px-4 py-3 text-xs text-slate-200">${escTxt(r.diagnosis)}</td>
                         <td class="px-4 py-3 text-xs text-slate-300">${vitalSummary}</td>
-                        <td class="px-4 py-3 font-mono text-xs text-slate-400 truncate max-w-xs" title="${r.record_hash}">${r.record_hash.substring(0, 14)}...</td>
+                        <td class="px-4 py-3 font-mono text-xs text-slate-400 truncate max-w-xs" title="${escTxt(r.record_hash || '')}">${escTxt((r.record_hash || '').substring(0, 14))}...</td>
                         <td class="px-4 py-3">
                             <span class="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800">
                                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Sealed
                             </span>
                         </td>
                         <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
-                            <button onclick="openEditEhrModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-200 px-2 py-1 rounded border border-slate-700">Edit</button>
-                            <button onclick="openEhrHistoryModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">History</button>
+                            <button onclick="openEditEhrModal('${escTxt(r.record_uuid)}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-200 px-2 py-1 rounded border border-slate-700">Edit</button>
+                            <button onclick="openEhrHistoryModal('${escTxt(r.record_uuid)}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">History</button>
                             <button onclick="openPatientDocsModal(${Number(r.patient_id)}, '${escTxt(r.patient_name || 'Patient')}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-emerald-300 px-2 py-1 rounded border border-slate-700">Docs</button>
-                            <button onclick="viewQRCode('${r.qr_code_url}', '${r.record_uuid}')" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-[#1E2C48]">QR</button>
-                            <button onclick="verifyThisRecord('${r.record_uuid}')" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded border border-blue-800">Verify</button>
+                            <button onclick="viewQRCode('${escTxt(r.qr_code_url || '')}', '${escTxt(r.record_uuid)}')" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-[#1E2C48]">QR</button>
+                            <button onclick="verifyThisRecord('${escTxt(r.record_uuid)}')" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded border border-blue-800">Verify</button>
                         </td>
                     `;
                     tbody.appendChild(tr);

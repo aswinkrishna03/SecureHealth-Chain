@@ -11,6 +11,7 @@ import json
 import csv
 import io
 import os
+import re
 import uuid
 import datetime
 import urllib.parse
@@ -837,9 +838,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Access denied."})
                 return
+            safe_dl_name = re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(str(meta.get("original_filename") or "report")))[:120]
             self.send_response(200)
             self.send_header("Content-Type", meta.get("content_type") or "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="{meta["original_filename"]}"')
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_dl_name}"')
             self.send_header("Content-Length", str(len(data)))
             self.send_security_headers("no-store")
             self.end_headers()
@@ -3138,8 +3140,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(500, {"success": False, "message": "Stale Flower run manifest detected — model rejected."})
                 return
             accepted_distinct = sorted(set(manifest.get("accepted_hospitals") or []))
-            if len(accepted_distinct) < 4:
-                self.send_json(500, {"success": False, "message": f"Incomplete quorum: only {len(accepted_distinct)}/4 distinct hospitals verified."})
+            required_min = int(manifest.get("required_quorum") or governance_service.get_quorum_policy().get("min_participants", 2))
+            if len(accepted_distinct) < required_min:
+                self.send_json(500, {"success": False, "message": f"Incomplete quorum: only {len(accepted_distinct)}/{required_min} distinct hospitals verified."})
                 return
 
             gm_meta = _load_real_global_model_meta()
