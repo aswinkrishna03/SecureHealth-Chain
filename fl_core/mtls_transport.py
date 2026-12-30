@@ -211,6 +211,39 @@ def create_mtls_flower_grpc_server(
     )
 
     store = peer_store or PeerCertStore()
+
+    class _MTLSFlowerServiceServicer(FlowerServiceServicer):
+        """Captures Flower's per-stream UUID `cid` and binds it to the OpenSSL-verified mTLS peer cert."""
+
+        def __init__(self, cm, cert_store: PeerCertStore):
+            super().__init__(cm)
+            self._cert_store = cert_store
+            self._orig_factory = self.client_proxy_factory
+            self._tls = threading.local()
+
+            def _thread_local_factory(cid: str, bridge):
+                info = getattr(self._tls, "peer_info", None)
+                if info is not None:
+                    self._cert_store.record(cid, info)
+                    bound = getattr(self._tls, "bound_cids", None)
+                    if bound is not None:
+                        bound.append(cid)
+                return self._orig_factory(cid, bridge)
+
+            self.client_proxy_factory = _thread_local_factory
+
+        def Join(self, request_iterator, context):
+            self._tls.peer_info = extract_verified_peer_cert_info(context)
+            bound_cids = []
+            self._tls.bound_cids = bound_cids
+            try:
+                yield from super().Join(request_iterator, context)
+            finally:
+                self._tls.peer_info = None
+                self._tls.bound_cids = None
+                for c in bound_cids:
+                    self._cert_store.remove(c)
+
     creds = build_mtls_server_credentials(ca_cert_bytes, server_cert_bytes, server_key_bytes)
     interceptor = MutualTLSAuthInterceptor(identity_registry=identity_registry, peer_store=store)
     options = [
@@ -223,7 +256,7 @@ def create_mtls_flower_grpc_server(
         options=options,
         interceptors=[interceptor],
     )
-    servicer = FlowerServiceServicer(client_manager)
+    servicer = _MTLSFlowerServiceServicer(client_manager, store)
     add_FlowerServiceServicer_to_server(servicer, server)
     bound = server.add_secure_port(server_address, creds)
     if bound == 0:
