@@ -102,11 +102,29 @@ class DatabaseService:
         self.users_by_id: Dict[int, Dict[str, Any]] = {}
         self.ehr_cache: Dict[str, Dict[str, Any]] = {}
         self.edge_updates_cache: Dict[str, Dict[str, Any]] = {}
+        self.sessions_cache: Dict[str, Dict[str, Any]] = {}
+        self.reset_tokens_cache: Dict[str, Dict[str, Any]] = {}
+        self.mfa_challenges_cache: Dict[str, Dict[str, Any]] = {}
         self.audit_cache: List[Dict[str, Any]] = []
         self.fl_cache: List[Dict[str, Any]] = []
         
-        # Populate initial default records for fallback
-        self._seed_in_memory_defaults()
+        # Populate initial default records only when DISABLE_DEMO_SEED is not enabled
+        if os.environ.get("DISABLE_DEMO_SEED", "0") != "1":
+            self._seed_in_memory_defaults()
+        else:
+            boot_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+            boot_pw = os.environ.get("BOOTSTRAP_ADMIN_PASSWORD", "")
+            if boot_email and boot_pw:
+                boot_user = {
+                    "id": 1, "name": "System Administrator", "email": boot_email,
+                    "password_hash": hash_password(boot_pw), "role": "admin",
+                    "hospital_id": "CENTRAL-HQ", "hospital_name": "Health Network Central Coordinator",
+                    "specialty": "Central FL Architecture", "license_number": "ADMIN-0001",
+                    "is_head_doctor": False, "doctor_hash": None, "is_verified": True,
+                    "eth_address": None, "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                }
+                self.users_cache[boot_email] = boot_user
+                self.users_by_id[1] = boot_user
         
         # Attempt MySQL connection
         self.init_database()
@@ -407,6 +425,66 @@ class DatabaseService:
             self._ensure_column_exists(cursor, "users", "is_head_doctor", "BOOLEAN DEFAULT FALSE")
             self._ensure_column_exists(cursor, "users", "doctor_hash", "VARCHAR(66) DEFAULT NULL")
             self._ensure_column_exists(cursor, "users", "is_verified", "BOOLEAN DEFAULT TRUE")
+            self._ensure_column_exists(cursor, "users", "mfa_enabled", "BOOLEAN DEFAULT FALSE")
+            self._ensure_column_exists(cursor, "users", "mfa_secret", "VARCHAR(255) DEFAULT NULL")
+            self._ensure_column_exists(cursor, "users", "mfa_recovery_hashes", "JSON DEFAULT NULL")
+            self._ensure_column_exists(cursor, "users", "failed_login_attempts", "INT DEFAULT 0")
+            self._ensure_column_exists(cursor, "users", "locked_until", "DOUBLE DEFAULT NULL")
+            self._ensure_column_exists(cursor, "users", "password_changed_at", "TIMESTAMP NULL DEFAULT NULL")
+            try:
+                cursor.execute("ALTER TABLE users MODIFY COLUMN mfa_secret VARCHAR(255) DEFAULT NULL;")
+            except Exception:
+                pass
+            try:
+                cursor.execute("ALTER TABLE users MODIFY COLUMN locked_until DOUBLE DEFAULT NULL;")
+            except Exception:
+                pass
+
+            # Table 2B: Persistent user_sessions (stores SHA-256 token digests only)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    token_hash VARCHAR(64) NOT NULL UNIQUE,
+                    user_id INT NOT NULL,
+                    ip_address VARCHAR(64) DEFAULT NULL,
+                    user_agent VARCHAR(255) DEFAULT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    expires_at DOUBLE NOT NULL,
+                    INDEX idx_session_user (user_id),
+                    INDEX idx_session_exp (expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # Table 2C: Single-use password_reset_tokens (SHA-256 digests only)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    token_hash VARCHAR(64) NOT NULL UNIQUE,
+                    user_id INT NOT NULL,
+                    expires_at DOUBLE NOT NULL,
+                    used BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_reset_user (user_id),
+                    INDEX idx_reset_exp (expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # Table 2D: Persistent MFA login & setup challenges (SHA-256 digests only)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS mfa_challenges (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    challenge_hash VARCHAR(64) NOT NULL UNIQUE,
+                    user_id INT NOT NULL,
+                    challenge_type ENUM('login', 'setup') NOT NULL,
+                    secret_encrypted VARCHAR(255) DEFAULT NULL,
+                    ip_address VARCHAR(64) DEFAULT NULL,
+                    expires_at DOUBLE NOT NULL,
+                    used BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_mfa_user (user_id),
+                    INDEX idx_mfa_exp (expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
 
             # Table 3: ehr_records
             cursor.execute("""
@@ -987,6 +1065,497 @@ class DatabaseService:
 
     def get_fl_history(self) -> List[Dict[str, Any]]:
         return self.fl_cache
+
+    # ==========================================
+    # PERSISTENT SESSION & ACCOUNT SECURITY METHODS
+    # ==========================================
+    def create_session(self, token_hash: str, user: Dict[str, Any], expires_at: float,
+                       ip_address: str = "", user_agent: str = "") -> Dict[str, Any]:
+        safe_ua = (user_agent or "")[:250]
+        safe_ip = (ip_address or "")[:60]
+        session_obj = {
+            "token_hash": token_hash,
+            "user_id": user["id"],
+            "user": user,
+            "ip_address": safe_ip,
+            "user_agent": safe_ua,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "expires_at": float(expires_at)
+        }
+        self.sessions_cache[token_hash] = session_obj
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+                cursor.execute("DELETE FROM user_sessions WHERE expires_at < %s;", (now_ts,))
+                cursor.execute("""
+                    INSERT INTO user_sessions (token_hash, user_id, ip_address, user_agent, expires_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at), ip_address = VALUES(ip_address), user_agent = VALUES(user_agent);
+                """, (token_hash, user["id"], safe_ip, safe_ua, float(expires_at)))
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+        return session_obj
+
+    def get_session(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        cached = self.sessions_cache.get(token_hash)
+        if cached:
+            if cached["expires_at"] < now_ts:
+                self.delete_session(token_hash)
+                return None
+            return cached
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM user_sessions WHERE token_hash = %s LIMIT 1;", (token_hash,))
+                row = cursor.fetchone()
+                cursor.close()
+                conn.close()
+                if not row:
+                    return None
+                if float(row["expires_at"]) < now_ts:
+                    self.delete_session(token_hash)
+                    return None
+                user_row = self.get_user_by_id(int(row["user_id"]))
+                if not user_row:
+                    return None
+                safe_user = {
+                    key: user_row.get(key)
+                    for key in ("id", "name", "email", "role", "hospital_id", "hospital_name", "specialty", "license_number", "is_head_doctor", "doctor_hash", "is_verified", "mfa_enabled")
+                }
+                safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
+                safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
+                safe_user["hospital_id"] = safe_user.get("hospital_id") or "HOSP-METRO-01"
+                safe_user["mfa_enabled"] = bool(safe_user.get("mfa_enabled", False))
+                session_obj = {
+                    "token_hash": token_hash,
+                    "user_id": safe_user["id"],
+                    "user": safe_user,
+                    "ip_address": row.get("ip_address") or "",
+                    "user_agent": row.get("user_agent") or "",
+                    "created_at": row["created_at"].isoformat() if isinstance(row.get("created_at"), (datetime.date, datetime.datetime)) else str(row.get("created_at") or ""),
+                    "expires_at": float(row["expires_at"])
+                }
+                self.sessions_cache[token_hash] = session_obj
+                return session_obj
+            except Exception as e:
+                self.last_error = str(e)
+        return None
+
+    def delete_session(self, token_hash: str) -> None:
+        self.sessions_cache.pop(token_hash, None)
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM user_sessions WHERE token_hash = %s;", (token_hash,))
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+
+    def delete_other_sessions(self, user_id: int, keep_token_hash: Optional[str] = None) -> int:
+        removed = 0
+        for th in list(self.sessions_cache.keys()):
+            s = self.sessions_cache.get(th)
+            if s and int(s.get("user_id", -1)) == int(user_id) and th != keep_token_hash:
+                self.sessions_cache.pop(th, None)
+                removed += 1
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                if keep_token_hash:
+                    cursor.execute("DELETE FROM user_sessions WHERE user_id = %s AND token_hash <> %s;", (user_id, keep_token_hash))
+                else:
+                    cursor.execute("DELETE FROM user_sessions WHERE user_id = %s;", (user_id,))
+                removed = max(removed, cursor.rowcount or 0)
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+        return removed
+
+    def list_user_sessions(self, user_id: int, current_token_hash: str = "") -> List[Dict[str, Any]]:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        items: List[Dict[str, Any]] = []
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT token_hash, ip_address, user_agent, created_at, expires_at FROM user_sessions WHERE user_id = %s AND expires_at >= %s ORDER BY created_at DESC LIMIT 20;", (user_id, now_ts))
+                rows = cursor.fetchall()
+                cursor.close()
+                conn.close()
+                for r in rows:
+                    items.append({
+                        "session_id": r["token_hash"][:10],
+                        "ip_address": r.get("ip_address") or "unknown",
+                        "user_agent": r.get("user_agent") or "Browser",
+                        "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), (datetime.date, datetime.datetime)) else str(r.get("created_at") or ""),
+                        "is_current": (r["token_hash"] == current_token_hash)
+                    })
+                return items
+            except Exception as e:
+                self.last_error = str(e)
+        for th, s in self.sessions_cache.items():
+            if int(s.get("user_id", -1)) == int(user_id) and s.get("expires_at", 0) >= now_ts:
+                items.append({
+                    "session_id": th[:10],
+                    "ip_address": s.get("ip_address") or "unknown",
+                    "user_agent": s.get("user_agent") or "Browser",
+                    "created_at": s.get("created_at") or "",
+                    "is_current": (th == current_token_hash)
+                })
+        return items
+
+    def update_user_password(self, user_id: int, new_password_hash: str) -> bool:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if user_id in self.users_by_id:
+            self.users_by_id[user_id]["password_hash"] = new_password_hash
+            self.users_by_id[user_id]["password_changed_at"] = now_iso
+            em = self.users_by_id[user_id].get("email")
+            if em and em in self.users_cache:
+                self.users_cache[em]["password_hash"] = new_password_hash
+                self.users_cache[em]["password_changed_at"] = now_iso
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET password_hash = %s, password_changed_at = CURRENT_TIMESTAMP WHERE id = %s;", (new_password_hash, user_id))
+                cursor.close()
+                conn.close()
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        return True
+
+    def update_user_mfa(self, user_id: int, mfa_enabled: bool, mfa_secret: Optional[str]) -> bool:
+        if user_id in self.users_by_id:
+            self.users_by_id[user_id]["mfa_enabled"] = mfa_enabled
+            self.users_by_id[user_id]["mfa_secret"] = mfa_secret
+            em = self.users_by_id[user_id].get("email")
+            if em and em in self.users_cache:
+                self.users_cache[em]["mfa_enabled"] = mfa_enabled
+                self.users_cache[em]["mfa_secret"] = mfa_secret
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET mfa_enabled = %s, mfa_secret = %s WHERE id = %s;", (bool(mfa_enabled), mfa_secret, user_id))
+                cursor.close()
+                conn.close()
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        return True
+
+    def create_password_reset_token(self, token_hash: str, user_id: int, expires_at: float) -> bool:
+        # Invalidate any previous unused tokens for this user
+        for th, rec in list(self.reset_tokens_cache.items()):
+            if int(rec.get("user_id", -1)) == int(user_id):
+                self.reset_tokens_cache.pop(th, None)
+        self.reset_tokens_cache[token_hash] = {
+            "token_hash": token_hash,
+            "user_id": int(user_id),
+            "expires_at": float(expires_at),
+            "used": False
+        }
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+                cursor.execute("DELETE FROM password_reset_tokens WHERE expires_at < %s OR used = TRUE;", (now_ts,))
+                cursor.execute("UPDATE password_reset_tokens SET used = TRUE WHERE user_id = %s AND used = FALSE;", (user_id,))
+                cursor.execute(
+                    "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, used) VALUES (%s, %s, %s, FALSE);",
+                    (token_hash, user_id, float(expires_at))
+                )
+                cursor.close()
+                conn.close()
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        return True
+
+    def consume_password_reset_token(self, token_hash: str) -> Optional[int]:
+        """Atomically verifies and marks a single-use reset token consumed. Returns user_id or None."""
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT user_id, expires_at, used FROM password_reset_tokens WHERE token_hash = %s LIMIT 1;",
+                    (token_hash,)
+                )
+                row = cursor.fetchone()
+                if not row or bool(row.get("used")) or float(row["expires_at"]) < now_ts:
+                    cursor.close()
+                    conn.close()
+                    return None
+                cursor.execute(
+                    "UPDATE password_reset_tokens SET used = TRUE WHERE token_hash = %s AND used = FALSE;",
+                    (token_hash,)
+                )
+                updated = cursor.rowcount or 0
+                cursor.close()
+                conn.close()
+                if updated == 0:
+                    return None
+                self.reset_tokens_cache.pop(token_hash, None)
+                return int(row["user_id"])
+            except Exception as e:
+                self.last_error = str(e)
+                return None
+        rec = self.reset_tokens_cache.get(token_hash)
+        if not rec or rec.get("used") or float(rec.get("expires_at", 0)) < now_ts:
+            return None
+        rec["used"] = True
+        return int(rec["user_id"])
+
+    # ==========================================
+    # DB-BACKED LOGIN LOCKOUT, MFA CHALLENGES & RECOVERY CODES
+    # ==========================================
+    def get_user_lockout_remaining(self, user_id: int) -> int:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT locked_until FROM users WHERE id = %s LIMIT 1;", (user_id,))
+                row = cursor.fetchone()
+                cursor.close()
+                conn.close()
+                if row and row.get("locked_until"):
+                    rem = int(float(row["locked_until"]) - now_ts)
+                    return max(0, rem)
+                return 0
+            except Exception as e:
+                self.last_error = str(e)
+        u = self.users_by_id.get(user_id)
+        if u and u.get("locked_until"):
+            return max(0, int(float(u["locked_until"]) - now_ts))
+        return 0
+
+    def record_db_login_failure(self, user_id: int, max_attempts: int = 5, lockout_seconds: int = 900) -> Dict[str, Any]:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        attempts = 1
+        locked_until = None
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT failed_login_attempts, locked_until FROM users WHERE id = %s LIMIT 1;", (user_id,))
+                row = cursor.fetchone()
+                prev = int(row.get("failed_login_attempts") or 0) if row else 0
+                prev_lock = float(row["locked_until"]) if (row and row.get("locked_until")) else 0.0
+                if prev_lock and prev_lock < now_ts:
+                    prev = 0
+                attempts = prev + 1
+                if attempts >= max_attempts:
+                    locked_until = now_ts + lockout_seconds
+                cursor.execute(
+                    "UPDATE users SET failed_login_attempts = %s, locked_until = %s WHERE id = %s;",
+                    (attempts, locked_until, user_id)
+                )
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+        else:
+            u = self.users_by_id.get(user_id)
+            if u:
+                prev = int(u.get("failed_login_attempts") or 0)
+                if u.get("locked_until") and float(u["locked_until"]) < now_ts:
+                    prev = 0
+                attempts = prev + 1
+                if attempts >= max_attempts:
+                    locked_until = now_ts + lockout_seconds
+                u["failed_login_attempts"] = attempts
+                u["locked_until"] = locked_until
+        return {
+            "locked": locked_until is not None,
+            "retry_after": lockout_seconds if locked_until else 0,
+            "remaining": max(0, max_attempts - attempts)
+        }
+
+    def clear_db_login_lockout(self, user_id: int) -> None:
+        if user_id in self.users_by_id:
+            self.users_by_id[user_id]["failed_login_attempts"] = 0
+            self.users_by_id[user_id]["locked_until"] = None
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = %s;", (user_id,))
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+
+    def create_mfa_challenge(self, challenge_hash: str, user_id: int, challenge_type: str,
+                             expires_at: float, secret_encrypted: Optional[str] = None, ip_address: str = "") -> None:
+        safe_ip = (ip_address or "")[:60]
+        if challenge_type == "setup":
+            for ch, rec in list(self.mfa_challenges_cache.items()):
+                if int(rec.get("user_id", -1)) == int(user_id) and rec.get("challenge_type") == "setup":
+                    self.mfa_challenges_cache.pop(ch, None)
+        self.mfa_challenges_cache[challenge_hash] = {
+            "challenge_hash": challenge_hash,
+            "user_id": int(user_id),
+            "challenge_type": challenge_type,
+            "secret_encrypted": secret_encrypted,
+            "ip_address": safe_ip,
+            "expires_at": float(expires_at),
+            "used": False
+        }
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+                cursor.execute("DELETE FROM mfa_challenges WHERE expires_at < %s OR used = TRUE;", (now_ts,))
+                if challenge_type == "setup":
+                    cursor.execute("UPDATE mfa_challenges SET used = TRUE WHERE user_id = %s AND challenge_type = 'setup' AND used = FALSE;", (user_id,))
+                cursor.execute(
+                    "INSERT INTO mfa_challenges (challenge_hash, user_id, challenge_type, secret_encrypted, ip_address, expires_at, used) VALUES (%s, %s, %s, %s, %s, %s, FALSE);",
+                    (challenge_hash, user_id, challenge_type, secret_encrypted, safe_ip, float(expires_at))
+                )
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+
+    def get_mfa_challenge(self, challenge_hash: str, challenge_type: str = "login") -> Optional[Dict[str, Any]]:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT * FROM mfa_challenges WHERE challenge_hash = %s AND challenge_type = %s AND used = FALSE LIMIT 1;",
+                    (challenge_hash, challenge_type)
+                )
+                row = cursor.fetchone()
+                cursor.close()
+                conn.close()
+                if not row or float(row["expires_at"]) < now_ts:
+                    return None
+                return dict(row)
+            except Exception as e:
+                self.last_error = str(e)
+        rec = self.mfa_challenges_cache.get(challenge_hash)
+        if not rec or rec.get("used") or rec.get("challenge_type") != challenge_type or float(rec.get("expires_at", 0)) < now_ts:
+            return None
+        return rec
+
+    def get_latest_mfa_setup_challenge(self, user_id: int) -> Optional[Dict[str, Any]]:
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT * FROM mfa_challenges WHERE user_id = %s AND challenge_type = 'setup' AND used = FALSE AND expires_at >= %s ORDER BY id DESC LIMIT 1;",
+                    (user_id, now_ts)
+                )
+                row = cursor.fetchone()
+                cursor.close()
+                conn.close()
+                return dict(row) if row else None
+            except Exception as e:
+                self.last_error = str(e)
+        candidates = [
+            r for r in self.mfa_challenges_cache.values()
+            if int(r.get("user_id", -1)) == int(user_id) and r.get("challenge_type") == "setup"
+            and not r.get("used") and float(r.get("expires_at", 0)) >= now_ts
+        ]
+        return candidates[-1] if candidates else None
+
+    def consume_mfa_challenge(self, challenge_hash: str) -> bool:
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE mfa_challenges SET used = TRUE WHERE challenge_hash = %s AND used = FALSE;", (challenge_hash,))
+                ok = (cursor.rowcount or 0) > 0
+                cursor.close()
+                conn.close()
+                self.mfa_challenges_cache.pop(challenge_hash, None)
+                return ok
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        rec = self.mfa_challenges_cache.get(challenge_hash)
+        if not rec or rec.get("used"):
+            return False
+        rec["used"] = True
+        return True
+
+    def set_mfa_recovery_hashes(self, user_id: int, hashes: List[str]) -> bool:
+        if user_id in self.users_by_id:
+            self.users_by_id[user_id]["mfa_recovery_hashes"] = list(hashes)
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET mfa_recovery_hashes = %s WHERE id = %s;", (json.dumps(hashes), user_id))
+                cursor.close()
+                conn.close()
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        return True
+
+    def consume_mfa_recovery_code(self, user_id: int, code_hash: str) -> bool:
+        raw_hashes: List[str] = []
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT mfa_recovery_hashes FROM users WHERE id = %s LIMIT 1;", (user_id,))
+                row = cursor.fetchone()
+                val = row.get("mfa_recovery_hashes") if row else None
+                if isinstance(val, str):
+                    raw_hashes = json.loads(val)
+                elif isinstance(val, list):
+                    raw_hashes = val
+                match_idx = next((i for i, h in enumerate(raw_hashes) if hmac.compare_digest(h, code_hash)), None)
+                if match_idx is None:
+                    cursor.close()
+                    conn.close()
+                    return False
+                raw_hashes.pop(match_idx)
+                cursor.execute("UPDATE users SET mfa_recovery_hashes = %s WHERE id = %s;", (json.dumps(raw_hashes), user_id))
+                cursor.close()
+                conn.close()
+                if user_id in self.users_by_id:
+                    self.users_by_id[user_id]["mfa_recovery_hashes"] = list(raw_hashes)
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        u = self.users_by_id.get(user_id)
+        if not u:
+            return False
+        raw_hashes = list(u.get("mfa_recovery_hashes") or [])
+        match_idx = next((i for i, h in enumerate(raw_hashes) if hmac.compare_digest(h, code_hash)), None)
+        if match_idx is None:
+            return False
+        raw_hashes.pop(match_idx)
+        u["mfa_recovery_hashes"] = raw_hashes
+        return True
 
     def get_status(self) -> Dict[str, Any]:
         if not self.is_connected:

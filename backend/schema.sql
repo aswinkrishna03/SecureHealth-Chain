@@ -33,9 +33,55 @@ CREATE TABLE IF NOT EXISTS users (
     doctor_hash VARCHAR(66) DEFAULT NULL, -- On-chain cryptographic doctor identity hash
     is_verified BOOLEAN DEFAULT TRUE,
     eth_address VARCHAR(42) DEFAULT NULL,
+    mfa_enabled BOOLEAN DEFAULT FALSE,
+    mfa_secret VARCHAR(255) DEFAULT NULL,
+    mfa_recovery_hashes JSON DEFAULT NULL,
+    failed_login_attempts INT DEFAULT 0,
+    locked_until DOUBLE DEFAULT NULL,
+    password_changed_at TIMESTAMP NULL DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_email (email),
     INDEX idx_hospital (hospital_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 2B. Persistent Authenticated Sessions (stores only SHA-256 token digests)
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    user_id INT NOT NULL,
+    ip_address VARCHAR(64) DEFAULT NULL,
+    user_agent VARCHAR(255) DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_at DOUBLE NOT NULL,
+    INDEX idx_session_user (user_id),
+    INDEX idx_session_exp (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 2C. Single-Use Password Reset Tokens (stores only SHA-256 token digests)
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    user_id INT NOT NULL,
+    expires_at DOUBLE NOT NULL,
+    used BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_reset_user (user_id),
+    INDEX idx_reset_exp (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 2D. Persistent MFA Login & Enrollment Challenges (SHA-256 digests only)
+CREATE TABLE IF NOT EXISTS mfa_challenges (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    challenge_hash VARCHAR(64) NOT NULL UNIQUE,
+    user_id INT NOT NULL,
+    challenge_type ENUM('login', 'setup') NOT NULL,
+    secret_encrypted VARCHAR(255) DEFAULT NULL,
+    ip_address VARCHAR(64) DEFAULT NULL,
+    expires_at DOUBLE NOT NULL,
+    used BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_mfa_user (user_id),
+    INDEX idx_mfa_exp (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 3. Electronic Health Records (EHR) Table

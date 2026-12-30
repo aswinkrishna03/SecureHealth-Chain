@@ -16,7 +16,7 @@ import zipfile
 from typing import Any, Dict
 
 import numpy as np
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 
 DATASET_PATH = os.path.join(os.path.dirname(__file__), "dataset", "heart_disease.csv")
@@ -25,12 +25,15 @@ SYNTHEA_ZIP_PATH = os.environ.get(
     os.path.join(os.path.expanduser("~"), "Downloads", "synthea_sample_data_csv_latest.zip"),
 )
 SAVED_MODEL_PATH = os.path.join(os.path.dirname(__file__), "global_disease_model.json")
-HEART_FEATURES = ["age", "sex", "cp", "trestbps", "chol", "fbs", "restecg", "thalach", "exang", "oldpeak", "slope", "ca", "thal"]
+HEART_FEATURES = [
+    "age_z", "sex", "cp_typical", "cp_atypical", "cp_nonanginal", "cp_asymptomatic",
+    "trestbps_z", "chol_z", "fbs", "restecg", "thalach_z", "exang", "oldpeak_z",
+]
 SYNTHEA_FEATURES = ["age", "sex", "bmi", "systolic_bp", "diastolic_bp", "glucose", "hba1c", "cholesterol", "heart_rate"]
 DP_DELTA = 1e-5
 DP_CLIP_NORM = 1.0
-DP_LEARNING_RATE = 0.1
-LOCAL_STEPS = 10
+DP_LEARNING_RATE = 0.35
+LOCAL_STEPS = 2
 CKKS_POLY_MODULUS_DEGREE = 8192
 CKKS_COEFF_MOD_BIT_SIZES = [60, 40, 40, 60]
 CKKS_GLOBAL_SCALE = 2 ** 40
@@ -38,42 +41,81 @@ RDP_ORDERS = np.unique(np.concatenate((np.arange(1.25, 10.0, 0.25), np.arange(10
 RAW_RANGES = {
     "age": (18, 120), "sex": (0, 1), "cp": (0, 3), "trestbps": (50, 260),
     "chol": (50, 700), "fbs": (0, 1), "restecg": (0, 2), "thalach": (30, 250),
-    "exang": (0, 1), "oldpeak": (0, 10), "slope": (0, 2), "ca": (0, 4), "thal": (0, 3),
-    "target": (0, 1),
+    "exang": (0, 1), "oldpeak": (-3, 10), "target": (0, 1),
+}
+# Fixed public clinical normalization priors (prevents cross-hospital data leakage)
+CLINICAL_PRIOR_MEDIANS = {
+    "age": 54.0, "sex": 1.0, "cp": 2.0, "trestbps": 130.0, "chol": 230.0,
+    "fbs": 0.0, "restecg": 0.0, "thalach": 140.0, "exang": 0.0, "oldpeak": 0.5,
 }
 
 
 def _load_heart_silos():
     silos = {}
     rejected_rows = 0
+    integer_fields = {"sex", "cp", "fbs", "restecg", "exang", "target"}
     with open(DATASET_PATH, newline="", encoding="utf-8") as source:
         for row in csv.DictReader(source):
             try:
-                values = {key: float(row[key]) for key in RAW_RANGES}
-                valid = all(
-                    np.isfinite(value) and RAW_RANGES[key][0] <= value <= RAW_RANGES[key][1]
-                    for key, value in values.items()
-                )
-                integer_fields = ["sex", "cp", "fbs", "restecg", "exang", "slope", "ca", "thal", "target"]
-                valid = valid and all(values[key].is_integer() for key in integer_fields)
+                raw_target = row.get("target", "").strip()
+                if raw_target == "":
+                    rejected_rows += 1
+                    continue
+                target_val = float(raw_target)
+                if not np.isfinite(target_val) or target_val not in (0.0, 1.0):
+                    rejected_rows += 1
+                    continue
+
+                values = {}
+                valid = True
+                for key, (low, high) in RAW_RANGES.items():
+                    if key == "target":
+                        continue
+                    raw = (row.get(key) or "").strip()
+                    if raw in ("", "?"):
+                        values[key] = CLINICAL_PRIOR_MEDIANS[key]
+                        continue
+                    val = float(raw)
+                    if not np.isfinite(val):
+                        valid = False
+                        break
+                    if key in ("chol", "trestbps") and val == 0:
+                        values[key] = CLINICAL_PRIOR_MEDIANS[key]
+                        continue
+                    if not low <= val <= high:
+                        valid = False
+                        break
+                    if key in integer_fields and not val.is_integer():
+                        valid = False
+                        break
+                    values[key] = val
                 if not valid:
                     rejected_rows += 1
                     continue
-                name = row.get("hospital_id") or "Hospital-A"
+
+                name = (row.get("hospital_id") or "Hospital-A").strip()
+                cp_int = int(values["cp"])
                 features = [
-                    values["age"] / 100.0, values["sex"], values["cp"] / 3.0,
-                    values["trestbps"] / 200.0, values["chol"] / 400.0,
-                    values["fbs"], values["restecg"] / 2.0,
-                    values["thalach"] / 220.0, values["exang"],
-                    values["oldpeak"] / 6.0, values["slope"] / 2.0,
-                    values["ca"] / 3.0, values["thal"] / 3.0,
+                    (values["age"] - 54.0) / 10.0,
+                    values["sex"],
+                    1.0 if cp_int == 0 else 0.0,
+                    1.0 if cp_int == 1 else 0.0,
+                    1.0 if cp_int == 2 else 0.0,
+                    1.0 if cp_int == 3 else 0.0,
+                    (values["trestbps"] - 130.0) / 18.0,
+                    (values["chol"] - 230.0) / 55.0,
+                    values["fbs"],
+                    values["restecg"] / 2.0,
+                    (values["thalach"] - 140.0) / 25.0,
+                    values["exang"],
+                    (values["oldpeak"] - 0.8) / 1.0,
                 ]
-                silos.setdefault(name, []).append((features, int(values["target"])))
+                silos.setdefault(name, []).append((features, int(target_val)))
             except (KeyError, TypeError, ValueError):
                 rejected_rows += 1
     if not silos:
         raise ValueError("The heart disease dataset is empty")
-    return silos, rejected_rows, HEART_FEATURES, "bundled heart-disease sample"
+    return silos, rejected_rows, HEART_FEATURES, "UCI 4-Hospital Heart Disease Cohort (Cleveland, Hungarian, Zurich, VA)"
 
 
 def _load_synthea_silos(zip_path):
@@ -206,8 +248,143 @@ def _load_synthea_silos(zip_path):
     return silos, rejected_rows, feature_names, "Synthea synthetic EHR (diabetes/prediabetes label)"
 
 
-def load_silos():
-    if os.path.isfile(SYNTHEA_ZIP_PATH):
+CARDIO_68K_PATH = os.path.join(os.path.dirname(__file__), "dataset", "cardio_68k_clean.csv")
+FRAMINGHAM_PATH = os.path.join(os.path.dirname(__file__), "dataset", "framingham.csv")
+HEART_FAILURE_PATH = os.path.join(os.path.dirname(__file__), "dataset", "heart_failure.csv")
+CARDIO_68K_FEATURES = ["age_z", "sex", "bmi_z", "ap_hi_z", "ap_lo_z", "pulse_pressure_z", "cholesterol", "glucose", "smoke", "alco", "active"]
+FRAMINGHAM_FEATURES = ["sex", "age_z", "smoker", "cigs_z", "bp_meds", "prev_stroke", "prev_hyp", "diabetes", "chol_z", "sys_bp_z", "dia_bp_z", "bmi_z", "hr_z", "gluc_z"]
+HEART_FAILURE_FEATURES = ["age_z", "anaemia", "cpk_z", "diabetes", "ef_z", "high_bp", "platelets_z", "creatinine_z", "sodium_z", "sex", "smoking", "time_z"]
+VIRTUAL_HOSPITALS = ("Metro-Health", "Apollo-Healthcare", "Aster-Medcity", "City-Central")
+
+
+def _assign_silo(key: str) -> str:
+    idx = int(hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:8], 16) % len(VIRTUAL_HOSPITALS)
+    return VIRTUAL_HOSPITALS[idx]
+
+
+def _load_cardio_68k_silos():
+    silos = {}
+    rejected = 0
+    with open(CARDIO_68K_PATH, newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            try:
+                age = float(row["age"]) / 365.25
+                h = float(row["height"])
+                w = float(row["weight"])
+                ap_hi = float(row["ap_hi"])
+                ap_lo = float(row["ap_lo"])
+                if not (18 <= age <= 100 and 120 <= h <= 220 and 30 <= w <= 200 and 60 <= ap_hi <= 250 and 40 <= ap_lo <= 160 and ap_hi > ap_lo):
+                    rejected += 1
+                    continue
+                bmi = w / ((h / 100.0) ** 2)
+                pp = ap_hi - ap_lo
+                features = [
+                    (age - 53.0) / 6.8,
+                    float(row["gender"]) - 1.0,
+                    (bmi - 27.5) / 5.0,
+                    (ap_hi - 127.0) / 17.0,
+                    (ap_lo - 81.0) / 9.5,
+                    (pp - 46.0) / 12.0,
+                    float(row["cholesterol"]) - 1.0,
+                    float(row["gluc"]) - 1.0,
+                    float(row["smoke"]),
+                    float(row["alco"]),
+                    float(row["active"]),
+                ]
+                lbl = int(row["cardio"])
+                silos.setdefault(_assign_silo(row.get("id", "0")), []).append((features, lbl))
+            except (KeyError, TypeError, ValueError):
+                rejected += 1
+    if not silos:
+        raise ValueError("cardio_68k_clean.csv is empty")
+    return silos, rejected, CARDIO_68K_FEATURES, "Cardiovascular Disease Cohort (68,613 cleaned patients)"
+
+
+def _load_framingham_silos():
+    priors = {"cigsPerDay": 0.0, "BPMeds": 0.0, "totChol": 234.0, "BMI": 25.4, "heartRate": 75.0, "glucose": 78.0}
+    silos = {}
+    rejected = 0
+    with open(FRAMINGHAM_PATH, newline="", encoding="utf-8") as source:
+        for idx, row in enumerate(csv.DictReader(source)):
+            try:
+                def fval(col):
+                    raw = (row.get(col) or "").strip()
+                    if raw in ("", "NA", "?"):
+                        return priors[col]
+                    return float(raw)
+                features = [
+                    float(row["male"]),
+                    (float(row["age"]) - 49.6) / 8.6,
+                    float(row["currentSmoker"]),
+                    (fval("cigsPerDay") - 9.0) / 12.0,
+                    fval("BPMeds"),
+                    float(row["prevalentStroke"]),
+                    float(row["prevalentHyp"]),
+                    float(row["diabetes"]),
+                    (fval("totChol") - 236.0) / 44.0,
+                    (float(row["sysBP"]) - 132.0) / 22.0,
+                    (float(row["diaBP"]) - 83.0) / 12.0,
+                    (fval("BMI") - 25.8) / 4.1,
+                    (fval("heartRate") - 76.0) / 12.0,
+                    (fval("glucose") - 82.0) / 24.0,
+                ]
+                lbl = int(row["TenYearCHD"])
+                silos.setdefault(_assign_silo(f"fram-{idx}"), []).append((features, lbl))
+            except (KeyError, TypeError, ValueError):
+                rejected += 1
+    if not silos:
+        raise ValueError("framingham.csv is empty")
+    return silos, rejected, FRAMINGHAM_FEATURES, "Framingham Heart Study Cohort (4,240 patients, 10-year CHD risk)"
+
+
+def _load_heart_failure_silos():
+    silos = {}
+    rejected = 0
+    with open(HEART_FAILURE_PATH, newline="", encoding="utf-8") as source:
+        for idx, row in enumerate(csv.DictReader(source)):
+            try:
+                features = [
+                    (float(row["age"]) - 60.8) / 11.9,
+                    float(row["anaemia"]),
+                    (float(row["creatinine_phosphokinase"]) - 581.0) / 970.0,
+                    float(row["diabetes"]),
+                    (float(row["ejection_fraction"]) - 38.1) / 11.8,
+                    float(row["high_blood_pressure"]),
+                    (float(row["platelets"]) - 263000.0) / 97800.0,
+                    (float(row["serum_creatinine"]) - 1.39) / 1.03,
+                    (float(row["serum_sodium"]) - 136.6) / 4.4,
+                    float(row["sex"]),
+                    float(row["smoking"]),
+                    (float(row["time"]) - 130.0) / 77.6,
+                ]
+                lbl = int(row["DEATH_EVENT"])
+                silos.setdefault(_assign_silo(f"hf-{idx}"), []).append((features, lbl))
+            except (KeyError, TypeError, ValueError):
+                rejected += 1
+    if not silos:
+        raise ValueError("heart_failure.csv is empty")
+    return silos, rejected, HEART_FAILURE_FEATURES, "UCI Heart Failure Clinical Records (299 patients)"
+
+
+def list_available_datasets():
+    items = [
+        {"key": "uci_4hospitals", "name": "UCI 4-Hospital Heart Disease", "patients": 920, "hospitals": 4, "available": os.path.isfile(DATASET_PATH), "note": "Cleveland, Hungarian, Zurich, VA (real independent hospitals)"},
+        {"key": "cardio_68k", "name": "Cardiovascular Disease Cohort", "patients": 68613, "hospitals": 4, "available": os.path.isfile(CARDIO_68K_PATH), "note": "Large-scale cleaned cohort (1,387 outliers removed)"},
+        {"key": "framingham", "name": "Framingham Heart Study", "patients": 4240, "hospitals": 4, "available": os.path.isfile(FRAMINGHAM_PATH), "note": "10-year CHD longitudinal risk cohort (15.2% positive)"},
+        {"key": "heart_failure", "name": "UCI Heart Failure Records", "patients": 299, "hospitals": 4, "available": os.path.isfile(HEART_FAILURE_PATH), "note": "Clinical heart failure survival cohort"},
+    ]
+    return [item for item in items if item["available"]]
+
+
+def load_silos(dataset_key: str = "uci_4hospitals"):
+    key = (dataset_key or "uci_4hospitals").strip().lower()
+    if key == "cardio_68k" and os.path.isfile(CARDIO_68K_PATH):
+        return _load_cardio_68k_silos()
+    if key == "framingham" and os.path.isfile(FRAMINGHAM_PATH):
+        return _load_framingham_silos()
+    if key == "heart_failure" and os.path.isfile(HEART_FAILURE_PATH):
+        return _load_heart_failure_silos()
+    if key == "synthea" and os.path.isfile(SYNTHEA_ZIP_PATH):
         return _load_synthea_silos(SYNTHEA_ZIP_PATH)
     return _load_heart_silos()
 
@@ -263,7 +440,7 @@ def _homomorphic_weighted_average(encrypted_updates, total_samples):
     return encrypted_average
 
 
-def run_federated_training(rounds: int = 3, epsilon: float = 1.0) -> Dict[str, Any]:
+def run_federated_training(rounds: int = 3, epsilon: float = 1.0, dataset: str = "uci_4hospitals") -> Dict[str, Any]:
     if not isinstance(rounds, int) or not 1 <= rounds <= 20:
         raise ValueError("rounds must be between 1 and 20")
     if not 0.1 <= float(epsilon) <= 10:
@@ -275,7 +452,7 @@ def run_federated_training(rounds: int = 3, epsilon: float = 1.0) -> Dict[str, A
         raise ValueError("Homomorphic aggregation requires TenSEAL; install backend requirements first") from error
 
     rng = random.SystemRandom()
-    silos, rejected_rows, feature_names, dataset_name = load_silos()
+    silos, rejected_rows, feature_names, dataset_name = load_silos(dataset)
     clients = {}
     local_validation = {}
     test_features, test_labels = [], []
@@ -358,13 +535,16 @@ def run_federated_training(rounds: int = 3, epsilon: float = 1.0) -> Dict[str, A
 
         x_eval = np.asarray(test_features, dtype=float)
         y_eval = np.asarray(test_labels, dtype=int)
-        predictions = ((x_eval @ global_coef + global_intercept) >= 0).astype(int)
+        eval_probs = 1.0 / (1.0 + np.exp(-np.clip(x_eval @ global_coef + global_intercept, -30, 30)))
+        predictions = (eval_probs >= 0.5).astype(int)
         accuracy = round(float(accuracy_score(y_eval, predictions)) * 100, 2)
+        auc_score = round(float(roc_auc_score(y_eval, eval_probs)), 4) if len(np.unique(y_eval)) == 2 else None
         global_hash = "0x" + hashlib.sha256(np.append(global_coef, global_intercept).tobytes()).hexdigest()
         local_tx = "0x" + hashlib.sha256(f"local-demo-round-{server_round}-{global_hash}".encode()).hexdigest()
         history.append({
             "round": server_round,
             "accuracy": accuracy,
+            "roc_auc": auc_score,
             "precision": round(float(precision_score(y_eval, predictions, zero_division=0)) * 100, 2),
             "recall": round(float(recall_score(y_eval, predictions, zero_division=0)) * 100, 2),
             "f1_score": round(float(f1_score(y_eval, predictions, zero_division=0)) * 100, 2),

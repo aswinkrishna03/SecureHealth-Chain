@@ -5,6 +5,7 @@ Provides complete API endpoints and serves the interactive Web Dashboard.
 """
 
 import http.server
+import http.cookies
 import socketserver
 import json
 import csv
@@ -19,7 +20,9 @@ import secrets
 import time
 import math
 import random
+import smtplib
 import sys
+from email.message import EmailMessage
 _backend_dir = os.path.abspath(os.path.dirname(__file__))
 if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
@@ -30,13 +33,30 @@ from services.crypto_service import calculate_ehr_hash
 from services.qr_service import generate_ehr_qr_code
 from services.blockchain_ledger import blockchain_ledger
 from services.db_service import db_service, hash_password, verify_password
+from services.auth_security import (
+    DUMMY_PASSWORD_HASH,
+    validate_password_strength,
+    hash_session_token,
+    generate_session_token,
+    generate_totp_secret,
+    verify_totp_code,
+    build_otpauth_uri,
+    encrypt_mfa_secret,
+    decrypt_mfa_secret,
+    generate_recovery_codes,
+    hash_recovery_code,
+    get_public_base_url,
+    get_allowed_origins,
+    is_exact_allowed_origin,
+    login_rate_limiter,
+)
 
 # Dynamic imports
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "fl_core")))
 try:
-    from simulation import run_federated_training
-    from risk_model import predict_risk
+    from simulation import run_federated_training, list_available_datasets
+    from risk_model import predict_risk, predict_with_global_model
     HAS_FL_ENGINE = True
     HAS_RISK_MODEL = True
 except Exception as e:
@@ -52,7 +72,12 @@ DEMO_TAMPER_ENABLED = os.environ.get("SECUREHEALTH_ENABLE_TAMPER_DEMO", "true").
 USERS_DB = db_service.users_cache
 EHR_RECORDS_DB = db_service.ehr_cache
 AUDIT_LOGS = db_service.audit_cache
-SESSIONS = {}
+SESSION_COOKIE_NAME = "sh_session"
+SESSION_TTL_SECONDS = 8 * 60 * 60
+RESET_TOKEN_TTL_SECONDS = 5 * 60
+MFA_CHALLENGES: Dict[str, Dict[str, Any]] = {}
+PENDING_MFA_SECRETS: Dict[int, Dict[str, Any]] = {}
+SESSIONS = {}  # Kept for backwards compatibility; active sessions live in db_service.user_sessions
 IOMT_READINGS_DB = []
 DOCTOR_LOCAL_UPDATES: Dict[str, Dict[str, Any]] = {}
 DOCTOR_ACTIVE_MODELS: Dict[str, Dict[str, Any]] = {}
@@ -224,17 +249,145 @@ def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system,
     })
     return record
 
+def send_password_reset_email(to_email: str, reset_url: str, raw_token: str) -> str:
+    """
+    Sends password reset email via real SMTP when SMTP_HOST/SMTP_USER/SMTP_PASS are set in .env.
+    Falls back to printing the reset link strictly to the local server console (never in HTTP responses).
+    """
+    smtp_host = os.environ.get("SMTP_HOST", "").strip()
+    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_pass = os.environ.get("SMTP_PASS", "").strip()
+    smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@securehealth.local").strip()
+
+    if smtp_host and smtp_user and smtp_pass:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = "SecureHealth Password Reset"
+            msg["From"] = smtp_from
+            msg["To"] = to_email
+            msg.set_content(
+                f"A password reset was requested for your SecureHealth account.\n\n"
+                f"Reset link (valid for 5 minutes):\n{reset_url}\n\n"
+                f"Or enter this reset token:\n{raw_token}\n\n"
+                f"If you did not request this, you can safely ignore this email."
+            )
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+            return "smtp"
+        except Exception as e:
+            print(f"[Auth] SMTP delivery failed ({e}); logging reset link to local console only.")
+
+    print("=" * 70)
+    print(f" [PASSWORD RESET - LOCAL CONSOLE] Recipient: {to_email}")
+    print(f" Reset Token (5 min TTL): {raw_token}")
+    print(f" Reset Link:               {reset_url}")
+    print("=" * 70)
+    return "console"
+
+
 class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
-    def authenticated_user(self):
+    def setup(self):
+        super().setup()
+        # Mitigate slowloris / stalled socket connections
+        try:
+            self.connection.settimeout(15)
+        except Exception:
+            pass
+
+    def client_ip(self) -> str:
+        # Only trust X-Forwarded-For when explicitly deployed behind a trusted reverse proxy
+        if os.environ.get("TRUST_PROXY", "0") == "1":
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            if forwarded:
+                return forwarded
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def is_https_request(self) -> bool:
+        return (
+            os.environ.get("FORCE_HTTPS", "0") == "1"
+            or (
+                os.environ.get("TRUST_PROXY", "0") == "1"
+                and self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            )
+        )
+
+    def verify_csrf_origin(self) -> bool:
+        """Exact origin/referer check protecting cookie-authenticated POST endpoints from CSRF."""
+        origin = self.headers.get("Origin", "").strip()
+        if origin:
+            return is_exact_allowed_origin(origin, PORT)
+        referer = self.headers.get("Referer", "").strip()
+        if referer:
+            return is_exact_allowed_origin(referer, PORT)
+        # Non-browser CLI/API clients (no Origin/Referer) authenticate via explicit Bearer header
+        return True
+
+    def extract_session_token(self) -> str:
         header = self.headers.get("Authorization", "")
         scheme, _, token = header.partition(" ")
-        if scheme.lower() != "bearer" or not token:
+        if scheme.lower() == "bearer" and token.strip():
+            return token.strip()
+        cookie_hdr = self.headers.get("Cookie", "")
+        if cookie_hdr:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(cookie_hdr)
+                if SESSION_COOKIE_NAME in jar:
+                    return jar[SESSION_COOKIE_NAME].value.strip()
+            except Exception:
+                pass
+        return ""
+
+    def authenticated_user(self):
+        token = self.extract_session_token()
+        if not token:
             return None
-        session = SESSIONS.get(token)
-        if not session or session["expires_at"] < time.time():
-            SESSIONS.pop(token, None)
+        token_hash = hash_session_token(token)
+        session = db_service.get_session(token_hash)
+        if not session:
             return None
         return session["user"]
+
+    def build_session_cookie(self, token: str, max_age: int) -> str:
+        is_https = self.is_https_request()
+        parts = [
+            f"{SESSION_COOKIE_NAME}={token}",
+            "Path=/",
+            f"Max-Age={max_age}",
+            "HttpOnly",
+            "SameSite=Strict",
+        ]
+        if is_https:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _safe_user_payload(self, user: Dict[str, Any]) -> Dict[str, Any]:
+        safe_user = {
+            key: user.get(key)
+            for key in ("id", "name", "email", "role", "hospital_id", "hospital_name", "specialty", "license_number", "is_head_doctor", "doctor_hash", "is_verified", "mfa_enabled")
+        }
+        safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
+        safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
+        safe_user["hospital_id"] = safe_user.get("hospital_id") or "HOSP-METRO-01"
+        safe_user["mfa_enabled"] = bool(safe_user.get("mfa_enabled", False))
+        return safe_user
+
+    def _issue_session(self, user: Dict[str, Any]) -> Dict[str, Any]:
+        safe_user = self._safe_user_payload(user)
+        raw_token = generate_session_token()
+        token_hash = hash_session_token(raw_token)
+        expires_at = time.time() + SESSION_TTL_SECONDS
+        db_service.create_session(
+            token_hash=token_hash,
+            user=safe_user,
+            expires_at=expires_at,
+            ip_address=self.client_ip(),
+            user_agent=self.headers.get("User-Agent", ""),
+        )
+        return {"user": safe_user, "token": raw_token, "cookie": self.build_session_cookie(raw_token, SESSION_TTL_SECONDS)}
 
     def require_role(self, *roles):
         user = self.authenticated_user()
@@ -246,22 +399,41 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return None
         return user
 
+    def send_security_headers(self, cache_mode: str = "no-store"):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=(self)")
+        self.send_header("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        self.send_header("Cache-Control", cache_mode)
+        if self.is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
     def send_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin", "")
+        if origin in get_allowed_origins(PORT):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def do_OPTIONS(self):
         self.send_response(200)
+        self.send_security_headers()
         self.send_cors_headers()
         self.end_headers()
 
-    def send_json(self, status_code: int, data: Dict[str, Any]):
+    def send_json(self, status_code: int, data: Dict[str, Any], extra_headers: List = None):
         response = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response)))
+        self.send_security_headers("no-store")
         self.send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(response)
 
@@ -274,6 +446,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
+        cache_mode = "no-cache" if content_type.startswith("text/html") else "private, max-age=300"
+        self.send_security_headers(cache_mode)
         self.send_cors_headers()
         self.end_headers()
         self.wfile.write(content)
@@ -298,6 +472,15 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(401, {"success": False, "message": "Session expired"})
             else:
                 self.send_json(200, {"success": True, "user": user})
+            return
+
+        if path == "/api/auth/sessions":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            current_hash = hash_session_token(self.extract_session_token())
+            sessions = db_service.list_user_sessions(user["id"], current_hash)
+            self.send_json(200, {"success": True, "sessions": sessions})
             return
 
         # Serve Frontend UI
@@ -332,8 +515,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.serve_file(file_path, mime)
             return
 
-        # API: Hospital Directory & Registered Multi-Hospital Nodes
+        # API: Hospital Directory & Registered Multi-Hospital Nodes (Authenticated Only)
         if path == "/api/hospitals/list":
+            if not self.require_role("admin", "doctor", "patient"):
+                return
             hospitals = db_service.get_all_hospitals()
             result = []
             for h in hospitals:
@@ -631,6 +816,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/fl/datasets":
+            if not self.require_role("admin", "doctor"):
+                return
+            datasets = list_available_datasets() if HAS_FL_ENGINE else []
+            self.send_json(200, {"success": True, "datasets": datasets})
+            return
+
         # API: Blockchain Network Status
         if path == "/api/blockchain/status":
             is_live = blockchain_ledger.check_live_ganache()
@@ -691,95 +883,450 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not self.verify_csrf_origin():
+            self.send_json(403, {"success": False, "message": "Cross-origin request blocked."})
+            return
         body = self.parse_body()
 
         # ==========================================
-        # 1. AUTHENTICATION (MODULE 1)
+        # 1. AUTHENTICATION & ACCOUNT SECURITY (MODULE 1)
         # ==========================================
         if path == "/api/auth/login":
+            ip = self.client_ip()
             email = body.get("email", "").strip().lower()
             password = body.get("password", "")
-            user = db_service.get_user_by_email(email)
-            if not user or not verify_password(password, user.get("password_hash", "")):
-                self.send_json(401, {"success": False, "message": "Invalid email or password"})
+
+            locked, retry_after = login_rate_limiter.is_locked(ip, email)
+            if locked:
+                mins = max(1, (retry_after + 59) // 60)
+                self.send_json(
+                    429,
+                    {"success": False, "message": f"Too many failed attempts. Try again in {mins} min.", "retry_after": retry_after},
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
                 return
-            token = secrets.token_urlsafe(32)
-            safe_user = {key: user.get(key) for key in ("id", "name", "email", "role", "hospital_id", "hospital_name", "specialty", "license_number", "is_head_doctor", "doctor_hash", "is_verified")}
-            safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
-            safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
-            safe_user["hospital_id"] = safe_user.get("hospital_id") or "HOSP-METRO-01"
-            SESSIONS[token] = {"user": safe_user, "expires_at": time.time() + 8 * 60 * 60}
+
+            user = db_service.get_user_by_email(email)
+            if user:
+                db_rem = db_service.get_user_lockout_remaining(user["id"])
+                if db_rem > 0:
+                    mins = max(1, (db_rem + 59) // 60)
+                    self.send_json(
+                        429,
+                        {"success": False, "message": f"Account temporarily locked. Try again in {mins} min.", "retry_after": db_rem},
+                        extra_headers=[("Retry-After", str(db_rem))],
+                    )
+                    return
+
+            # Constant-time PBKDF2 execution even for non-existent emails (prevents timing enumeration)
+            target_hash = user.get("password_hash", "") if user else DUMMY_PASSWORD_HASH
+            pw_ok = verify_password(password, target_hash)
+            if not user or not pw_ok:
+                now_locked, lock_retry, remaining = login_rate_limiter.record_failure(ip, email)
+                if user:
+                    db_lock = db_service.record_db_login_failure(user["id"])
+                    if db_lock["locked"]:
+                        now_locked = True
+                        lock_retry = max(lock_retry, db_lock["retry_after"])
+                    remaining = min(remaining, db_lock["remaining"])
+                db_service.save_audit_log(
+                    record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
+                    action="AUTH_ACCOUNT_LOCKED" if now_locked else "AUTH_LOGIN_FAILED",
+                    status="BLOCKED" if now_locked else "DENIED",
+                    details=f"Failed sign-in from {ip} for {email or 'empty email'}.",
+                    performed_by=user["id"] if user else None,
+                )
+                if now_locked:
+                    mins = max(1, (lock_retry + 59) // 60)
+                    self.send_json(
+                        429,
+                        {"success": False, "message": f"Too many failed attempts. Account temporarily locked for {mins} min.", "retry_after": lock_retry},
+                        extra_headers=[("Retry-After", str(lock_retry))],
+                    )
+                    return
+                msg = "Invalid email or password"
+                if remaining <= 2:
+                    msg += f" ({remaining} attempt{'s' if remaining != 1 else ''} remaining)"
+                self.send_json(401, {"success": False, "message": msg})
+                return
+
+            login_rate_limiter.record_success(ip, email)
+            db_service.clear_db_login_lockout(user["id"])
+
+            # Enforce RFC-6238 TOTP 2FA if enabled for this account (DB-backed single-use challenge)
+            if user.get("mfa_enabled") and user.get("mfa_secret"):
+                challenge_id = secrets.token_urlsafe(24)
+                challenge_hash = hash_session_token(challenge_id)
+                db_service.create_mfa_challenge(
+                    challenge_hash=challenge_hash,
+                    user_id=user["id"],
+                    challenge_type="login",
+                    expires_at=time.time() + 300,
+                    ip_address=ip,
+                )
+                self.send_json(200, {
+                    "success": True,
+                    "requires_mfa": True,
+                    "mfa_challenge": challenge_id,
+                    "message": "Enter the 6-digit authenticator code or a recovery code.",
+                })
+                return
+
+            issued = self._issue_session(user)
+            db_service.save_audit_log(
+                record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
+                action="AUTH_LOGIN_SUCCESS",
+                status="VERIFIED_AUTHENTIC",
+                details=f"Sign-in from {ip} ({user.get('role')}).",
+                performed_by=user["id"],
+            )
+            self.send_json(
+                200,
+                {"success": True, "user": issued["user"], "token": issued["token"]},
+                extra_headers=[("Set-Cookie", issued["cookie"])],
+            )
+            return
+
+        if path == "/api/auth/mfa/verify-login":
+            ip = self.client_ip()
+            challenge_id = body.get("mfa_challenge", "").strip()
+            code = body.get("code", "").strip()
+            challenge_hash = hash_session_token(challenge_id) if challenge_id else ""
+            challenge = db_service.get_mfa_challenge(challenge_hash, "login") if challenge_hash else None
+            if not challenge:
+                self.send_json(401, {"success": False, "message": "Verification session expired. Sign in again."})
+                return
+
+            user = db_service.get_user_by_id(int(challenge["user_id"]))
+            if not user or not user.get("mfa_secret"):
+                db_service.consume_mfa_challenge(challenge_hash)
+                self.send_json(401, {"success": False, "message": "Invalid verification challenge."})
+                return
+
+            locked, retry_after = login_rate_limiter.is_locked(ip, user.get("email", ""))
+            if locked:
+                self.send_json(429, {"success": False, "message": "Too many failed attempts. Try again later."}, extra_headers=[("Retry-After", str(retry_after))])
+                return
+
+            plain_secret = decrypt_mfa_secret(user["mfa_secret"])
+            used_recovery = False
+            verified = verify_totp_code(plain_secret, code)
+            if not verified:
+                verified = db_service.consume_mfa_recovery_code(user["id"], hash_recovery_code(code))
+                used_recovery = verified
+
+            if not verified:
+                login_rate_limiter.record_failure(ip, user.get("email", ""))
+                db_service.record_db_login_failure(user["id"])
+                db_service.save_audit_log(
+                    record_uuid=f"MFA-{secrets.token_hex(4).upper()}",
+                    action="AUTH_MFA_FAILED",
+                    status="DENIED",
+                    details=f"Invalid 2FA/recovery code from {ip}.",
+                    performed_by=user["id"],
+                )
+                self.send_json(401, {"success": False, "message": "Invalid 6-digit code or recovery code."})
+                return
+
+            db_service.consume_mfa_challenge(challenge_hash)
+            login_rate_limiter.record_success(ip, user.get("email", ""))
+            db_service.clear_db_login_lockout(user["id"])
+            issued = self._issue_session(user)
+            db_service.save_audit_log(
+                record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
+                action="AUTH_LOGIN_MFA_RECOVERY" if used_recovery else "AUTH_LOGIN_MFA_SUCCESS",
+                status="VERIFIED_AUTHENTIC",
+                details=f"2FA sign-in completed from {ip}{' (recovery code used)' if used_recovery else ''}.",
+                performed_by=user["id"],
+            )
+            self.send_json(
+                200,
+                {"success": True, "user": issued["user"], "token": issued["token"], "used_recovery_code": used_recovery},
+                extra_headers=[("Set-Cookie", issued["cookie"])],
+            )
+            return
+
+        if path == "/api/auth/mfa/setup":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            secret = generate_totp_secret()
+            enc_secret = encrypt_mfa_secret(secret)
+            challenge_hash = hash_session_token(secrets.token_urlsafe(24))
+            db_service.create_mfa_challenge(
+                challenge_hash=challenge_hash,
+                user_id=user["id"],
+                challenge_type="setup",
+                expires_at=time.time() + 600,
+                secret_encrypted=enc_secret,
+                ip_address=self.client_ip(),
+            )
+            uri = build_otpauth_uri(secret, user["email"])
+            self.send_json(200, {"success": True, "secret": secret, "otpauth_uri": uri})
+            return
+
+        if path == "/api/auth/mfa/enable":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            pending = db_service.get_latest_mfa_setup_challenge(user["id"])
+            if not pending or not pending.get("secret_encrypted"):
+                self.send_json(400, {"success": False, "message": "Start 2FA setup again."})
+                return
+            plain_secret = decrypt_mfa_secret(pending["secret_encrypted"])
+            code = body.get("code", "").strip()
+            if not verify_totp_code(plain_secret, code):
+                self.send_json(400, {"success": False, "message": "Invalid 6-digit code. Check your authenticator app time."})
+                return
+            # Persist AES-256-GCM encrypted secret + hashed single-use recovery backup codes
+            recovery_plain, recovery_hashes = generate_recovery_codes(8)
+            db_service.update_user_mfa(user["id"], True, encrypt_mfa_secret(plain_secret))
+            db_service.set_mfa_recovery_hashes(user["id"], recovery_hashes)
+            db_service.consume_mfa_challenge(pending["challenge_hash"])
+            current_hash = hash_session_token(self.extract_session_token())
+            sess = db_service.get_session(current_hash)
+            if sess:
+                sess["user"]["mfa_enabled"] = True
+            db_service.save_audit_log(
+                record_uuid=f"MFA-{secrets.token_hex(4).upper()}",
+                action="AUTH_MFA_ENABLED",
+                status="VERIFIED_AUTHENTIC",
+                details="TOTP two-factor authentication enabled (secret encrypted with AES-256-GCM; 8 recovery codes generated).",
+                performed_by=user["id"],
+            )
             self.send_json(200, {
                 "success": True,
-                "user": safe_user,
-                "token": token
+                "message": "Two-factor authentication enabled. Save your recovery codes now — they will not be shown again.",
+                "recovery_codes": recovery_plain,
             })
+            return
+
+        if path == "/api/auth/mfa/disable":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            current_password = body.get("password", "")
+            db_user = db_service.get_user_by_id(user["id"])
+            if not db_user or not verify_password(current_password, db_user.get("password_hash", "")):
+                self.send_json(401, {"success": False, "message": "Current password is incorrect."})
+                return
+            db_service.update_user_mfa(user["id"], False, None)
+            db_service.set_mfa_recovery_hashes(user["id"], [])
+            current_hash = hash_session_token(self.extract_session_token())
+            sess = db_service.get_session(current_hash)
+            if sess:
+                sess["user"]["mfa_enabled"] = False
+            db_service.save_audit_log(
+                record_uuid=f"MFA-{secrets.token_hex(4).upper()}",
+                action="AUTH_MFA_DISABLED",
+                status="UPDATED",
+                details="TOTP two-factor authentication disabled.",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "message": "Two-factor authentication disabled."})
+            return
+
+        if path == "/api/auth/change-password":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            current_password = body.get("current_password", "")
+            new_password = body.get("new_password", "")
+            db_user = db_service.get_user_by_id(user["id"])
+            if not db_user or not verify_password(current_password, db_user.get("password_hash", "")):
+                self.send_json(401, {"success": False, "message": "Current password is incorrect."})
+                return
+            ok, reason = validate_password_strength(new_password, email=user.get("email", ""), name=user.get("name", ""))
+            if not ok:
+                self.send_json(400, {"success": False, "message": reason})
+                return
+            if hmac.compare_digest(current_password, new_password):
+                self.send_json(400, {"success": False, "message": "New password must be different from your current password."})
+                return
+            db_service.update_user_password(user["id"], hash_password(new_password))
+            db_service.clear_db_login_lockout(user["id"])
+            current_hash = hash_session_token(self.extract_session_token())
+            revoked = db_service.delete_other_sessions(user["id"], keep_token_hash=current_hash)
+            db_service.save_audit_log(
+                record_uuid=f"PWD-{secrets.token_hex(4).upper()}",
+                action="AUTH_PASSWORD_CHANGED",
+                status="VERIFIED_AUTHENTIC",
+                details=f"Password updated; revoked {revoked} other active session(s).",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "message": f"Password updated. {revoked} other session(s) signed out."})
+            return
+
+        if path == "/api/auth/forgot-password":
+            ip = self.client_ip()
+            email = body.get("email", "").strip().lower()
+            generic_msg = "If an account exists for that email, a password reset link has been sent."
+
+            locked, retry_after = login_rate_limiter.is_locked(ip, f"reset:{email}")
+            if locked:
+                self.send_json(
+                    429,
+                    {"success": False, "message": "Too many reset requests. Please try again later."},
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
+                return
+            login_rate_limiter.record_failure(ip, f"reset:{email}")
+
+            if email and "@" in email:
+                user = db_service.get_user_by_email(email)
+                if user:
+                    raw_token = secrets.token_urlsafe(32)
+                    token_hash = hash_session_token(raw_token)
+                    expires_at = time.time() + RESET_TOKEN_TTL_SECONDS
+                    db_service.create_password_reset_token(token_hash, user["id"], expires_at)
+                    base_url = get_public_base_url(PORT)
+                    reset_url = f"{base_url}/?reset_token={raw_token}"
+                    mode = send_password_reset_email(email, reset_url, raw_token)
+                    db_service.save_audit_log(
+                        record_uuid=f"RST-{secrets.token_hex(4).upper()}",
+                        action="AUTH_PASSWORD_RESET_REQUESTED",
+                        status="CREATED",
+                        details=f"Password reset token issued via {mode} from {ip}.",
+                        performed_by=user["id"],
+                    )
+            # Always return identical 200 response to prevent user enumeration
+            self.send_json(200, {"success": True, "message": generic_msg})
+            return
+
+        if path == "/api/auth/reset-password":
+            ip = self.client_ip()
+            raw_token = body.get("token", "").strip()
+            new_password = body.get("new_password", "")
+            if not raw_token:
+                self.send_json(400, {"success": False, "message": "Enter the reset token."})
+                return
+            ok, reason = validate_password_strength(new_password)
+            if not ok:
+                self.send_json(400, {"success": False, "message": reason})
+                return
+            token_hash = hash_session_token(raw_token)
+            user_id = db_service.consume_password_reset_token(token_hash)
+            if not user_id:
+                self.send_json(400, {"success": False, "message": "Reset token is invalid, expired, or already used."})
+                return
+            user = db_service.get_user_by_id(user_id)
+            if not user:
+                self.send_json(400, {"success": False, "message": "Account not found."})
+                return
+            ok, reason = validate_password_strength(new_password, email=user.get("email", ""), name=user.get("name", ""))
+            if not ok:
+                self.send_json(400, {"success": False, "message": reason})
+                return
+            db_service.update_user_password(user_id, hash_password(new_password))
+            db_service.clear_db_login_lockout(user_id)
+            revoked = db_service.delete_other_sessions(user_id, keep_token_hash=None)
+            login_rate_limiter.record_success(ip, user.get("email", ""))
+            login_rate_limiter.record_success(ip, f"reset:{user.get('email', '')}")
+            db_service.save_audit_log(
+                record_uuid=f"RST-{secrets.token_hex(4).upper()}",
+                action="AUTH_PASSWORD_RESET_COMPLETED",
+                status="VERIFIED_AUTHENTIC",
+                details=f"Password reset from {ip}; revoked {revoked} active session(s).",
+                performed_by=user_id,
+            )
+            self.send_json(200, {"success": True, "message": "Password reset successfully. Sign in with your new password."})
+            return
+
+        if path == "/api/auth/sessions/revoke-others":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            current_hash = hash_session_token(self.extract_session_token())
+            revoked = db_service.delete_other_sessions(user["id"], keep_token_hash=current_hash)
+            self.send_json(200, {"success": True, "revoked": revoked, "message": f"Signed out {revoked} other session(s)."})
             return
 
         if path == "/api/auth/register":
             email = body.get("email", "").strip().lower()
             name = body.get("name", "").strip()
             password = body.get("password", "")
-            hospital_name = body.get("hospital_name", "Metro Health General Hospital").strip()
-            if not email or "@" not in email or not name or len(password) < 8:
-                self.send_json(400, {"success": False, "message": "Enter a valid email, name, and password with at least 8 characters"})
+            hospital_name = body.get("hospital_name", "").strip()
+            if not email or "@" not in email or not name or not hospital_name:
+                self.send_json(400, {"success": False, "message": "Enter a valid name, email, and hospital name."})
+                return
+            ok, reason = validate_password_strength(password, email=email, name=name)
+            if not ok:
+                self.send_json(400, {"success": False, "message": reason})
                 return
             if db_service.get_user_by_email(email):
-                self.send_json(409, {"success": False, "message": "An account with this email already exists"})
+                # Anti-enumeration: return identical 202 response without confirming account existence
+                db_service.save_audit_log(
+                    record_uuid=f"REG-{secrets.token_hex(4).upper()}",
+                    action="AUTH_REGISTER_DUPLICATE",
+                    status="BLOCKED",
+                    details=f"Duplicate registration attempt from {self.client_ip()}.",
+                )
+                self.send_json(202, {"success": True, "message": "Registration received. If eligible, you can sign in with your credentials."})
                 return
-            db_service.create_user(name=name, email=email, password_hash=hash_password(password), role="patient", hospital_name=hospital_name)
-            self.send_json(201, {"success": True, "message": "Patient account created. Sign in to continue."})
+            created = db_service.create_user(name=name, email=email, password_hash=hash_password(password), role="patient", hospital_name=hospital_name)
+            db_service.save_audit_log(
+                record_uuid=f"REG-{secrets.token_hex(4).upper()}",
+                action="AUTH_REGISTER",
+                status="CREATED",
+                details=f"Patient account created from {self.client_ip()}.",
+                performed_by=created.get("id"),
+            )
+            self.send_json(202, {"success": True, "message": "Registration received. If eligible, you can sign in with your credentials."})
             return
 
         if path == "/api/auth/logout":
-            if not self.require_role("admin", "doctor", "patient"):
-                return
-            header = self.headers.get("Authorization", "")
-            _, _, token = header.partition(" ")
-            SESSIONS.pop(token, None)
-            self.send_json(200, {"success": True})
+            token = self.extract_session_token()
+            if token:
+                token_hash = hash_session_token(token)
+                session = db_service.get_session(token_hash)
+                if session:
+                    db_service.save_audit_log(
+                        record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
+                        action="AUTH_LOGOUT",
+                        status="VERIFIED_AUTHENTIC",
+                        details="User signed out; session revoked.",
+                        performed_by=session.get("user_id"),
+                    )
+                db_service.delete_session(token_hash)
+            clear_cookie = self.build_session_cookie("", 0)
+            self.send_json(200, {"success": True}, extra_headers=[("Set-Cookie", clear_cookie)])
             return
 
         # ==========================================
         # 2. AI RISK PREDICTION (MODULE 2 & 4)
         # ==========================================
         if path == "/api/ai/predict-risk":
-            doctor = self.require_role("doctor", "patient")
-            if not doctor:
+            user = self.require_role("doctor", "patient")
+            if not user:
                 return
             if not HAS_RISK_MODEL:
-                self.send_json(503, {"success": False, "message": "The sample risk model dependencies are unavailable"})
+                self.send_json(503, {"success": False, "message": "Risk inference model dependencies are unavailable"})
                 return
             try:
-                result = predict_risk(body.get("age", 45), body.get("resting_bp", 120), body.get("cholesterol", 200), body.get("max_hr", 150), body.get("angina", 0))
+                result = predict_with_global_model(
+                    age=body.get("age"),
+                    resting_bp=body.get("resting_bp"),
+                    cholesterol=body.get("cholesterol"),
+                    max_hr=body.get("max_hr"),
+                    angina=body.get("angina", 0),
+                    fbs=body.get("fbs", 0),
+                    sex=body.get("sex"),
+                    cp=body.get("cp"),
+                    restecg=body.get("restecg"),
+                    oldpeak=body.get("oldpeak"),
+                )
             except (TypeError, ValueError) as error:
                 self.send_json(400, {"success": False, "message": str(error)})
                 return
 
-            doc_email = doctor.get("email", "")
-            active_model = DOCTOR_ACTIVE_MODELS.get(doc_email, {
-                "active_round": 0,
-                "model_name": "Local Hospital Baseline Model",
-                "accuracy": 74.5,
-                "is_global": False,
-                "growth_boost": 0.0
-            })
-
-            is_global = active_model.get("is_global", False)
-            model_accuracy = active_model.get("accuracy", 74.5)
-            growth_boost = active_model.get("growth_boost", 0.0)
-
-            result["model"] = active_model.get("model_name", "Local Hospital Baseline Model")
-            result["held_out_accuracy"] = model_accuracy
-            result["is_global_federated"] = is_global
-            result["growth_boost"] = growth_boost
-            result["active_round"] = active_model.get("active_round", 0)
-            result["blockchain_global_hash"] = active_model.get("global_hash", FL_STATE.get("last_global_hash"))
-            if is_global:
-                result["clinical_growth_note"] = f"Diagnostic accuracy boosted to {model_accuracy}% (+{growth_boost}% improvement) via Multi-Hospital Federated Learning anchored on Ethereum."
-            else:
-                result["clinical_growth_note"] = f"Running on local hospital baseline ({model_accuracy}% accuracy). Global update available from Central Server."
-
+            result["blockchain_global_hash"] = FL_STATE.get("last_global_hash")
+            db_service.save_audit_log(
+                record_uuid=f"INF-{secrets.token_hex(4).upper()}",
+                action="AI_RISK_INFERENCE",
+                status="COMPLETED",
+                details=f"Risk screening executed via {result.get('model_source')} ({result.get('risk_level')}, {result.get('risk_probability')}%).",
+                performed_by=user.get("id"),
+            )
             self.send_json(200, {"success": True, **result})
             return
 
@@ -1246,10 +1793,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             rounds = int(body.get("rounds", 3))
             epsilon = float(body.get("epsilon", 1.0))
+            dataset_key = str(body.get("dataset", "uci_4hospitals")).strip()
             
             if HAS_FL_ENGINE:
                 try:
-                    results = run_federated_training(rounds=rounds, epsilon=epsilon)
+                    results = run_federated_training(rounds=rounds, epsilon=epsilon, dataset=dataset_key)
                 except ValueError as error:
                     self.send_json(400, {"success": False, "message": str(error)})
                     return
@@ -1318,13 +1866,18 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_error(404, "Endpoint not found")
 
+class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def run_server():
     server_address = ("127.0.0.1", PORT)
-    httpd = socketserver.TCPServer(server_address, SecureHealthHandler)
+    httpd = ThreadedSecureHealthServer(server_address, SecureHealthHandler)
     stat = db_service.get_status()
     print("=" * 70)
-    print(" [*] SECUREHEALTH CHAIN: PLATFORM SERVER RUNNING")
-    print(f" [*] Access Web Application at: http://127.0.0.1:{PORT}")
+    print(" [*] SECUREHEALTH CHAIN: PLATFORM SERVER RUNNING (THREADED)")
+    print(f" [*] Access Web Application at: {get_public_base_url(PORT)}")
     print(f" [*] Database Architecture:     {stat['mode']}")
     if stat['connected']:
         print(f" [*] MySQL Connected:           {stat['host']}:{stat['port']} -> {stat['database']}")
@@ -1338,10 +1891,10 @@ def run_server():
         print(f" [*] Current Ethereum Block:    #{blockchain_ledger.w3.eth.block_number}")
     else:
         print(f" [*] Blockchain Network:        Local in-memory fallback ledger")
-    print(" [*] Default Logins:")
-    print("     - Doctor:  doctor@securehealth.org  (Password: doctor)")
-    print("     - Patient: patient@securehealth.org (Password: patient)")
-    print("     - Admin:   admin@securehealth.org   (Password: admin)")
+    if os.environ.get("DISABLE_DEMO_SEED", "0") != "1":
+        print(" [*] Demo Seed Mode ACTIVE (set DISABLE_DEMO_SEED=1 in production)")
+    else:
+        print(" [*] Production Seed Mode: Demo accounts disabled.")
     print("=" * 70)
     try:
         httpd.serve_forever()

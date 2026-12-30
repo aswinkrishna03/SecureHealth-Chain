@@ -172,395 +172,279 @@
 <body class="bg-[#0A0F1D] text-slate-100 min-h-screen flex flex-col antialiased selection:bg-[#0381FE] selection:text-white">
 
     <div id="login-overlay" class="fixed inset-0 z-[100] bg-[#0A0F1D]/95 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
-        <div class="w-full max-w-xl bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 sm:p-8 shadow-2xl space-y-5 glow-samsung my-auto">
-            <!-- Brand & Security Header -->
-            <div class="text-center space-y-2">
-                <div class="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-tr from-[#0381FE] to-[#1428A0] shadow-lg glow-samsung text-2xl mx-auto">
+        <div class="w-full max-w-md bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 sm:p-7 shadow-2xl space-y-5 glow-samsung my-auto">
+            <!-- Minimal Header -->
+            <div class="text-center space-y-1.5">
+                <div class="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-gradient-to-tr from-[#0381FE] to-[#1428A0] shadow-lg glow-samsung text-xl mx-auto">
                     ⚕️
                 </div>
-                <h1 class="text-2xl font-black tracking-tight text-white">SecureHealth Platform</h1>
-                <p class="text-xs text-slate-400">Multi-Hospital Network & Verifiable Clinical Governance</p>
-                <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800/80 border border-slate-700/80 text-[11px] text-emerald-400 font-medium">
-                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                    <span>Ethereum EVM Smart Contract Certified • Differential Privacy Active</span>
-                </div>
+                <h1 class="text-xl font-black tracking-tight text-white">SecureHealth</h1>
+                <p class="text-xs text-slate-400">Sign in to continue</p>
             </div>
 
-            <!-- Hospital Network & Medical Staff Profile Selector -->
-            <div class="bg-[#0D1524] p-4 rounded-2xl border border-[#1E2C48] space-y-3">
-                <div class="flex items-center justify-between">
-                    <span class="text-xs font-bold uppercase tracking-wider text-blue-400 flex items-center gap-1.5">
-                        <span>🏥</span> Medical Staff & Role Directory
-                    </span>
-                    <span class="text-[10px] text-amber-400 font-mono flex items-center gap-1 bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-800/80">
-                        <span>🔒</span> Password Required
-                    </span>
-                </div>
-                <p class="text-[11px] text-slate-400 leading-snug">
-                    Select a staff member below to load their Healthcare ID. In compliance with clinical security standards, <strong class="text-slate-200">password authentication is strictly required</strong> for all logins.
-                </p>
-
-                <!-- Hospital Filter Tabs -->
-                <div class="grid grid-cols-2 gap-2 text-xs">
-                    <button type="button" onclick="filterStaffByHospital('HOSP-METRO-01')" id="hosp-btn-metro" class="p-2 rounded-xl bg-blue-950/80 border border-blue-600 text-blue-300 font-bold text-left transition flex items-center justify-between">
-                        <span>Metro Health General</span>
-                        <span class="text-[10px] text-slate-400">3 Doctors</span>
-                    </button>
-                    <button type="button" onclick="filterStaffByHospital('HOSP-APOLLO-02')" id="hosp-btn-apollo" class="p-2 rounded-xl bg-[#121A2D] border border-slate-700 text-slate-300 font-semibold text-left hover:border-blue-700 transition flex items-center justify-between">
-                        <span>Apollo Healthcare</span>
-                        <span class="text-[10px] text-slate-400">2 Doctors</span>
-                    </button>
-                </div>
-
-                <!-- Doctor & Staff Profile Selector Cards -->
-                <div id="staff-pills-metro" class="space-y-1.5 pt-1">
-                    <span class="text-[10px] uppercase font-bold text-slate-500 tracking-wider block">Metro Health Medical Roster:</span>
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <button type="button" onclick="selectStaffProfile('doctor@securehealth.org', 'Dr. Sarah Jenkins', 'Cardiologist', 'Metro Health General', 'MD-CARDIO-8821')" class="p-2 rounded-xl bg-[#121A2D] hover:bg-blue-950/60 border border-[#1E2C48] hover:border-blue-500 text-left transition group">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-white group-hover:text-blue-300 truncate">Dr. Sarah Jenkins</span>
-                                <span class="text-[9px] text-blue-400 opacity-70 group-hover:opacity-100 font-medium">Select ➜</span>
-                            </div>
-                            <span class="text-[10px] text-blue-400 block font-mono">Cardiologist</span>
-                            <span class="text-[9px] text-slate-500 block truncate">Lic: MD-CARDIO-8821</span>
-                        </button>
-                        <button type="button" onclick="selectStaffProfile('alex.morgan@metrohealth.org', 'Dr. Alex Morgan', 'General Physician', 'Metro Health General', 'MD-INT-4412')" class="p-2 rounded-xl bg-[#121A2D] hover:bg-blue-950/60 border border-[#1E2C48] hover:border-blue-500 text-left transition group">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-white group-hover:text-blue-300 truncate">Dr. Alex Morgan</span>
-                                <span class="text-[9px] text-blue-400 opacity-70 group-hover:opacity-100 font-medium">Select ➜</span>
-                            </div>
-                            <span class="text-[10px] text-cyan-400 block font-mono">General Physician</span>
-                            <span class="text-[9px] text-slate-500 block truncate">Lic: MD-INT-4412</span>
-                        </button>
-                        <button type="button" onclick="selectStaffProfile('head.doctor@metrohealth.org', 'Dr. Marcus Vance', 'Head Doctor (CMO)', 'Metro Health General', 'CMO-METRO-01')" class="p-2 rounded-xl bg-purple-950/40 hover:bg-purple-950/80 border border-purple-800/80 hover:border-purple-500 text-left transition group">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-purple-200 truncate">Dr. Marcus Vance</span>
-                                <span class="text-[9px] text-purple-400 opacity-70 group-hover:opacity-100 font-medium">Select ➜</span>
-                            </div>
-                            <span class="text-[10px] text-purple-400 block font-bold">🎖️ Head Doctor (CMO)</span>
-                            <span class="text-[9px] text-slate-400 block truncate">Clinical Model Auditor</span>
-                        </button>
-                    </div>
-                </div>
-
-                <div id="staff-pills-apollo" class="hidden space-y-1.5 pt-1">
-                    <span class="text-[10px] uppercase font-bold text-slate-500 tracking-wider block">Apollo Healthcare Medical Roster:</span>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <button type="button" onclick="selectStaffProfile('priya.nair@apollohealth.org', 'Dr. Priya Nair', 'Cardiologist', 'Apollo Healthcare', 'MD-CARDIO-5510')" class="p-2 rounded-xl bg-[#121A2D] hover:bg-blue-950/60 border border-[#1E2C48] hover:border-blue-500 text-left transition group">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-white group-hover:text-blue-300 truncate">Dr. Priya Nair</span>
-                                <span class="text-[9px] text-blue-400 opacity-70 group-hover:opacity-100 font-medium">Select ➜</span>
-                            </div>
-                            <span class="text-[10px] text-blue-400 block font-mono">Cardiologist</span>
-                            <span class="text-[9px] text-slate-500 block truncate">Lic: MD-CARDIO-5510</span>
-                        </button>
-                        <button type="button" onclick="selectStaffProfile('head.doctor@apollohealth.org', 'Dr. Elena Rostova', 'Head Doctor (CMO)', 'Apollo Healthcare', 'CMO-APOLLO-02')" class="p-2 rounded-xl bg-purple-950/40 hover:bg-purple-950/80 border border-purple-800/80 hover:border-purple-500 text-left transition group">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-bold text-purple-200 truncate">Dr. Elena Rostova</span>
-                                <span class="text-[9px] text-purple-400 opacity-70 group-hover:opacity-100 font-medium">Select ➜</span>
-                            </div>
-                            <span class="text-[10px] text-purple-400 block font-bold">🎖️ Head Doctor (CMO)</span>
-                            <span class="text-[9px] text-slate-400 block truncate">Clinical Model Auditor</span>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Non-Doctor Roles Directory -->
-                <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs">
-                    <span class="text-[10px] text-slate-500 uppercase font-bold">Other Portal Roles:</span>
-                    <div class="flex gap-2">
-                        <button type="button" onclick="selectStaffProfile('patient@securehealth.org', 'Aswin Krishna', 'Patient', 'Metro Health General', 'Health-ID: 7041-9921')" class="px-2.5 py-1 rounded-lg bg-[#121A2D] hover:bg-slate-800 border border-slate-700 text-emerald-400 text-[11px] font-semibold transition">
-                            👤 Aswin Krishna (Patient)
-                        </button>
-                        <button type="button" onclick="selectStaffProfile('admin@securehealth.org', 'FL Administrator', 'Central Coordinator', 'SecureHealth Network', 'NODE-CENTRAL-01')" class="px-2.5 py-1 rounded-lg bg-[#121A2D] hover:bg-slate-800 border border-slate-700 text-amber-400 text-[11px] font-semibold transition">
-                            🌐 Central FL Coordinator
-                        </button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Login / Register Switcher -->
+            <!-- Sign In / Register Switcher -->
             <div class="flex bg-[#0D1524] p-1 rounded-xl border border-[#1E2C48] text-xs font-semibold">
-                <button type="button" onclick="showAuthTab('signin')" id="tab-auth-signin" class="flex-1 py-2 rounded-lg bg-[#0381FE] text-white shadow-sm transition">Sign In Credentials</button>
-                <button type="button" onclick="showAuthTab('register')" id="tab-auth-register" class="flex-1 py-2 rounded-lg text-slate-400 hover:text-white transition">Register Patient</button>
-            </div>
-
-            <!-- Active Selected Profile Banner -->
-            <div id="selected-staff-banner" class="hidden p-3 rounded-xl bg-blue-950/40 border border-blue-500/50 text-xs text-slate-300 space-y-1.5 animate-fadeIn">
-                <div class="flex items-center justify-between">
-                    <div class="flex items-center gap-2">
-                        <span class="w-2 h-2 rounded-full bg-blue-400 animate-pulse"></span>
-                        <span id="banner-staff-name" class="font-bold text-white text-xs">Dr. Sarah Jenkins</span>
-                        <span id="banner-staff-role" class="text-[10px] px-1.5 py-0.5 rounded bg-blue-900/60 text-blue-300 font-mono">Cardiologist</span>
-                    </div>
-                    <span class="text-[10px] text-amber-400 font-semibold bg-amber-950/80 px-2 py-0.5 rounded border border-amber-800/80 flex items-center gap-1">
-                        <span>🔒</span> Enter Password
-                    </span>
-                </div>
-                <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
-                    <span id="banner-staff-hospital">Metro Health General</span>
-                    <span id="banner-staff-license" class="font-mono text-slate-300 text-[10px]">Lic: MD-CARDIO-8821</span>
-                </div>
+                <button type="button" onclick="showAuthTab('signin')" id="tab-auth-signin" class="flex-1 py-2 rounded-lg bg-[#0381FE] text-white shadow-sm transition">Sign In</button>
+                <button type="button" onclick="showAuthTab('register')" id="tab-auth-register" class="flex-1 py-2 rounded-lg text-slate-400 hover:text-white transition">Register</button>
             </div>
 
             <!-- Sign In Form -->
-            <form id="form-signin" onsubmit="signIn(event)" class="space-y-4">
+            <form id="form-signin" onsubmit="signIn(event)" class="space-y-3.5">
                 <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1">Healthcare ID or Email</label>
-                    <input id="login-email" type="email" required autocomplete="username" placeholder="doctor@securehealth.org" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2.5 text-white text-sm focus:outline-none transition" />
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                    <input id="login-email" type="email" required autocomplete="username" placeholder="name@hospital.org" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2.5 text-white text-sm focus:outline-none transition" />
                 </div>
                 <div>
                     <div class="flex items-center justify-between mb-1">
-                        <label class="block text-xs font-semibold text-slate-300">Password <span class="text-rose-400 font-bold">*</span></label>
-                        <a href="#" onclick="alert('Please contact your hospital network administrator or clinical IT director to reset credentials.'); return false;" class="text-[11px] text-blue-400 hover:text-blue-300 hover:underline">Forgot password?</a>
+                        <label class="block text-xs font-medium text-slate-300">Password</label>
+                        <button type="button" onclick="openForgotPassword()" class="text-[11px] text-blue-400 hover:text-blue-300 hover:underline">Forgot password?</button>
                     </div>
-                    <input id="login-password" type="password" required autocomplete="current-password" placeholder="Enter your password..." class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2.5 text-white text-sm focus:outline-none transition" />
-                    <div class="flex items-center justify-between mt-1 text-[10px] text-slate-500">
-                        <span class="text-amber-400/90 font-medium">⚠️ Password entry is mandatory for cryptographic verification</span>
-                        <span class="font-mono text-blue-400/80">Default passwords: role name ("doctor", "patient", "admin")</span>
+                    <div class="relative">
+                        <input id="login-password" type="password" required autocomplete="current-password" placeholder="••••••••" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl pl-3.5 pr-11 py-2.5 text-white text-sm focus:outline-none transition" />
+                        <button type="button" onclick="togglePasswordVisibility('login-password', this)" aria-label="Show password" class="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-white transition text-xs">Show</button>
                     </div>
                 </div>
-                <div class="flex items-center text-xs text-slate-400">
-                    <label class="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" checked class="rounded border-slate-700 bg-slate-950 text-[#0381FE] focus:ring-0" />
-                        <span>Remember Healthcare ID on this terminal</span>
-                    </label>
+                <p id="login-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
+                <button id="login-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition flex items-center justify-center gap-2">
+                    <span>Sign In</span>
+                </button>
+            </form>
+
+            <!-- Forgot Password Form -->
+            <form id="form-forgot" onsubmit="submitForgotPassword(event)" class="hidden space-y-3.5">
+                <div class="text-center space-y-1">
+                    <p class="text-sm font-semibold text-white">Reset Your Password</p>
+                    <p class="text-xs text-slate-400">Enter your account email to receive a single-use reset link.</p>
                 </div>
-                <p id="login-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-lg"></p>
-                <button id="login-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-lg py-2.5 text-sm shadow-lg transition flex items-center justify-center gap-2">
-                    <span>Authenticate & Access Portal</span>
+                <div>
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                    <input id="forgot-email" type="email" required autocomplete="username" placeholder="name@hospital.org" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2.5 text-white text-sm focus:outline-none transition" />
+                </div>
+                <p id="forgot-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
+                <p id="forgot-success" role="alert" class="hidden text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800 p-2.5 rounded-xl"></p>
+                <button id="forgot-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition">
+                    Send Reset Link
+                </button>
+                <div class="flex items-center justify-between text-xs pt-1">
+                    <button type="button" onclick="openResetPasswordForm()" class="text-blue-400 hover:text-blue-300 hover:underline">Have a reset token?</button>
+                    <button type="button" onclick="showAuthTab('signin')" class="text-slate-400 hover:text-white">Back to Sign In</button>
+                </div>
+            </form>
+
+            <!-- Reset Password Form -->
+            <form id="form-reset" onsubmit="submitResetPassword(event)" class="hidden space-y-3.5">
+                <div class="text-center space-y-1">
+                    <p class="text-sm font-semibold text-white">Choose a New Password</p>
+                    <p class="text-xs text-slate-400">Paste your reset token and set a strong password.</p>
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Reset Token</label>
+                    <input id="reset-token" type="text" required autocomplete="off" placeholder="Paste single-use token" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-xs font-mono focus:outline-none transition" />
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-slate-300 mb-1">New Password</label>
+                    <div class="relative">
+                        <input id="reset-new-password" type="password" required minlength="10" autocomplete="new-password" placeholder="10+ chars, upper, lower & number" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl pl-3.5 pr-11 py-2.5 text-white text-sm focus:outline-none transition" />
+                        <button type="button" onclick="togglePasswordVisibility('reset-new-password', this)" aria-label="Show password" class="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-white transition text-xs">Show</button>
+                    </div>
+                </div>
+                <p id="reset-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
+                <p id="reset-success" role="alert" class="hidden text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800 p-2.5 rounded-xl"></p>
+                <button id="reset-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition">
+                    Reset Password
+                </button>
+                <button type="button" onclick="showAuthTab('signin')" class="w-full py-1.5 text-xs text-slate-400 hover:text-white transition">
+                    Back to Sign In
+                </button>
+            </form>
+
+            <!-- TOTP 2FA Verification Step (shown only when enabled on the account) -->
+            <form id="form-mfa" onsubmit="verifyMfaLogin(event)" class="hidden space-y-3.5">
+                <div class="text-center space-y-1">
+                    <p class="text-sm font-semibold text-white">Two-Factor Verification</p>
+                    <p class="text-xs text-slate-400">Enter the 6-digit authenticator code or a recovery code.</p>
+                </div>
+                <input id="mfa-code" type="text" maxlength="12" required autocomplete="one-time-code" placeholder="000000 or XXXX-XXXX" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-3 text-white text-center text-base tracking-[0.2em] font-mono focus:outline-none transition" />
+                <p id="mfa-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
+                <button id="mfa-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition">
+                    Verify & Sign In
+                </button>
+                <button type="button" onclick="cancelMfaLogin()" class="w-full py-2 text-xs text-slate-400 hover:text-white transition">
+                    Back to Sign In
                 </button>
             </form>
 
             <!-- Register Patient Form -->
-            <form id="form-register" onsubmit="registerPatient(event)" class="hidden space-y-3.5">
+            <form id="form-register" onsubmit="registerPatient(event)" class="hidden space-y-3">
                 <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1">Full Legal Name</label>
-                    <input id="reg-name" type="text" required placeholder="Johnathan Doe" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2 text-white text-sm focus:outline-none transition" />
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Full Name</label>
+                    <input id="reg-name" type="text" required placeholder="Your full name" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition" />
                 </div>
                 <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1">Email Address</label>
-                    <input id="reg-email" type="email" required placeholder="patient@securehealth.org" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2 text-white text-sm focus:outline-none transition" />
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                    <input id="reg-email" type="email" required placeholder="name@example.com" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition" />
                 </div>
                 <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1">Hospital / Clinic Network</label>
-                    <input id="reg-hospital" type="text" value="Metro Health General Hospital" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2 text-white text-sm focus:outline-none transition" />
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Hospital</label>
+                    <input id="reg-hospital" type="text" required placeholder="Enter your hospital name" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition" />
                 </div>
                 <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1">Password (min. 8 characters)</label>
-                    <input id="reg-password" type="password" required minlength="8" placeholder="••••••••" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-lg px-3.5 py-2 text-white text-sm focus:outline-none transition" />
+                    <label class="block text-xs font-medium text-slate-300 mb-1">Password</label>
+                    <div class="relative">
+                        <input id="reg-password" type="password" required minlength="10" oninput="updatePasswordStrength(this.value)" autocomplete="new-password" placeholder="10+ chars, upper, lower & number" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl pl-3.5 pr-11 py-2 text-white text-sm focus:outline-none transition" />
+                        <button type="button" onclick="togglePasswordVisibility('reg-password', this)" aria-label="Show password" class="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-white transition text-xs">Show</button>
+                    </div>
+                    <div class="mt-1.5 flex items-center gap-2">
+                        <div class="flex-1 h-1 rounded-full bg-slate-800 overflow-hidden">
+                            <div id="reg-strength-bar" class="h-full w-0 bg-rose-500 transition-all"></div>
+                        </div>
+                        <span id="reg-strength-label" class="text-[10px] text-slate-500 w-12 text-right"></span>
+                    </div>
                 </div>
-                <p id="reg-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-lg"></p>
-                <p id="reg-success" role="alert" class="hidden text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800 p-2.5 rounded-lg"></p>
-                <button id="reg-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-lg py-2.5 text-sm shadow-lg transition">
-                    Register Healthcare Account
+                <p id="reg-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
+                <p id="reg-success" role="alert" class="hidden text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-800 p-2.5 rounded-xl"></p>
+                <button id="reg-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition">
+                    Create Account
                 </button>
             </form>
-
-            <div class="border-t border-slate-800 pt-3 text-center">
-                <p class="text-[11px] text-slate-500">Protected by Differential Privacy & Ethereum Smart Contracts (SecureHealthRegistry.sol)</p>
-            </div>
         </div>
     </div>
 
     <!-- Top Navigation Bar -->
-    <header class="border-b border-[#1E2C48] bg-[#0D1524]/90 backdrop-blur sticky top-0 z-50">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-            <div class="flex items-center space-x-3">
-                <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#0381FE] to-[#1428A0] flex items-center justify-center font-bold text-white shadow-lg glow-samsung text-xl">
-                    ⚕️
-                </div>
-                <div>
-                    <div class="flex items-center space-x-2">
-                        <span class="font-extrabold text-lg tracking-tight bg-gradient-to-r from-blue-400 via-sky-300 to-indigo-300 bg-clip-text text-transparent">SecureHealth Chain</span>
-                        <span class="text-xs bg-blue-950/90 text-blue-300 border border-blue-800/80 px-2 py-0.5 rounded-full font-mono">Platform v1.0</span>
-                    </div>
-                    <p class="text-xs text-slate-400 hidden sm:block">EPP-BCFL: Lightweight Blockchain-Based Federated Learning for EHRs</p>
-                </div>
+    <header class="border-b border-slate-800/80 bg-[#0B1120]/95 backdrop-blur sticky top-0 z-50">
+        <div class="max-w-6xl mx-auto px-5 sm:px-6 h-14 flex items-center justify-between gap-4">
+            <div class="flex items-center gap-2.5 shrink-0">
+                <div class="w-7 h-7 rounded-lg bg-[#0381FE] flex items-center justify-center text-white text-sm font-bold leading-none">+</div>
+                <span class="font-semibold text-[15px] tracking-tight text-white">SecureHealth</span>
             </div>
 
-            <!-- Authenticated account and sign-out -->
-            <div class="flex items-center gap-3">
-                <span id="signed-in-user" class="text-xs text-slate-300"></span>
-                <button onclick="signOut()" class="text-xs border border-slate-700 rounded-lg px-3 py-2 text-slate-300 hover:text-white">Sign out</button>
-                <div id="db-status-pill" class="hidden md:flex items-center space-x-2 text-xs bg-slate-800 border border-slate-700 text-slate-300 px-3 py-1.5 rounded-lg" title="Relational Database Status">
-                    <span id="db-status-dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
-                    <span id="db-status-text">MySQL: Checking...</span>
+            <!-- Authenticated account and actions -->
+            <div class="flex items-center gap-2.5 min-w-0">
+                <div id="db-status-pill" class="hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800" title="Database Status">
+                    <span id="db-status-dot" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                    <span id="db-status-text">MySQL</span>
                 </div>
-                <div id="blockchain-status-pill" class="hidden md:flex items-center space-x-2 text-xs bg-emerald-950/80 border border-emerald-700/60 text-emerald-400 px-3 py-1.5 rounded-lg" title="Ethereum Blockchain Status">
-                    <span id="blockchain-status-dot" class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                    <span id="blockchain-status-text">Ethereum: Checking...</span>
+                <div id="blockchain-status-pill" class="hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800" title="Blockchain Status">
+                    <span id="blockchain-status-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                    <span id="blockchain-status-text">Ledger</span>
                 </div>
+                <span class="hidden sm:block h-4 w-px bg-slate-800"></span>
+                <span id="signed-in-user" class="hidden sm:block text-xs text-slate-300 truncate max-w-[230px]"></span>
+                <button onclick="openSecurityModal()" class="text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 bg-slate-900/60 rounded-lg px-2.5 py-1.5 transition">Security</button>
+                <button onclick="signOut()" class="text-xs text-slate-400 hover:text-white rounded-lg px-2.5 py-1.5 transition">Sign out</button>
             </div>
         </div>
     </header>
 
     <!-- Sub-Nav Tab Navigation -->
-    <div class="bg-[#0D1524] border-b border-[#1E2C48]">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex space-x-8 text-sm font-medium overflow-x-auto">
-            <button onclick="showTab('tab-doctor')" id="nav-doctor" class="tab-btn py-3 border-b-2 border-[#0381FE] text-blue-400 flex items-center space-x-2">
-                <span>📋 Clinical Records & Sealing</span>
-            </button>
-            <button onclick="showTab('tab-doctor-edge-fl')" id="nav-doctor-edge-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>🔒 Edge Model Training & Privacy</span>
-            </button>
-            <button onclick="showTab('tab-patient')" id="nav-patient" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>🩺 My Health Records</span>
-            </button>
-            <button onclick="showTab('tab-predict')" id="nav-predict" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>🧠 AI Disease Risk Predictor</span>
-            </button>
-            <button onclick="showTab('tab-verify')" id="nav-verify" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>🔍 QR Scan & Blockchain Verification</span>
-            </button>
-            <button onclick="showTab('tab-fl')" id="nav-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>🌐 Federated Learning & Telemetry</span>
-            </button>
-            <button onclick="showTab('tab-blockchain')" id="nav-blockchain" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-                <span>⛓️ Blockchain Explorer & Ledger</span>
-            </button>
+    <nav class="bg-[#0B1120] border-b border-slate-800/80">
+        <div class="max-w-6xl mx-auto px-5 sm:px-6 flex items-center gap-6 text-[13px] font-medium overflow-x-auto">
+            <button onclick="showTab('tab-doctor')" id="nav-doctor" class="tab-btn py-3 border-b-2 border-[#0381FE] text-blue-400 whitespace-nowrap transition">Records</button>
+            <button onclick="showTab('tab-doctor-edge-fl')" id="nav-doctor-edge-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">Edge Training</button>
+            <button onclick="showTab('tab-patient')" id="nav-patient" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">My Records</button>
+            <button onclick="showTab('tab-predict')" id="nav-predict" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">Risk Predictor</button>
+            <button onclick="showTab('tab-verify')" id="nav-verify" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">Verify QR</button>
+            <button onclick="showTab('tab-fl')" id="nav-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">Federated AI</button>
+            <button onclick="showTab('tab-blockchain')" id="nav-blockchain" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">Ledger</button>
         </div>
-    </div>
+    </nav>
 
     <!-- Main Container -->
-    <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full">
-        <!-- Doctor Global Model Update Notification Banner -->
-        <div id="doctor-model-update-banner" class="hidden mb-6 bg-gradient-to-r from-[#0F1E3D] via-[#121A2D] to-[#182647] border border-blue-500/40 rounded-3xl p-5 shadow-2xl glow-samsung transition">
-            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div class="flex items-start gap-3.5">
-                    <div class="w-10 h-10 rounded-xl bg-[#0381FE]/20 border border-[#0381FE]/50 text-blue-300 flex items-center justify-center text-xl shrink-0 mt-0.5">
-                        🚀
-                    </div>
-                    <div>
+    <main class="max-w-6xl mx-auto px-5 sm:px-6 py-7 flex-1 w-full">
+        <!-- Doctor Global Model Update Notice -->
+        <div id="doctor-model-update-banner" class="hidden mb-6 bg-[#111827] border border-slate-800 rounded-xl px-4 py-3 transition">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-center gap-3 min-w-0">
+                    <span class="w-2 h-2 rounded-full bg-[#0381FE] shrink-0"></span>
+                    <div class="min-w-0">
                         <div class="flex items-center gap-2 flex-wrap">
-                            <span class="text-xs font-black uppercase tracking-wider text-blue-200 bg-blue-950 border border-blue-700 px-2.5 py-0.5 rounded-full">New Global Model Available</span>
-                            <span id="banner-round-badge" class="text-xs font-mono font-bold text-sky-300 bg-blue-950/80 border border-blue-800 px-2 py-0.5 rounded-full">Round #1</span>
-                            <span id="banner-growth-badge" class="text-xs font-bold text-emerald-400 bg-emerald-950 border border-emerald-800 px-2 py-0.5 rounded-full">📈 +14.0% Accuracy Boost</span>
+                            <span id="banner-model-title" class="text-sm font-medium text-white">Global model update available</span>
+                            <span id="banner-round-badge" class="text-[11px] font-mono text-slate-400">Round #1</span>
+                            <span id="banner-growth-badge" class="text-[11px] font-medium text-emerald-400"></span>
                         </div>
-                        <h3 id="banner-model-title" class="text-lg font-extrabold text-white mt-1">Federated Global Model Ready to Deploy</h3>
-                        <p id="banner-model-desc" class="text-xs text-slate-300 mt-1 max-w-2xl">
-                            The Central Server aggregated verified model updates from 4 hospitals on Ethereum. Diagnostic accuracy reached <strong id="banner-acc-val" class="text-emerald-400">88.5%</strong> without exposing raw patient data.
+                        <p id="banner-model-desc" class="text-xs text-slate-400 truncate">
+                            Aggregated across participating hospitals (<strong id="banner-acc-val" class="text-slate-200 font-medium">--</strong>).
                         </p>
                     </div>
                 </div>
-                <div class="flex items-center gap-2.5 shrink-0 self-end md:self-center">
-                    <button onclick="dismissGlobalUpdateNotification()" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-semibold border border-slate-700 transition">
-                        Keep Current
-                    </button>
-                    <button onclick="openGlobalModelModal()" class="px-4 py-2 bg-blue-950/80 hover:bg-blue-900/80 text-blue-300 rounded-xl text-xs font-bold border border-blue-700 transition flex items-center gap-1.5">
-                        <span>🔍 Review Details</span>
-                    </button>
-                    <button onclick="applyGlobalModelUpdate()" class="px-4 py-2 bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white rounded-xl text-xs font-extrabold shadow-lg transition flex items-center gap-1.5">
-                        <span>⚡ Apply Update</span>
-                    </button>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="dismissGlobalUpdateNotification()" class="px-2.5 py-1.5 text-slate-400 hover:text-white text-xs transition">Dismiss</button>
+                    <button onclick="openGlobalModelModal()" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium border border-slate-700 transition">Details</button>
+                    <button onclick="applyGlobalModelUpdate()" class="px-3 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-medium transition">Apply</button>
                 </div>
             </div>
         </div>
 
 
         <!-- PATIENT PORTAL: authenticated patient's own records only -->
-        <section id="tab-patient" class="hidden space-y-6">
-            <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-xl">
-                <p class="text-xs font-bold uppercase tracking-wider text-blue-400">Patient Portal</p>
-                <h2 class="mt-2 text-2xl font-bold text-white">My Health Records</h2>
-                <p class="mt-2 text-sm text-slate-400">Only records linked to your signed-in patient account appear here. Select a record to verify its sealed integrity or open its QR code.</p>
-                <p id="patient-records-status" class="mt-4 text-sm text-slate-300" role="status">Loading your records…</p>
+        <section id="tab-patient" class="hidden space-y-5">
+            <div>
+                <h2 class="text-xl font-semibold tracking-tight text-white">My Health Records</h2>
+                <p class="mt-1 text-sm text-slate-400">Records associated with your patient account.</p>
+                <p id="patient-records-status" class="mt-3 text-xs text-slate-400" role="status">Loading records…</p>
             </div>
             <div id="patient-records-container" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
         </section>
 
         <!-- ========================================== -->
-        <!-- TAB 1: CLINICAL RECORDS & BLOCKCHAIN SEALING -->
+        <!-- TAB 1: CLINICAL RECORDS & VERIFICATION     -->
         <!-- ========================================== -->
-        <section id="tab-doctor" class="space-y-6">
-            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <section id="tab-doctor" class="space-y-5">
+            <!-- Minimal Header Row -->
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                    <h2 class="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
-                        <span>Electronic Health Record (EHR) Hub</span>
-                        <span class="text-xs bg-blue-950 text-blue-300 px-2 py-0.5 rounded border border-blue-800">Module 1 & 3</span>
-                    </h2>
-                    <p class="text-sm text-slate-400">Create immutable medical records. Hashes are permanently anchored onto Ethereum Ganache.</p>
+                    <h2 class="text-xl font-semibold tracking-tight text-white">Patient Records</h2>
+                    <p class="text-xs text-slate-400 mt-0.5">Clinical entries sealed with SHA-256 on the registry ledger.</p>
                 </div>
-                <button onclick="openCreateModal()" class="px-4 py-2 bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white rounded-lg text-sm font-semibold shadow-md flex items-center gap-2 transition">
-                    <span>➕ New Patient Diagnosis & Blockchain Seal</span>
+                <button onclick="openCreateModal()" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition self-start sm:self-auto">
+                    + New Record
                 </button>
             </div>
 
-            <!-- Doctor Credential & Blockchain Verification Gate Card -->
-            <div id="doctor-credential-gate-card" class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
-                    <div class="flex items-center gap-2.5">
-                        <span class="w-9 h-9 rounded-xl bg-blue-950 border border-blue-700 text-blue-300 flex items-center justify-center text-lg">🩺</span>
-                        <div>
-                            <h3 class="text-base font-bold text-white flex items-center gap-2">
-                                <span>Attending Doctor Verification Gate</span>
-                                <span class="text-[10px] uppercase font-bold text-emerald-400 bg-emerald-950 border border-emerald-800 px-2 py-0.5 rounded-full">Pre-EHR Clearance</span>
-                            </h3>
-                            <p class="text-xs text-slate-400">Ethereum EVM verifies doctor specialty, license & hospital identity before patient data entry.</p>
-                        </div>
-                    </div>
-                    <button onclick="verifyDoctorOnChain()" id="btn-verify-doctor-gate" class="px-3.5 py-2 bg-gradient-to-r from-blue-950 to-indigo-950 hover:from-blue-900 hover:to-indigo-900 text-blue-300 hover:text-white rounded-xl text-xs font-bold border border-blue-700/80 transition flex items-center gap-1.5 self-start sm:self-auto shadow">
-                        <span>🔍 Verify Doctor on Blockchain</span>
-                    </button>
-                </div>
-
-                <!-- 4 Credentials Grid -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-                    <div class="bg-[#0D1524] p-3 rounded-2xl border border-[#1E2C48]">
-                        <span class="text-slate-500 block text-[10px] uppercase font-bold tracking-wider">Attending Physician</span>
-                        <span id="gate-doctor-name" class="text-sm font-bold text-white block mt-0.5">Dr. Sarah Jenkins</span>
-                        <span id="gate-doctor-specialty" class="text-[11px] text-blue-400 font-semibold block">Cardiologist</span>
-                    </div>
-                    <div class="bg-[#0D1524] p-3 rounded-2xl border border-[#1E2C48]">
-                        <span class="text-slate-500 block text-[10px] uppercase font-bold tracking-wider">Hospital Network</span>
-                        <span id="gate-hospital-name" class="text-sm font-bold text-slate-200 block mt-0.5 truncate">Metro Health General</span>
-                        <span id="gate-hospital-id" class="text-[11px] text-slate-400 font-mono block">Node: HOSP-METRO-01</span>
-                    </div>
-                    <div class="bg-[#0D1524] p-3 rounded-2xl border border-[#1E2C48]">
-                        <span class="text-slate-500 block text-[10px] uppercase font-bold tracking-wider">Medical License No.</span>
-                        <span id="gate-doctor-license" class="text-sm font-bold text-emerald-400 font-mono block mt-0.5">MD-CARDIO-8821</span>
-                        <span class="text-[10px] text-slate-500 block">Board Certified</span>
-                    </div>
-                    <div class="bg-[#0D1524] p-3 rounded-2xl border border-[#1E2C48]">
-                        <span class="text-slate-500 block text-[10px] uppercase font-bold tracking-wider">Blockchain Identity Hash</span>
-                        <span id="gate-doctor-hash" class="text-xs font-mono text-blue-300 block mt-1 truncate" title="Doctor SHA-256 Hash">0x0739c3947470...</span>
-                        <span class="text-[10px] text-emerald-400 block">Mined on Ganache</span>
-                    </div>
-                </div>
-
-                <!-- Live Blockchain Verification Status Banner -->
-                <div id="doctor-gate-status-banner" class="bg-gradient-to-r from-emerald-950/50 via-[#0D1524] to-blue-950/40 p-3 rounded-2xl border border-emerald-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <!-- Quiet Physician Identity & Verification Strip -->
+            <div id="doctor-credential-gate-card" class="bg-[#111827] border border-slate-800/90 rounded-xl px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
                     <div class="flex items-center gap-2">
-                        <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                        <span class="font-bold text-emerald-300" id="doctor-gate-status-text">🟢 DOCTOR VERIFIED & CERTIFIED ON ETHEREUM SMART CONTRACT</span>
+                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                        <span id="gate-doctor-name" class="font-semibold text-white">Dr. Sarah Jenkins</span>
+                        <span id="gate-doctor-specialty" class="text-slate-400">Cardiologist</span>
                     </div>
-                    <span class="text-[11px] text-slate-400 font-mono" id="doctor-gate-contract-info">Contract: SecureHealthRegistry.sol</span>
+                    <span class="hidden sm:inline text-slate-700">|</span>
+                    <span id="gate-hospital-name" class="text-slate-300">Metro Health General</span>
+                    <span id="gate-hospital-id" class="hidden">HOSP-METRO-01</span>
+                    <span class="hidden sm:inline text-slate-700">|</span>
+                    <span id="gate-doctor-license" class="font-mono text-slate-400">MD-CARDIO-8821</span>
+                    <span class="hidden sm:inline text-slate-700">|</span>
+                    <span id="doctor-gate-status-text" class="text-emerald-400 font-medium">Verified on registry</span>
+                    <span id="gate-doctor-hash" class="hidden font-mono">0x0</span>
+                    <span id="doctor-gate-contract-info" class="hidden font-mono">SecureHealthRegistry.sol</span>
                 </div>
+                <button onclick="verifyDoctorOnChain()" id="btn-verify-doctor-gate" class="text-xs text-slate-300 hover:text-white border border-slate-700 hover:border-slate-600 bg-slate-900/70 rounded-lg px-3 py-1.5 font-medium transition self-start lg:self-auto shrink-0">
+                    Re-verify Identity
+                </button>
             </div>
 
-            <!-- EHR Records Table -->
-            <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl overflow-hidden shadow-xl">
-                <div class="p-4 border-b border-slate-800 flex items-center justify-between">
-                    <span class="text-sm font-semibold text-slate-300">Registered Patient Records</span>
-                    <button onclick="fetchRecords()" class="text-xs text-blue-400 hover:text-blue-300 hover:underline flex items-center gap-1">
-                        🔄 Refresh List
-                    </button>
+            <!-- Clean EHR Records Table -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl overflow-hidden">
+                <div class="px-4 py-3 border-b border-slate-800/90 flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-300">Recent Entries</span>
+                    <button onclick="fetchRecords()" class="text-xs text-slate-400 hover:text-white transition">Refresh</button>
                 </div>
                 <div class="overflow-x-auto">
-                    <table class="w-full text-left text-sm text-slate-300">
-                        <thead class="bg-[#0D1524]/60 text-xs uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                    <table class="w-full text-left text-xs text-slate-300">
+                        <thead class="bg-[#0B1120]/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-800/90">
                             <tr>
-                                <th class="px-4 py-3">Record UUID</th>
-                                <th class="px-4 py-3">Patient</th>
-                                <th class="px-4 py-3">Hospital / Doctor</th>
-                                <th class="px-4 py-3">Diagnosis</th>
-                                <th class="px-4 py-3">Vitals</th>
-                                <th class="px-4 py-3">On-Chain SHA-256 Hash</th>
-                                <th class="px-4 py-3">Status</th>
-                                <th class="px-4 py-3 text-right">Actions</th>
+                                <th class="px-4 py-2.5 font-medium">Record ID</th>
+                                <th class="px-4 py-2.5 font-medium">Patient</th>
+                                <th class="px-4 py-2.5 font-medium">Clinician</th>
+                                <th class="px-4 py-2.5 font-medium">Diagnosis</th>
+                                <th class="px-4 py-2.5 font-medium">Vitals</th>
+                                <th class="px-4 py-2.5 font-medium">Hash</th>
+                                <th class="px-4 py-2.5 font-medium">Status</th>
+                                <th class="px-4 py-2.5 font-medium text-right">Actions</th>
                             </tr>
                         </thead>
-                        <tbody id="records-table-body" class="divide-y divide-slate-800/80">
+                        <tbody id="records-table-body" class="divide-y divide-slate-800/70">
                             <!-- Injected by JavaScript -->
                         </tbody>
                     </table>
@@ -807,90 +691,116 @@
         </section>
 
         <!-- ========================================== -->
-        <!-- TAB 2: AI DISEASE RISK PREDICTOR (MODULE 2) -->
+        <!-- TAB 2: AI DISEASE RISK PREDICTOR           -->
         <!-- ========================================== -->
-        <section id="tab-predict" class="hidden space-y-6">
-            <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
-                <!-- Form Inputs -->
-                <div class="lg:col-span-7 bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-xl space-y-5">
-                    <div>
-                        <div class="flex items-center space-x-2">
-                            <h2 class="text-xl font-bold text-white">AI Health Risk Predictor</h2>
-                            <span class="text-xs bg-emerald-950 text-emerald-400 border border-emerald-800 px-2 py-0.5 rounded">Module 2 & 4</span>
-                        </div>
-                        <p class="text-xs text-slate-400 mt-1">Evaluates clinical vitals using the globally trained Federated Neural Model.</p>
-                    <!-- Active Intelligence Engine Status Card -->
-                    <div id="predict-model-badge-card" class="bg-[#0D1524] p-4 rounded-2xl border border-[#1E2C48] flex items-center justify-between text-xs mt-3">
+        <section id="tab-predict" class="hidden space-y-5">
+            <div>
+                <h2 class="text-xl font-semibold tracking-tight text-white">Cardiovascular Risk Screening</h2>
+                <p class="text-xs text-slate-400 mt-0.5">Live inference on the CKKS + DP-SGD federated global model. Decision support only.</p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <!-- Clinical Inputs -->
+                <div class="lg:col-span-7 bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-4">
+                    <div id="predict-model-badge-card" class="bg-[#0B1120] border border-slate-800 rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div class="flex items-center gap-2">
-                            <span id="predict-status-dot" class="w-2.5 h-2.5 rounded-full bg-[#0381FE]"></span>
-                            <span class="text-slate-400">Active Intelligence:</span>
-                            <strong id="predict-active-model-name" class="text-white font-mono">Checking...</strong>
+                            <span id="predict-status-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                            <span id="predict-active-model-name" class="text-slate-200 font-medium">Federated Global Model</span>
                         </div>
-                        <div class="flex items-center gap-2.5">
-                            <span class="text-slate-400">Accuracy: <strong id="predict-active-acc" class="text-emerald-400 font-mono">74.5%</strong></span>
-                            <span id="predict-growth-pill" class="text-[10px] font-bold text-slate-400 bg-slate-900 px-2 py-0.5 rounded border border-slate-700">Local Silo</span>
+                        <div class="flex items-center gap-3 text-[11px] text-slate-400">
+                            <span>5-fold CV: <strong id="predict-active-acc" class="text-slate-200 font-mono">74.7%</strong></span>
+                            <span id="predict-growth-pill" class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono">ε = 1.0</span>
                         </div>
                     </div>
 
-                    </div>
-
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
                         <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Patient Age</label>
-                            <input type="number" id="pred-age" value="54" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
+                            <label class="block text-slate-400 mb-1">Age (years)</label>
+                            <input type="number" id="pred-age" value="54" min="18" max="120" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                         <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Resting Blood Pressure (mm Hg)</label>
-                            <input type="number" id="pred-bp" value="138" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Serum Cholesterol (mg/dl)</label>
-                            <input type="number" id="pred-chol" value="248" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Maximum Heart Rate Achieved</label>
-                            <input type="number" id="pred-hr" value="128" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Fasting Blood Sugar > 120 mg/dl</label>
-                            <select id="pred-fbs" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
-                                <option value="0">False (&le; 120 mg/dl)</option>
-                                <option value="1">True (> 120 mg/dl)</option>
+                            <label class="block text-slate-400 mb-1">Sex</label>
+                            <select id="pred-sex" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                <option value="1">Male</option>
+                                <option value="0">Female</option>
                             </select>
                         </div>
                         <div>
-                            <label class="block text-xs font-semibold text-slate-400 mb-1">Exercise Induced Angina</label>
-                            <select id="pred-angina" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
+                            <label class="block text-slate-400 mb-1">Resting BP (mm Hg)</label>
+                            <input type="number" id="pred-bp" value="138" min="60" max="260" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Total Cholesterol (mg/dL)</label>
+                            <input type="number" id="pred-chol" value="248" min="50" max="700" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Max Heart Rate (bpm)</label>
+                            <input type="number" id="pred-hr" value="128" min="30" max="250" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Fasting Blood Sugar &gt; 120 mg/dL</label>
+                            <select id="pred-fbs" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                <option value="0">No (&le; 120 mg/dL)</option>
+                                <option value="1">Yes (&gt; 120 mg/dL)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Exercise-Induced Angina</label>
+                            <select id="pred-angina" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="0">No</option>
                                 <option value="1">Yes</option>
                             </select>
                         </div>
-                    </div>
-
-                    <button onclick="runRiskPrediction()" class="w-full py-3 bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-lg shadow-lg flex items-center justify-center gap-2 transition">
-                        <span>⚡ Run Federated AI Risk Inference</span>
-                    </button>
-                </div>
-
-                <!-- Prediction Results Dashboard -->
-                <div class="lg:col-span-5 bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-xl flex flex-col justify-between">
-                    <div>
-                        <h3 class="text-sm font-bold uppercase tracking-wider text-slate-400">Clinical Risk Assessment</h3>
-                        <div id="risk-score-container" class="mt-6 text-center">
-                            <div class="inline-flex items-center justify-center w-36 h-36 rounded-full border-4 border-[#0381FE]/40 bg-[#0D1524] glow-samsung">
-                                <span id="risk-percentage" class="text-4xl font-extrabold text-blue-400">--%</span>
-                            </div>
-                            <div id="risk-badge" class="mt-4 inline-block text-xs font-bold uppercase px-3 py-1 rounded-full bg-slate-800 text-slate-300">
-                                Awaiting Input
-                            </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Chest Pain Type</label>
+                            <select id="pred-cp" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                <option value="0">Typical angina</option>
+                                <option value="1">Atypical angina</option>
+                                <option value="2" selected>Non-anginal pain</option>
+                                <option value="3">Asymptomatic</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Resting ECG</label>
+                            <select id="pred-restecg" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                <option value="0" selected>Normal</option>
+                                <option value="1">ST-T abnormality</option>
+                                <option value="2">LV hypertrophy</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">ST Depression (oldpeak)</label>
+                            <input type="number" step="0.1" id="pred-oldpeak" value="0.5" min="-3" max="10" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                     </div>
 
-                    <div id="recommendations-box" class="mt-6 p-4 rounded-lg bg-[#0D1524] border border-[#1E2C48] text-xs text-slate-400 space-y-2">
-                        <span class="font-semibold text-slate-300 block">System Clinical Notes:</span>
+                    <button type="button" id="btn-run-predict" onclick="runRiskPrediction()" class="w-full py-2.5 bg-[#0381FE] hover:bg-blue-600 text-white font-semibold rounded-lg flex items-center justify-center gap-2 transition text-sm">
+                        <span>Run Risk Inference</span>
+                    </button>
+                </div>
+
+                <!-- Assessment Output -->
+                <div class="lg:col-span-5 bg-[#111827] border border-slate-800/90 rounded-xl p-5 flex flex-col justify-between space-y-5">
+                    <div>
+                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Screening Estimate</h3>
+                        <div id="risk-score-container" class="mt-6 text-center">
+                            <span id="risk-percentage" class="text-5xl font-semibold tracking-tight text-slate-200 font-mono">--%</span>
+                            <div>
+                                <span id="risk-badge" class="mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Awaiting Input</span>
+                            </div>
+                        </div>
+
+                        <div id="risk-factors-box" class="hidden mt-5 pt-4 border-t border-slate-800/80 space-y-2">
+                            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 block">Top Model Factors</span>
+                            <div id="risk-factors-list" class="space-y-1.5 text-xs"></div>
+                        </div>
+                    </div>
+
+                    <div id="recommendations-box" class="bg-[#0B1120] border border-slate-800 rounded-lg p-3.5 text-xs text-slate-400 space-y-1.5">
+                        <span class="font-medium text-slate-300 block">Clinical Notes</span>
                         <ul id="recommendations-list" class="list-disc pl-4 space-y-1">
-                            <li>Input clinical parameters and click "Run Federated AI Risk Inference".</li>
-                            <li>Model incorporates Differential Privacy with zero raw data sharing across hospital nodes.</li>
+                            <li>Enter patient vitals and click Run Risk Inference.</li>
+                            <li>Evaluated against the CKKS + DP-SGD global model (920 UCI patients across 4 hospitals).</li>
                         </ul>
                     </div>
                 </div>
@@ -1187,11 +1097,71 @@
         </div>
     </div>
 
+    <!-- Account Security Modal (Password, 2FA, Active Sessions) -->
+    <div id="security-modal" class="hidden fixed inset-0 z-[110] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+        <div class="w-full max-w-lg bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-2xl space-y-5 my-auto">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                <h2 class="text-base font-bold text-white">Account Security</h2>
+                <button onclick="closeSecurityModal()" class="text-slate-400 hover:text-white text-sm px-2 py-1">Close</button>
+            </div>
+
+            <!-- Change Password -->
+            <form onsubmit="submitChangePassword(event)" class="space-y-2.5 bg-[#0D1524] border border-[#1E2C48] rounded-2xl p-4">
+                <h3 class="text-xs font-bold uppercase tracking-wider text-blue-400">Change Password</h3>
+                <input id="sec-current-pw" type="password" required autocomplete="current-password" placeholder="Current password" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
+                <input id="sec-new-pw" type="password" required minlength="10" autocomplete="new-password" placeholder="New password (10+ chars, upper, lower, number)" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
+                <p id="sec-pw-msg" class="hidden text-xs rounded-lg p-2"></p>
+                <button type="submit" class="px-3.5 py-2 bg-[#0381FE] hover:bg-blue-600 text-white text-xs font-semibold rounded-xl transition">Update Password</button>
+            </form>
+
+            <!-- Two-Factor Authentication (TOTP) -->
+            <div class="space-y-2.5 bg-[#0D1524] border border-[#1E2C48] rounded-2xl p-4">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-blue-400">Two-Factor Auth (TOTP)</h3>
+                    <span id="sec-mfa-badge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">Off</span>
+                </div>
+                <div id="sec-mfa-off-view" class="space-y-2">
+                    <p class="text-xs text-slate-400">Use Google Authenticator, Authy, or 1Password for an extra 6-digit login code.</p>
+                    <button type="button" onclick="startMfaSetup()" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-semibold rounded-xl transition">Enable 2FA</button>
+                    <div id="sec-mfa-setup-box" class="hidden space-y-2 pt-2 border-t border-slate-800">
+                        <p class="text-[11px] text-slate-300">Add this secret key manually in your authenticator app:</p>
+                        <code id="sec-mfa-secret" class="block p-2 rounded-lg bg-[#121A2D] border border-[#1E2C48] text-emerald-400 text-xs font-mono break-all select-all"></code>
+                        <div class="flex gap-2">
+                            <input id="sec-mfa-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white font-mono tracking-widest focus:border-[#0381FE] focus:outline-none" />
+                            <button type="button" onclick="confirmEnableMfa()" class="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-xl transition">Confirm</button>
+                        </div>
+                    </div>
+                </div>
+                <div id="sec-mfa-on-view" class="hidden space-y-2">
+                    <p class="text-xs text-emerald-400">2FA is active on your account.</p>
+                    <div id="sec-mfa-recovery-box" class="hidden p-2.5 rounded-xl bg-amber-950/40 border border-amber-800/80 space-y-1.5">
+                        <p class="text-[11px] font-semibold text-amber-300">Save these one-time recovery codes (shown only once):</p>
+                        <pre id="sec-mfa-recovery-codes" class="text-[11px] font-mono text-amber-100 whitespace-pre-wrap select-all"></pre>
+                    </div>
+                    <div class="flex gap-2">
+                        <input id="sec-mfa-disable-pw" type="password" placeholder="Current password to disable" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-rose-500 focus:outline-none" />
+                        <button type="button" onclick="disableMfa()" class="px-3.5 py-2 bg-rose-900/70 hover:bg-rose-800 border border-rose-700 text-rose-100 text-xs font-semibold rounded-xl transition">Disable</button>
+                    </div>
+                </div>
+                <p id="sec-mfa-msg" class="hidden text-xs rounded-lg p-2"></p>
+            </div>
+
+            <!-- Active Sessions -->
+            <div class="space-y-2.5 bg-[#0D1524] border border-[#1E2C48] rounded-2xl p-4">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-bold uppercase tracking-wider text-blue-400">Active Sessions</h3>
+                    <button type="button" onclick="revokeOtherSessions()" class="text-[11px] text-rose-400 hover:text-rose-300 font-semibold">Sign out other devices</button>
+                </div>
+                <div id="sec-sessions-list" class="space-y-1.5 max-h-36 overflow-y-auto text-xs text-slate-300"></div>
+            </div>
+        </div>
+    </div>
+
     <!-- Script Application Logic -->
     <script>
         const API_BASE = "";
-        let sessionToken = sessionStorage.getItem('securehealth_token') || '';
         let currentUser = null;
+        let pendingMfaChallenge = "";
         const ROLE_TABS = {
             doctor: ['tab-doctor', 'tab-doctor-edge-fl', 'tab-predict', 'tab-verify'],
             patient: ['tab-patient'],
@@ -1203,17 +1173,55 @@
             admin: 'tab-fl'
         };
 
+        // Uses HttpOnly SameSite=Strict cookie — session token is never stored in JS storage.
         async function apiFetch(url, options = {}) {
             const headers = new Headers(options.headers || {});
-            if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`);
-            return window.fetch(url, { ...options, headers });
+            return window.fetch(url, { ...options, headers, credentials: 'same-origin' });
+        }
+
+        function togglePasswordVisibility(inputId, btn) {
+            const input = document.getElementById(inputId);
+            if (!input) return;
+            const show = input.type === 'password';
+            input.type = show ? 'text' : 'password';
+            if (btn) btn.textContent = show ? 'Hide' : 'Show';
+        }
+
+        function updatePasswordStrength(pw) {
+            const bar = document.getElementById('reg-strength-bar');
+            const label = document.getElementById('reg-strength-label');
+            if (!bar || !label) return;
+            let score = 0;
+            if (pw.length >= 8) score++;
+            if (/[A-Z]/.test(pw)) score++;
+            if (/[a-z]/.test(pw)) score++;
+            if (/\d/.test(pw)) score++;
+            if (/[^A-Za-z0-9]/.test(pw)) score++;
+            const styles = [
+                ['0%', 'bg-slate-700', ''],
+                ['25%', 'bg-rose-500', 'Weak'],
+                ['50%', 'bg-amber-500', 'Fair'],
+                ['75%', 'bg-sky-500', 'Good'],
+                ['100%', 'bg-emerald-500', 'Strong'],
+                ['100%', 'bg-emerald-400', 'Strong']
+            ];
+            const [w, cls, txt] = styles[score];
+            bar.style.width = w;
+            bar.className = `h-full ${cls} transition-all`;
+            label.textContent = txt;
         }
 
         function showAuthTab(mode) {
             const formSignin = document.getElementById('form-signin');
             const formRegister = document.getElementById('form-register');
+            const formMfa = document.getElementById('form-mfa');
+            const formForgot = document.getElementById('form-forgot');
+            const formReset = document.getElementById('form-reset');
             const tabSignin = document.getElementById('tab-auth-signin');
             const tabRegister = document.getElementById('tab-auth-register');
+            if (formMfa) formMfa.classList.add('hidden');
+            if (formForgot) formForgot.classList.add('hidden');
+            if (formReset) formReset.classList.add('hidden');
 
             if (mode === 'signin') {
                 formSignin.classList.remove('hidden');
@@ -1228,6 +1236,87 @@
             }
         }
 
+        function openForgotPassword() {
+            ['form-signin', 'form-register', 'form-mfa', 'form-reset'].forEach(id => document.getElementById(id)?.classList.add('hidden'));
+            document.getElementById('forgot-error')?.classList.add('hidden');
+            document.getElementById('forgot-success')?.classList.add('hidden');
+            const loginEmail = (document.getElementById('login-email')?.value || '').trim();
+            if (loginEmail) document.getElementById('forgot-email').value = loginEmail;
+            document.getElementById('form-forgot')?.classList.remove('hidden');
+            document.getElementById('forgot-email')?.focus();
+        }
+
+        function openResetPasswordForm(prefillToken = '') {
+            ['form-signin', 'form-register', 'form-mfa', 'form-forgot'].forEach(id => document.getElementById(id)?.classList.add('hidden'));
+            document.getElementById('reset-error')?.classList.add('hidden');
+            document.getElementById('reset-success')?.classList.add('hidden');
+            if (prefillToken) document.getElementById('reset-token').value = prefillToken;
+            document.getElementById('form-reset')?.classList.remove('hidden');
+            (prefillToken ? document.getElementById('reset-new-password') : document.getElementById('reset-token'))?.focus();
+        }
+
+        async function submitForgotPassword(event) {
+            event.preventDefault();
+            const btn = document.getElementById('forgot-submit');
+            const errBox = document.getElementById('forgot-error');
+            const okBox = document.getElementById('forgot-success');
+            errBox.classList.add('hidden');
+            okBox.classList.add('hidden');
+            btn.disabled = true;
+            btn.textContent = 'Sending…';
+            try {
+                const email = document.getElementById('forgot-email').value.trim();
+                const res = await apiFetch(`${API_BASE}/api/auth/forgot-password`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || 'Could not request reset link');
+                okBox.textContent = data.message;
+                okBox.classList.remove('hidden');
+            } catch (err) {
+                errBox.textContent = err.message;
+                errBox.classList.remove('hidden');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Send Reset Link';
+            }
+        }
+
+        async function submitResetPassword(event) {
+            event.preventDefault();
+            const btn = document.getElementById('reset-submit');
+            const errBox = document.getElementById('reset-error');
+            const okBox = document.getElementById('reset-success');
+            errBox.classList.add('hidden');
+            okBox.classList.add('hidden');
+            btn.disabled = true;
+            btn.textContent = 'Updating…';
+            try {
+                const token = document.getElementById('reset-token').value.trim();
+                const new_password = document.getElementById('reset-new-password').value;
+                const res = await apiFetch(`${API_BASE}/api/auth/reset-password`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token, new_password })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Password reset failed');
+                document.getElementById('reset-token').value = '';
+                document.getElementById('reset-new-password').value = '';
+                okBox.textContent = data.message;
+                okBox.classList.remove('hidden');
+                setTimeout(() => showAuthTab('signin'), 1500);
+            } catch (err) {
+                errBox.textContent = err.message;
+                errBox.classList.remove('hidden');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Reset Password';
+            }
+        }
+
         async function registerPatient(event) {
             event.preventDefault();
             const btn = document.getElementById('reg-submit');
@@ -1236,15 +1325,15 @@
             errorBox.classList.add('hidden');
             successBox.classList.add('hidden');
             btn.disabled = true;
-            btn.textContent = 'Registering…';
+            btn.textContent = 'Creating account…';
 
             try {
-                const name = document.getElementById('reg-name').value;
-                const email = document.getElementById('reg-email').value;
-                const hospital_name = document.getElementById('reg-hospital').value;
+                const name = document.getElementById('reg-name').value.trim();
+                const email = document.getElementById('reg-email').value.trim();
+                const hospital_name = document.getElementById('reg-hospital').value.trim();
                 const password = document.getElementById('reg-password').value;
 
-                const response = await window.fetch(`${API_BASE}/api/auth/register`, {
+                const response = await apiFetch(`${API_BASE}/api/auth/register`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name, email, hospital_name, password })
@@ -1252,19 +1341,22 @@
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error(data.message || 'Registration failed');
 
-                successBox.textContent = 'Patient account registered successfully! You can now sign in.';
+                document.getElementById('reg-password').value = '';
+                updatePasswordStrength('');
+                successBox.textContent = 'Account created. Sign in with your email and password.';
                 successBox.classList.remove('hidden');
                 setTimeout(() => {
                     document.getElementById('login-email').value = email;
-                    document.getElementById('login-password').value = password;
+                    document.getElementById('login-password').value = '';
                     showAuthTab('signin');
-                }, 1500);
+                    document.getElementById('login-password').focus();
+                }, 1200);
             } catch (err) {
                 errorBox.textContent = err.message;
                 errorBox.classList.remove('hidden');
             } finally {
                 btn.disabled = false;
-                btn.textContent = 'Register Healthcare Account';
+                btn.textContent = 'Create Account';
             }
         }
 
@@ -1276,64 +1368,234 @@
             const password = document.getElementById('login-password')?.value || '';
 
             if (errorBox) errorBox.classList.add('hidden');
-
             if (!email) {
-                if (errorBox) {
-                    errorBox.textContent = 'Please enter your Healthcare ID / Email or select a profile from the directory.';
-                    errorBox.classList.remove('hidden');
-                }
+                errorBox.textContent = 'Please enter your email.';
+                errorBox.classList.remove('hidden');
                 document.getElementById('login-email')?.focus();
                 return;
             }
-
             if (!password) {
-                if (errorBox) {
-                    errorBox.textContent = '⚠️ Password required. Direct 1-click login without password authentication is blocked for clinical and data security.';
-                    errorBox.classList.remove('hidden');
-                }
-                const passInput = document.getElementById('login-password');
-                if (passInput) passInput.focus();
+                errorBox.textContent = 'Please enter your password.';
+                errorBox.classList.remove('hidden');
+                document.getElementById('login-password')?.focus();
                 return;
             }
 
             button.disabled = true;
-            button.innerHTML = '<span class="inline-flex items-center gap-2"><svg class="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>Verifying Credentials & PBKDF2 Hash…</span>';
+            button.innerHTML = '<span class="inline-flex items-center gap-2"><svg class="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>Signing in…</span>';
             try {
-                const response = await window.fetch(`${API_BASE}/api/auth/login`, {
+                const response = await apiFetch(`${API_BASE}/api/auth/login`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ email, password })
                 });
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error(data.message || 'Sign in failed');
-                sessionToken = data.token;
-                sessionStorage.setItem('securehealth_token', sessionToken);
+                document.getElementById('login-password').value = '';
+
+                if (data.requires_mfa) {
+                    pendingMfaChallenge = data.mfa_challenge;
+                    document.getElementById('form-signin').classList.add('hidden');
+                    document.getElementById('form-mfa').classList.remove('hidden');
+                    document.getElementById('mfa-code').value = '';
+                    document.getElementById('mfa-error').classList.add('hidden');
+                    document.getElementById('mfa-code').focus();
+                    return;
+                }
                 applyRoleAccess(data.user);
                 loadRoleDashboard(data.user);
             } catch (error) {
-                if (errorBox) {
-                    errorBox.textContent = error.message;
-                    errorBox.classList.remove('hidden');
-                }
+                errorBox.textContent = error.message;
+                errorBox.classList.remove('hidden');
             } finally {
                 button.disabled = false;
-                button.innerHTML = '<span>Authenticate & Access Portal</span>';
+                button.innerHTML = '<span>Sign In</span>';
             }
         }
 
+        async function verifyMfaLogin(event) {
+            event.preventDefault();
+            const btn = document.getElementById('mfa-submit');
+            const errBox = document.getElementById('mfa-error');
+            errBox.classList.add('hidden');
+            btn.disabled = true;
+            btn.textContent = 'Verifying…';
+            try {
+                const code = document.getElementById('mfa-code').value.trim();
+                const res = await apiFetch(`${API_BASE}/api/auth/mfa/verify-login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mfa_challenge: pendingMfaChallenge, code })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Invalid code');
+                pendingMfaChallenge = '';
+                applyRoleAccess(data.user);
+                loadRoleDashboard(data.user);
+            } catch (err) {
+                errBox.textContent = err.message;
+                errBox.classList.remove('hidden');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Verify & Sign In';
+            }
+        }
+
+        function cancelMfaLogin() {
+            pendingMfaChallenge = '';
+            showAuthTab('signin');
+        }
+
         async function restoreSession() {
-            if (!sessionToken) return;
+            // Clear any legacy token left in sessionStorage by older builds
+            sessionStorage.removeItem('securehealth_token');
             try {
                 const response = await apiFetch(`${API_BASE}/api/auth/me`);
-                if (!response.ok) throw new Error('Session expired');
+                if (!response.ok) return;
                 const data = await response.json();
                 applyRoleAccess(data.user);
                 loadRoleDashboard(data.user);
             } catch {
-                sessionToken = '';
                 currentUser = null;
-                sessionStorage.removeItem('securehealth_token');
             }
+        }
+
+        function showSecMsg(id, text, ok) {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.textContent = text;
+            el.className = `text-xs rounded-lg p-2 ${ok ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800' : 'bg-rose-950/60 text-rose-400 border border-rose-800'}`;
+        }
+
+        async function openSecurityModal() {
+            document.getElementById('security-modal').classList.remove('hidden');
+            document.getElementById('sec-pw-msg').classList.add('hidden');
+            document.getElementById('sec-mfa-msg').classList.add('hidden');
+            syncMfaModalState();
+            await loadActiveSessions();
+        }
+
+        function closeSecurityModal() {
+            document.getElementById('security-modal').classList.add('hidden');
+        }
+
+        function syncMfaModalState() {
+            const enabled = Boolean(currentUser && currentUser.mfa_enabled);
+            const badge = document.getElementById('sec-mfa-badge');
+            badge.textContent = enabled ? 'Enabled' : 'Off';
+            badge.className = enabled
+                ? 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800'
+                : 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-400';
+            document.getElementById('sec-mfa-off-view').classList.toggle('hidden', enabled);
+            document.getElementById('sec-mfa-on-view').classList.toggle('hidden', !enabled);
+            if (!enabled) document.getElementById('sec-mfa-setup-box').classList.add('hidden');
+        }
+
+        async function submitChangePassword(event) {
+            event.preventDefault();
+            const current_password = document.getElementById('sec-current-pw').value;
+            const new_password = document.getElementById('sec-new-pw').value;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/change-password`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ current_password, new_password })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Password update failed');
+                document.getElementById('sec-current-pw').value = '';
+                document.getElementById('sec-new-pw').value = '';
+                showSecMsg('sec-pw-msg', data.message, true);
+                await loadActiveSessions();
+            } catch (err) {
+                showSecMsg('sec-pw-msg', err.message, false);
+            }
+        }
+
+        async function startMfaSetup() {
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/mfa/setup`, { method: 'POST' });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Could not start 2FA setup');
+                document.getElementById('sec-mfa-secret').textContent = data.secret;
+                document.getElementById('sec-mfa-setup-box').classList.remove('hidden');
+            } catch (err) {
+                showSecMsg('sec-mfa-msg', err.message, false);
+            }
+        }
+
+        async function confirmEnableMfa() {
+            const code = document.getElementById('sec-mfa-verify-code').value.trim();
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/mfa/enable`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Verification failed');
+                currentUser.mfa_enabled = true;
+                syncMfaModalState();
+                if (Array.isArray(data.recovery_codes) && data.recovery_codes.length) {
+                    const box = document.getElementById('sec-mfa-recovery-box');
+                    const pre = document.getElementById('sec-mfa-recovery-codes');
+                    if (pre) pre.textContent = data.recovery_codes.join('   ');
+                    if (box) box.classList.remove('hidden');
+                }
+                showSecMsg('sec-mfa-msg', data.message, true);
+            } catch (err) {
+                showSecMsg('sec-mfa-msg', err.message, false);
+            }
+        }
+
+        async function disableMfa() {
+            const password = document.getElementById('sec-mfa-disable-pw').value;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/mfa/disable`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Could not disable 2FA');
+                document.getElementById('sec-mfa-disable-pw').value = '';
+                currentUser.mfa_enabled = false;
+                syncMfaModalState();
+                showSecMsg('sec-mfa-msg', data.message, true);
+            } catch (err) {
+                showSecMsg('sec-mfa-msg', err.message, false);
+            }
+        }
+
+        async function loadActiveSessions() {
+            const list = document.getElementById('sec-sessions-list');
+            if (!list) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/sessions`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                list.innerHTML = '';
+                (data.sessions || []).forEach(s => {
+                    const row = document.createElement('div');
+                    row.className = 'flex items-center justify-between bg-[#121A2D] border border-[#1E2C48] rounded-lg px-2.5 py-1.5';
+                    const left = document.createElement('span');
+                    left.className = 'truncate pr-2';
+                    left.textContent = `${s.ip_address} · ${s.session_id}`;
+                    const right = document.createElement('span');
+                    right.className = s.is_current ? 'text-emerald-400 font-semibold text-[10px]' : 'text-slate-500 text-[10px]';
+                    right.textContent = s.is_current ? 'Current' : 'Active';
+                    row.append(left, right);
+                    list.appendChild(row);
+                });
+            } catch {}
+        }
+
+        async function revokeOtherSessions() {
+            try {
+                const res = await apiFetch(`${API_BASE}/api/auth/sessions/revoke-others`, { method: 'POST' });
+                const data = await res.json();
+                if (res.ok && data.success) await loadActiveSessions();
+            } catch {}
         }
 
         function appendFLLog(message, className = 'text-slate-400') {
@@ -1391,64 +1653,13 @@
             return true;
         }
 
-        function filterStaffByHospital(hospitalId) {
-            const metroPills = document.getElementById('staff-pills-metro');
-            const apolloPills = document.getElementById('staff-pills-apollo');
-            const metroBtn = document.getElementById('hosp-btn-metro');
-            const apolloBtn = document.getElementById('hosp-btn-apollo');
-            if (hospitalId === 'HOSP-METRO-01') {
-                if (metroPills) metroPills.classList.remove('hidden');
-                if (apolloPills) apolloPills.classList.add('hidden');
-                if (metroBtn) metroBtn.className = 'p-2 rounded-xl bg-blue-950/80 border border-blue-600 text-blue-300 font-bold text-left transition flex items-center justify-between';
-                if (apolloBtn) apolloBtn.className = 'p-2 rounded-xl bg-[#121A2D] border border-slate-700 text-slate-300 font-semibold text-left hover:border-blue-700 transition flex items-center justify-between';
-            } else {
-                if (metroPills) metroPills.classList.add('hidden');
-                if (apolloPills) apolloPills.classList.remove('hidden');
-                if (metroBtn) metroBtn.className = 'p-2 rounded-xl bg-[#121A2D] border border-slate-700 text-slate-300 font-semibold text-left hover:border-blue-700 transition flex items-center justify-between';
-                if (apolloBtn) apolloBtn.className = 'p-2 rounded-xl bg-blue-950/80 border border-blue-600 text-blue-300 font-bold text-left transition flex items-center justify-between';
-            }
-        }
-
-        function selectStaffProfile(email, name, role, hospital, license) {
-            showAuthTab('signin');
-            const emailInput = document.getElementById('login-email');
-            const passInput = document.getElementById('login-password');
-            const banner = document.getElementById('selected-staff-banner');
-            const bannerName = document.getElementById('banner-staff-name');
-            const bannerRole = document.getElementById('banner-staff-role');
-            const bannerHosp = document.getElementById('banner-staff-hospital');
-            const bannerLic = document.getElementById('banner-staff-license');
-            const errorBox = document.getElementById('login-error');
-
-            if (errorBox) errorBox.classList.add('hidden');
-
-            // Populate Healthcare ID / email only
-            if (emailInput) emailInput.value = email;
-
-            // STRICT CLINICAL SECURITY: ALWAYS CLEAR PASSWORD - NEVER AUTO-LOGIN OR AUTO-SUBMIT
-            if (passInput) {
-                passInput.value = '';
-                passInput.placeholder = `Enter password for ${name}...`;
-                passInput.focus();
-            }
-
-            // Update banner details
-            if (banner) {
-                banner.classList.remove('hidden');
-                if (bannerName) bannerName.textContent = name;
-                if (bannerRole) bannerRole.textContent = role;
-                if (bannerHosp) bannerHosp.textContent = hospital;
-                if (bannerLic) bannerLic.textContent = license ? `Lic: ${license}` : '';
-            }
-        }
-
         async function verifyDoctorOnChain() {
             const btn = document.getElementById('btn-verify-doctor-gate');
             const banner = document.getElementById('doctor-gate-status-text');
             const contractInfo = document.getElementById('doctor-gate-contract-info');
             if (btn) {
                 btn.disabled = true;
-                btn.innerHTML = '<span>⏳ Querying Ethereum...</span>';
+                btn.textContent = 'Verifying…';
             }
             try {
                 const res = await apiFetch(`${API_BASE}/api/doctor/verify-credentials`);
@@ -1457,11 +1668,11 @@
 
                 if (banner) {
                     if (data.is_verified_on_chain) {
-                        banner.textContent = '🟢 DOCTOR CERTIFIED & VERIFIED ON ETHEREUM SMART CONTRACT';
-                        banner.className = 'font-bold text-emerald-300';
+                        banner.textContent = 'Verified on registry';
+                        banner.className = 'text-emerald-400 font-medium';
                     } else {
-                        banner.textContent = '🔴 DOCTOR UNVERIFIED ON ETHEREUM SMART CONTRACT';
-                        banner.className = 'font-bold text-rose-400';
+                        banner.textContent = 'Unverified';
+                        banner.className = 'text-rose-400 font-medium';
                     }
                 }
                 if (contractInfo && data.contract_address) {
@@ -1469,14 +1680,15 @@
                 }
                 const hashEl = document.getElementById('gate-doctor-hash');
                 if (hashEl && data.doctor_hash) hashEl.textContent = data.doctor_hash;
-
-                alert(`✅ On-Chain Doctor Verification Successful!\n\nAttending Doctor: ${data.doctor_name} (${data.specialty})\nLicense: ${data.license_number}\nHospital: ${data.hospital_name} (${data.hospital_id})\nDoctor Hash: ${data.doctor_hash}\nSmart Contract: ${data.contract_address}\nBlockchain Clearance: ACTIVE for EHR entry & DP model training.`);
             } catch (err) {
-                alert("Doctor verification error: " + err.message);
+                if (banner) {
+                    banner.textContent = err.message || 'Verification failed';
+                    banner.className = 'text-rose-400 font-medium';
+                }
             } finally {
                 if (btn) {
                     btn.disabled = false;
-                    btn.innerHTML = '<span>🔍 Verify Doctor on Blockchain</span>';
+                    btn.textContent = 'Re-verify Identity';
                 }
             }
         }
@@ -1607,7 +1819,6 @@
 
         async function signOut() {
             try { await apiFetch(`${API_BASE}/api/auth/logout`, { method: 'POST' }); } catch {}
-            sessionToken = '';
             currentUser = null;
             sessionStorage.removeItem('securehealth_token');
             window.location.reload();
@@ -2005,59 +2216,119 @@
 
         // AI Disease Risk Prediction
         async function runRiskPrediction() {
-            const age = document.getElementById('pred-age').value;
-            const bp = document.getElementById('pred-bp').value;
-            const chol = document.getElementById('pred-chol').value;
-            const hr = document.getElementById('pred-hr').value;
-            const fbs = document.getElementById('pred-fbs').value;
-            const angina = document.getElementById('pred-angina').value;
+            const btn = document.getElementById('btn-run-predict');
+            const pctEl = document.getElementById('risk-percentage');
+            const badge = document.getElementById('risk-badge');
+            const list = document.getElementById('recommendations-list');
+            const factorsBox = document.getElementById('risk-factors-box');
+            const factorsList = document.getElementById('risk-factors-list');
+
+            const payload = {
+                age: document.getElementById('pred-age').value,
+                sex: document.getElementById('pred-sex')?.value,
+                resting_bp: document.getElementById('pred-bp').value,
+                cholesterol: document.getElementById('pred-chol').value,
+                max_hr: document.getElementById('pred-hr').value,
+                fbs: document.getElementById('pred-fbs').value,
+                angina: document.getElementById('pred-angina').value,
+                cp: document.getElementById('pred-cp')?.value,
+                restecg: document.getElementById('pred-restecg')?.value,
+                oldpeak: document.getElementById('pred-oldpeak')?.value,
+            };
+
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Running inference…';
+            }
 
             try {
                 const res = await apiFetch(`${API_BASE}/api/ai/predict-risk`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ age, resting_bp: bp, cholesterol: chol, max_hr: hr, fbs, angina })
+                    body: JSON.stringify(payload)
                 });
-                const data = await res.json();
-                
-                document.getElementById('risk-percentage').innerText = `${data.risk_probability}%`;
-                const badge = document.getElementById('risk-badge');
-                badge.innerText = data.risk_level;
-                
-                if (data.risk_probability >= 65) {
-                    badge.className = "mt-4 inline-block text-xs font-bold uppercase px-3 py-1 rounded-full bg-rose-950 text-rose-400 border border-rose-800 glow-red";
-                    document.getElementById('risk-percentage').className = "text-4xl font-extrabold text-rose-400";
-                } else if (data.risk_probability >= 40) {
-                    badge.className = "mt-4 inline-block text-xs font-bold uppercase px-3 py-1 rounded-full bg-amber-950 text-amber-400 border border-amber-800";
-                    document.getElementById('risk-percentage').className = "text-4xl font-extrabold text-amber-400";
-                } else {
-                    badge.className = "mt-4 inline-block text-xs font-bold uppercase px-3 py-1 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 glow-emerald";
-                    document.getElementById('risk-percentage').className = "text-4xl font-extrabold text-emerald-400";
+                let data = {};
+                try {
+                    data = await res.json();
+                } catch {
+                    throw new Error(`Server returned invalid response (HTTP ${res.status})`);
+                }
+                if (!res.ok || !data.success) {
+                    throw new Error(data.message || `Inference failed (HTTP ${res.status})`);
                 }
 
-                const list = document.getElementById('recommendations-list');
-                list.innerHTML = "";
+                pctEl.innerText = `${data.risk_probability}%`;
+                badge.innerText = data.risk_level;
 
+                if (data.risk_probability >= 65) {
+                    badge.className = "mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-rose-950 text-rose-400 border border-rose-800";
+                    pctEl.className = "text-5xl font-semibold tracking-tight text-rose-400 font-mono";
+                } else if (data.risk_probability >= 40) {
+                    badge.className = "mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-amber-950 text-amber-400 border border-amber-800";
+                    pctEl.className = "text-5xl font-semibold tracking-tight text-amber-400 font-mono";
+                } else {
+                    badge.className = "mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800";
+                    pctEl.className = "text-5xl font-semibold tracking-tight text-emerald-400 font-mono";
+                }
+
+                if (factorsBox && factorsList) {
+                    factorsList.innerHTML = '';
+                    const factors = data.top_factors || [];
+                    if (factors.length > 0) {
+                        factors.forEach(f => {
+                            const row = document.createElement('div');
+                            row.className = 'flex items-center justify-between bg-[#0B1120] border border-slate-800/80 rounded-md px-2.5 py-1.5';
+                            const nameEl = document.createElement('span');
+                            nameEl.className = 'text-slate-300';
+                            nameEl.textContent = f.feature;
+                            const valEl = document.createElement('span');
+                            valEl.className = f.direction === 'increases' ? 'text-rose-400 font-mono' : 'text-emerald-400 font-mono';
+                            valEl.textContent = `${f.impact > 0 ? '+' : ''}${f.impact}`;
+                            row.append(nameEl, valEl);
+                            factorsList.appendChild(row);
+                        });
+                        factorsBox.classList.remove('hidden');
+                    } else {
+                        factorsBox.classList.add('hidden');
+                    }
+                }
+
+                list.innerHTML = "";
                 if (data.model) {
                     const liModel = document.createElement('li');
-                    liModel.className = 'font-bold text-blue-300';
-                    liModel.textContent = `Diagnostic Engine: ${data.model} (Validated Accuracy: ${data.held_out_accuracy}%)`;
+                    liModel.className = 'text-slate-200 font-medium';
+                    const cvText = data.cv_accuracy ? `5-fold CV ${data.cv_accuracy}%, AUC ${data.cv_roc_auc}` : `Accuracy ${data.held_out_accuracy}%`;
+                    const epsText = data.privacy_epsilon ? `, ε=${data.privacy_epsilon}` : '';
+                    liModel.textContent = `${data.model} (${cvText}${epsText}).`;
                     list.appendChild(liModel);
                 }
-                if (data.clinical_growth_note) {
-                    const liGrowth = document.createElement('li');
-                    liGrowth.className = data.is_global_federated ? 'text-emerald-400 font-semibold' : 'text-slate-400';
-                    liGrowth.textContent = data.clinical_growth_note;
-                    list.appendChild(liGrowth);
-                }
-
                 (data.recommendations || []).forEach(rec => {
                     const li = document.createElement('li');
-                    li.innerText = rec;
+                    li.textContent = rec;
                     list.appendChild(li);
                 });
+                if (data.warning) {
+                    const liWarn = document.createElement('li');
+                    liWarn.className = 'text-slate-500';
+                    liWarn.textContent = data.warning;
+                    list.appendChild(liWarn);
+                }
             } catch (err) {
-                alert("Prediction service error: " + err);
+                pctEl.innerText = '--%';
+                pctEl.className = "text-5xl font-semibold tracking-tight text-slate-500 font-mono";
+                badge.innerText = "Error";
+                badge.className = "mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-rose-950 text-rose-400 border border-rose-800";
+                if (factorsBox) factorsBox.classList.add('hidden');
+                list.innerHTML = "";
+                const liErr = document.createElement('li');
+                liErr.className = 'text-rose-400';
+                liErr.textContent = err.message || 'Unable to run risk inference.';
+                list.appendChild(liErr);
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = 'Run Risk Inference';
+                }
             }
         }
 
@@ -2119,18 +2390,18 @@
                 const bcContractAddr = document.getElementById('bc-contract-addr');
 
                 if (data.is_live_ganache) {
-                    if (textEl) textEl.textContent = `Ethereum: Ganache Live (Block #${data.latest_block_number})`;
-                    if (dotEl) dotEl.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+                    if (textEl) textEl.textContent = `Chain #${data.latest_block_number}`;
+                    if (dotEl) dotEl.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400';
                     if (bcGanacheEl) {
-                        bcGanacheEl.textContent = `🟢 Ganache Synced (Block #${data.latest_block_number})`;
-                        bcGanacheEl.className = 'text-xs font-bold text-emerald-400 block mt-2';
+                        bcGanacheEl.textContent = `Synced (Block #${data.latest_block_number})`;
+                        bcGanacheEl.className = 'text-xs font-semibold text-emerald-400 block mt-2';
                     }
                 } else {
-                    if (textEl) textEl.textContent = 'Ledger: Local Resilient Mode';
-                    if (dotEl) dotEl.className = 'w-2 h-2 rounded-full bg-cyan-400';
+                    if (textEl) textEl.textContent = 'Local Ledger';
+                    if (dotEl) dotEl.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
                     if (bcGanacheEl) {
-                        bcGanacheEl.textContent = '⚡ Local Fallback Ledger';
-                        bcGanacheEl.className = 'text-xs font-bold text-blue-400 block mt-2';
+                        bcGanacheEl.textContent = 'Local Fallback Ledger';
+                        bcGanacheEl.className = 'text-xs font-semibold text-slate-300 block mt-2';
                     }
                 }
                 if (bcTotalBlocks && data.latest_block_number != null) {
@@ -2452,20 +2723,20 @@
                     const engineStatus = document.getElementById('db-engine-status');
                     
                     if (st.connected) {
-                        if (pillText) pillText.textContent = `MySQL: Connected (${st.database})`;
-                        if (pillDot) pillDot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-                        if (pillContainer) pillContainer.className = 'hidden md:flex items-center space-x-2 text-xs bg-emerald-950/80 border border-emerald-700/60 text-emerald-400 px-3 py-1.5 rounded-lg';
+                        if (pillText) pillText.textContent = 'DB Online';
+                        if (pillDot) pillDot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400';
+                        if (pillContainer) pillContainer.className = 'hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800';
                         if (engineStatus) {
-                            engineStatus.textContent = `MySQL 8.x (${st.database} on ${st.host}:${st.port})`;
-                            engineStatus.className = 'text-xs font-bold text-emerald-400 block mt-2';
+                            engineStatus.textContent = `MySQL (${st.database} on ${st.host}:${st.port})`;
+                            engineStatus.className = 'text-xs font-semibold text-emerald-400 block mt-2';
                         }
                     } else {
-                        if (pillText) pillText.textContent = `MySQL: Offline (In-Memory Ready)`;
-                        if (pillDot) pillDot.className = 'w-2 h-2 rounded-full bg-amber-400';
-                        if (pillContainer) pillContainer.className = 'hidden md:flex items-center space-x-2 text-xs bg-amber-950/80 border border-amber-700/60 text-amber-400 px-3 py-1.5 rounded-lg';
+                        if (pillText) pillText.textContent = 'DB Offline';
+                        if (pillDot) pillDot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400';
+                        if (pillContainer) pillContainer.className = 'hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800';
                         if (engineStatus) {
-                            engineStatus.textContent = `In-Memory Mode (Ready on ${st.host}:${st.port})`;
-                            engineStatus.className = 'text-xs font-bold text-amber-400 block mt-2';
+                            engineStatus.textContent = `In-Memory Mode (${st.host}:${st.port})`;
+                            engineStatus.className = 'text-xs font-semibold text-amber-400 block mt-2';
                         }
                     }
                 }
@@ -2476,7 +2747,14 @@
 
         // Initialize on load
         window.onload = function() {
-            restoreSession();
+            const urlParams = new URLSearchParams(window.location.search);
+            const resetTok = urlParams.get('reset_token');
+            if (resetTok) {
+                window.history.replaceState({}, document.title, window.location.pathname);
+                openResetPasswordForm(resetTok);
+            } else {
+                restoreSession();
+            }
             fetchDbStatus();
             fetchBlockchainStatus();
         };

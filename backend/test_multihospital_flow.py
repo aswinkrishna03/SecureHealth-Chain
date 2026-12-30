@@ -28,14 +28,7 @@ def run_tests():
     print(" [*] RUNNING END-TO-END MULTI-HOSPITAL & CLINICAL VERIFICATION TESTS")
     print("=" * 70)
 
-    # 1. Test Hospitals List
-    status, res = req("/api/hospitals/list")
-    assert status == 200 and res.get("success"), f"Hospitals list failed: {res}"
-    print(f" [PASS] GET /api/hospitals/list returned {len(res['hospitals'])} registered hospitals.")
-    for h in res['hospitals']:
-        print(f"       -> {h['hospital_name']} ({h['hospital_id']}) - {len(h['doctors'])} doctors, CMO: {h['head_doctor']['name'] if h['head_doctor'] else 'None'}")
-
-    # 2. Login as Dr. Sarah Jenkins (Cardiologist, Metro Health)
+    # 1. Login as Dr. Sarah Jenkins (Cardiologist, Metro Health)
     status, login_res = req("/api/auth/login", method="POST", body={
         "email": "doctor@securehealth.org",
         "password": "doctor"
@@ -44,6 +37,17 @@ def run_tests():
     doc_token = login_res["token"]
     doc_user = login_res["user"]
     print(f" [PASS] Logged in as: {doc_user['name']} ({doc_user['specialty']}, {doc_user['hospital_name']})")
+
+    # 2. Test Hospitals List (now strictly requires authentication)
+    status, unauth_res = req("/api/hospitals/list")
+    assert status == 401, f"Expected 401 for unauthenticated /api/hospitals/list, got {status}"
+    print(" [PASS] Unauthenticated /api/hospitals/list correctly blocked (401).")
+
+    status, res = req("/api/hospitals/list", token=doc_token)
+    assert status == 200 and res.get("success"), f"Hospitals list failed: {res}"
+    print(f" [PASS] GET /api/hospitals/list returned {len(res['hospitals'])} registered hospitals.")
+    for h in res['hospitals']:
+        print(f"       -> {h['hospital_name']} ({h['hospital_id']}) - {len(h['doctors'])} doctors, CMO: {h['head_doctor']['name'] if h['head_doctor'] else 'None'}")
 
     # 3. Verify Doctor on Ethereum Blockchain
     status, v_res = req("/api/doctor/verify-credentials", token=doc_token)
@@ -132,8 +136,10 @@ def run_tests():
         "epsilon": 1.0
     }, token=admin_token)
     assert status == 200 and fl_res.get("success"), f"FL Round failed: {fl_res}"
+    history = fl_res["results"].get("history") or []
+    global_block = history[-1].get("global_ledger_block", "--") if history else "--"
     print(f" [PASS] FedAvg Completed! Final Global Model Accuracy: {fl_res['results']['final_accuracy']}%")
-    print(f"       -> Global Model Anchored on Ethereum Block #{fl_res['results'].get('latest_ledger_block', '--')}")
+    print(f"       -> Global Model Anchored on Ethereum Block #{global_block}")
 
     print("=" * 70)
     print(" [ALL TESTS PASSED PERFECTLY!] Multi-Hospital architecture verified.")
