@@ -47,19 +47,35 @@ from common import (
     verify_cmo_approval,
 )
 from services.blockchain_ledger import blockchain_ledger
+from services.identity_registry import IdentityTrustRegistry, identity_registry as default_identity_registry
 
 RUN_MANIFEST_PATH = os.path.join(_fl, "last_flower_run.json")
+UPDATE_TTL_SECONDS = 300
 
 
 class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
-    def __init__(self, target_epsilon: float = 1.0, min_verified_hospitals: int = 2, run_id: str = "", *args, **kwargs):
+    def __init__(
+        self,
+        target_epsilon: float = 1.0,
+        min_verified_hospitals: int = 2,
+        run_id: str = "",
+        identity_registry: Optional[IdentityTrustRegistry] = None,
+        require_identity_registry: bool = True,
+        require_cert_serial: bool = False,
+        *args,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.target_epsilon = float(target_epsilon)
         self.min_verified_hospitals = int(min_verified_hospitals)
         self.run_id = run_id or secrets.token_hex(8)
+        self.identity_registry = identity_registry if identity_registry is not None else default_identity_registry
+        self.require_identity_registry = bool(require_identity_registry)
+        self.require_cert_serial = bool(require_cert_serial)
         self.pub_ctx = load_ckks_public_context()
         self.sec_ctx = load_ckks_secret_context()
         self.current_nonce: str = ""
+        self.current_nonce_expires_at: str = ""
         self.round_history: List[Dict] = []
         self.last_global_params: Optional[np.ndarray] = None
         self.last_global_meta: Dict = {}
@@ -67,12 +83,16 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
 
     def configure_fit(self, server_round, parameters, client_manager):
         self.current_nonce = secrets.token_urlsafe(24)
+        self.current_nonce_expires_at = (
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=UPDATE_TTL_SECONDS)
+        ).isoformat()
         cfg = super().configure_fit(server_round, parameters, client_manager)
         enriched = []
         for client, fit_ins in cfg:
             fit_ins.config["server_round"] = server_round
             fit_ins.config["epsilon"] = self.target_epsilon
             fit_ins.config["challenge_nonce"] = self.current_nonce
+            fit_ins.config["update_expires_at"] = self.current_nonce_expires_at
             enriched.append((client, fit_ins))
         return enriched
 
@@ -100,16 +120,34 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
 
         for _, fit_res in results:
             metrics = fit_res.metrics or {}
-            hid = str(metrics.get("hospital_id", "")).strip()
+            hid = str(metrics.get("hospital_id", "")).strip().upper()
             doc_id = str(metrics.get("doctor_id", "")).strip()
             head_id = str(metrics.get("head_doctor_id", "")).strip()
+            reported_node = str(metrics.get("node_address", "")).strip()
+            cert_serial = str(metrics.get("cert_serial", "")).strip() or None
+            update_id = str(metrics.get("update_id", "")).strip()
+            client_nonce = str(metrics.get("challenge_nonce", challenge_nonce)).strip()
+            update_expires_at = str(metrics.get("update_expires_at", self.current_nonce_expires_at)).strip()
             declared_hash = str(metrics.get("update_hash", "")).strip()
             cmo_sig_hex = str(metrics.get("cmo_signature_hex", "")).strip()
             auth_sig_hex = str(metrics.get("client_auth_sig_hex", "")).strip()
 
+            # 0. Never accept leaked private keys in Flower metrics
+            if any(k in metrics for k in ("node_private_key", "cmo_private_key", "private_key")):
+                rejected.append({"hospital_id": hid, "reason": "security violation: private key material sent in metrics"})
+                continue
+
             # 1. Reject duplicate hospital participation in the same round
             if not hid or hid in seen_hospitals:
                 rejected.append({"hospital_id": hid, "reason": "missing or duplicate hospital_id"})
+                continue
+
+            # 1b. Require challenge nonce match & fresh update binding fields
+            if not challenge_nonce or client_nonce != challenge_nonce:
+                rejected.append({"hospital_id": hid, "reason": "challenge nonce mismatch or replay"})
+                continue
+            if not update_id:
+                rejected.append({"hospital_id": hid, "reason": "missing unique update_id"})
                 continue
 
             # 2. Reject plaintext / non-CKKS updates
@@ -128,14 +166,38 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
                 rejected.append({"hospital_id": hid, "reason": "ciphertext SHA-256 mismatch (tampered)"})
                 continue
 
-            # 4. Authenticate client via ECDSA challenge-response against ON-CHAIN hospital nodeAddress
+            # 3b. FAIL-CLOSED runtime check against authoritative IdentityTrustRegistry
+            # Catches hospitals suspended, revoked, expired, or unverified AFTER launcher start!
+            reg_node_addr = ""
+            if self.require_identity_registry:
+                if self.identity_registry is None:
+                    rejected.append({"hospital_id": hid, "reason": "identity registry unavailable (fail-closed)"})
+                    continue
+                try:
+                    reg_auth = self.identity_registry.is_hospital_node_authorized(
+                        hid, reported_node, cert_serial=cert_serial, require_cert=self.require_cert_serial
+                    )
+                except Exception as exc:
+                    rejected.append({"hospital_id": hid, "reason": f"identity registry outage (fail-closed): {exc}"})
+                    continue
+                if not reg_auth.get("authorized"):
+                    rejected.append({"hospital_id": hid, "reason": f"registry rejected hospital: {reg_auth.get('reason')}"})
+                    continue
+                reg_node_addr = str(reg_auth.get("node_address") or "")
+
+            # 4. Authenticate client via ECDSA challenge-response against authoritative nodeAddress
+            #    (and ON-CHAIN getHospitalNodeAddress when live EVM is queried)
             on_chain_node = blockchain_ledger.get_hospital_node_address(hid)
+            if reg_node_addr and on_chain_node and reg_node_addr.lower() != on_chain_node.lower():
+                rejected.append({"hospital_id": hid, "reason": "node address mismatch between registry and blockchain"})
+                continue
+            expected_node = on_chain_node or reg_node_addr
             try:
                 auth_sig = bytes.fromhex(auth_sig_hex)
             except ValueError:
                 auth_sig = b""
-            if not on_chain_node or not verify_client_challenge(
-                on_chain_node, auth_sig, challenge_nonce, server_round, hid, doc_id, recomputed_hash
+            if not expected_node or not verify_client_challenge(
+                expected_node, auth_sig, challenge_nonce, server_round, hid, doc_id, recomputed_hash
             ):
                 rejected.append({"hospital_id": hid, "reason": "client ECDSA authentication failed (identity spoofing?)"})
                 continue
@@ -152,16 +214,41 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
                 rejected.append({"hospital_id": hid, "reason": "invalid or forged CMO ECDSA signature"})
                 continue
 
+            # 5b. If CMO is tracked in IdentityTrustRegistry, enforce active non-revoked CMO authority
+            if self.require_identity_registry and self.identity_registry is not None:
+                try:
+                    cmo_rec = self.identity_registry.get_doctor(head_id)
+                except Exception as exc:
+                    rejected.append({"hospital_id": hid, "reason": f"identity registry outage during CMO check (fail-closed): {exc}"})
+                    continue
+                if cmo_rec is not None and not self.identity_registry.is_cmo_authorized(head_id, hid, on_chain_cmo):
+                    rejected.append({"hospital_id": hid, "reason": "CMO authority revoked or expired in identity registry"})
+                    continue
+
             # 6. Full 4-point on-chain verification gate (requires live EVM commitment!)
             gate = blockchain_ledger.verify_hospital_and_doctor_model_on_chain(hid, doc_id, head_id, recomputed_hash)
             if not gate.get("is_fully_authentic") or "Live EVM" not in str(gate.get("verification_mode", "")):
                 rejected.append({"hospital_id": hid, "reason": f"failed live on-chain 4-point gate: {gate}"})
                 continue
 
+            # 7. Atomically bind update to (round, hospital, node, update_id, model_hash, nonce, expiry)
+            if self.require_identity_registry and self.identity_registry is not None:
+                try:
+                    replay_res = self.identity_registry.bind_and_check_update_replay(
+                        server_round, hid, expected_node, update_id,
+                        recomputed_hash, challenge_nonce, update_expires_at,
+                    )
+                except Exception as exc:
+                    rejected.append({"hospital_id": hid, "reason": f"replay check outage (fail-closed): {exc}"})
+                    continue
+                if not replay_res.get("accepted"):
+                    rejected.append({"hospital_id": hid, "reason": replay_res.get("reason", "replayed or expired update")})
+                    continue
+
             seen_hospitals.add(hid)
             accepted_hospitals.append(hid)
             encrypted_items.append((int(fit_res.num_examples), ct_bytes))
-            print(f"[Flower Gate] R#{server_round} ACCEPTED {hid} (node={on_chain_node[:10]}..., CMO={on_chain_cmo[:10]}..., CKKS={len(ct_bytes)}B)")
+            print(f"[Flower Gate] R#{server_round} ACCEPTED {hid} (update={update_id[:10]}..., node={expected_node[:10]}..., CMO={on_chain_cmo[:10]}..., CKKS={len(ct_bytes)}B)")
 
         return encrypted_items, accepted_hospitals, rejected
 
@@ -305,6 +392,8 @@ def main():
     parser.add_argument("--min-clients", type=int, default=4)
     parser.add_argument("--epsilon", type=float, default=1.0)
     parser.add_argument("--run-id", default="")
+    parser.add_argument("--registry-db", default="")
+    parser.add_argument("--require-cert-serial", action="store_true")
     args = parser.parse_args()
 
     tls = ensure_fl_tls_certs()
@@ -315,12 +404,16 @@ def main():
     with open(tls["server_key"], "rb") as f:
         srv_key_bytes = f.read()
 
+    reg = IdentityTrustRegistry(db_path=args.registry_db) if args.registry_db else default_identity_registry
     init_params = ndarrays_to_parameters([np.zeros(NUM_PARAMS - 1, dtype=np.float64), np.zeros(1, dtype=np.float64)])
     run_id = args.run_id or secrets.token_hex(8)
     strategy = StrictVerifiedCKKSFedAvg(
         target_epsilon=args.epsilon,
         min_verified_hospitals=args.min_clients,
         run_id=run_id,
+        identity_registry=reg,
+        require_identity_registry=True,
+        require_cert_serial=bool(args.require_cert_serial),
         initial_parameters=init_params,
         fraction_fit=1.0,
         fraction_evaluate=1.0,

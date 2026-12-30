@@ -65,3 +65,4 @@ fl_core/models/
 # Per-hospital wrapped KMS keystores & dev master KEK (never commit!)
 backend/data/keystore/
 backend/data/governance.db*
+backend/data/identity_registry.db*

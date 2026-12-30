@@ -36,6 +36,7 @@ from services.blockchain_ledger import blockchain_ledger
 from services.db_service import db_service, hash_password, verify_password, get_doctor_chain_id
 from services.hospital_db_manager import hospital_db_manager
 from services.governance_service import governance_service
+from services.identity_registry import identity_registry
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -483,6 +484,42 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not self.require_role("admin"):
                 return
             self.send_json(200, {"success": True, **governance_service.verify_audit_chain()})
+            return
+
+        # API: Unified Authoritative Identity & Trust Registry (GET)
+        if path == "/api/identity/hospitals":
+            if not self.require_role("admin", "doctor"):
+                return
+            self.send_json(200, {"success": True, "hospitals": identity_registry.list_hospitals()})
+            return
+
+        if path == "/api/identity/doctors":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            q_hid = urllib.parse.parse_qs(parsed.query).get("hospital_id", [None])[0]
+            if user["role"] == "doctor":
+                q_hid = user.get("hospital_id")
+            self.send_json(200, {"success": True, "doctors": identity_registry.list_doctors(hospital_id=q_hid)})
+            return
+
+        if path == "/api/identity/reconciliation":
+            if not self.require_role("admin"):
+                return
+            self.send_json(200, {"success": True, "entries": identity_registry.list_reconciliation_log()})
+            return
+
+        if path == "/api/identity/audit-chain/verify":
+            if not self.require_role("admin"):
+                return
+            self.send_json(200, {"success": True, **identity_registry.verify_audit_chain()})
+            return
+
+        if path == "/api/identity/reviews":
+            if not self.require_role("admin"):
+                return
+            eid = urllib.parse.parse_qs(parsed.query).get("entity_id", [None])[0]
+            self.send_json(200, {"success": True, "reviews": identity_registry.list_verification_reviews(entity_id=eid)})
             return
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
@@ -1248,6 +1285,309 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
             self.send_json(201, {"success": True, "review": rev})
+            return
+
+        # ==========================================
+        # API: UNIFIED IDENTITY & TRUST REGISTRY (POST)
+        # ==========================================
+        if path == "/api/identity/hospitals":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            try:
+                hosp = identity_registry.submit_hospital_onboarding(
+                    hospital_id=body.get("hospital_id", ""),
+                    hospital_name=body.get("hospital_name", ""),
+                    legal_registration_no=body.get("legal_registration_no", ""),
+                    institutional_licence_no=body.get("institutional_licence_no", ""),
+                    evidence_doc_sha256=body.get("evidence_doc_sha256", ""),
+                    submitted_by=str(user["id"]),
+                    node_address=body.get("node_address"),
+                    issue_cert=bool(body.get("issue_cert", True)),
+                    credential_expires_at=body.get("credential_expires_at"),
+                )
+            except ValueError as err:
+                code = 409 if "Duplicate" in str(err) else 400
+                self.send_json(code, {"success": False, "message": str(err)})
+                return
+            self.send_json(201, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/verify":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = identity_registry.verify_hospital_identity(
+                    hospital_id=body.get("hospital_id", ""),
+                    verifier_id=str(admin["id"]),
+                    verification_source=str(body.get("verification_source", "manual_document_review")),
+                    credential_expires_at=str(body.get("credential_expires_at", "")),
+                    approve=bool(body.get("approve", True)),
+                    note=str(body.get("note", "")),
+                    review_reason=str(body.get("review_reason", "")),
+                    evidence_doc_ref=str(body.get("evidence_doc_ref", "")),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except RuntimeError as err:
+                self.send_json(503, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/credentials":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            try:
+                hosp = identity_registry.update_hospital_credentials(
+                    hospital_id=body.get("hospital_id", ""),
+                    legal_registration_no=body.get("legal_registration_no", ""),
+                    institutional_licence_no=body.get("institutional_licence_no", ""),
+                    evidence_doc_sha256=body.get("evidence_doc_sha256", ""),
+                    evidence_doc_ref=body.get("evidence_doc_ref", ""),
+                    actor_id=str(user["id"]),
+                )
+            except ValueError as err:
+                code = 409 if "Duplicate" in str(err) else 400
+                self.send_json(code, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/activate":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = identity_registry.activate_hospital(body.get("hospital_id", ""), approver_id=str(admin["id"]))
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/renew":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = identity_registry.renew_hospital_credential(
+                    body.get("hospital_id", ""), str(body.get("credential_expires_at", "")), reviewer_id=str(admin["id"])
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/status":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = identity_registry.set_hospital_status(
+                    body.get("hospital_id", ""), body.get("status", ""),
+                    reason=str(body.get("reason", "")), actor_id=str(admin["id"]),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/hospitals/sync":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                res = identity_registry.sync_hospital_across_systems(
+                    body.get("hospital_id", ""),
+                    hospital_db_manager=hospital_db_manager,
+                    governance_service=governance_service,
+                    blockchain_ledger=blockchain_ledger,
+                    db_service=db_service,
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, **res})
+            return
+
+        if path == "/api/identity/doctors/submit":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            try:
+                doc = identity_registry.submit_doctor_identity(
+                    doctor_id=body.get("doctor_id", ""),
+                    doctor_name=body.get("doctor_name", ""),
+                    hospital_id=body.get("hospital_id") or user.get("hospital_id", ""),
+                    medical_reg_no=body.get("medical_reg_no", ""),
+                    registration_council=body.get("registration_council", ""),
+                    specialty=body.get("specialty", ""),
+                    evidence_doc_sha256=body.get("evidence_doc_sha256", ""),
+                    submitted_by=str(user["id"]),
+                )
+            except ValueError as err:
+                code = 409 if "Duplicate" in str(err) else 400
+                self.send_json(code, {"success": False, "message": str(err)})
+                return
+            self.send_json(201, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/doctors/verify":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Only admin or CMO may verify doctor identities."})
+                return
+            try:
+                doc = identity_registry.verify_doctor_identity(
+                    doctor_id=body.get("doctor_id", ""),
+                    verifier_id=str(user["id"]),
+                    verification_source=str(body.get("verification_source", "manual_document_review")),
+                    credential_expires_at=str(body.get("credential_expires_at", "")),
+                    verify_affiliation=bool(body.get("verify_affiliation", False)),
+                    expected_hospital_id=user.get("hospital_id") if user["role"] == "doctor" else body.get("expected_hospital_id"),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except RuntimeError as err:
+                self.send_json(503, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/doctors/cmo/authorize":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                doc = identity_registry.authorize_cmo(
+                    doctor_id=body.get("doctor_id", ""),
+                    hospital_id=body.get("hospital_id", ""),
+                    signer_address=body.get("signer_address", ""),
+                    verifier_id=str(admin["id"]),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/doctors/cmo/revoke":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                doc = identity_registry.revoke_cmo_authority(
+                    doctor_id=body.get("doctor_id", ""),
+                    reason=str(body.get("reason", "")),
+                    actor_id=str(admin["id"]),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/hospitals/appeal":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            try:
+                if body.get("resolve") and user["role"] == "admin":
+                    hosp = identity_registry.resolve_hospital_appeal(
+                        body.get("hospital_id", ""), bool(body.get("reinstate", False)),
+                        str(body.get("note", "")), reviewer_id=str(user["id"]),
+                    )
+                else:
+                    if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                        self.send_json(403, {"success": False, "message": "Only CMO or admin can submit a hospital appeal."})
+                        return
+                    hosp = identity_registry.submit_hospital_appeal(
+                        body.get("hospital_id") or user.get("hospital_id", ""),
+                        str(body.get("note", "")), actor_id=str(user["id"]),
+                    )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/identity/doctors/renew":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                doc = identity_registry.renew_doctor_licence(
+                    body.get("doctor_id", ""), str(body.get("credential_expires_at", "")),
+                    verifier_id=str(admin["id"]),
+                    verification_source=str(body.get("verification_source", "manual_document_review")),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/doctors/status":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                doc = identity_registry.set_doctor_status(
+                    body.get("doctor_id", ""), body.get("status", ""),
+                    reason=str(body.get("reason", "")), actor_id=str(admin["id"]),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
+            return
+
+        if path == "/api/identity/doctors/cmo/rotate":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                doc = identity_registry.rotate_cmo_key(
+                    body.get("doctor_id", ""), str(body.get("new_signer_address", "")),
+                    actor_id=str(admin["id"]), reason=str(body.get("reason", "Key rotation")),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "doctor": doc})
             return
 
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)

@@ -13,8 +13,10 @@ Security properties:
 
 import argparse
 import os
+import re
+import secrets
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import flwr as fl
 import numpy as np
@@ -28,6 +30,7 @@ for p in (_fl, _backend):
         sys.path.insert(0, p)
 
 from common import (
+    CERTS_DIR,
     DEFAULT_LOCAL_STEPS,
     NUM_PARAMS,
     ckks_encrypt_vector,
@@ -43,6 +46,20 @@ from common import (
 )
 from services.blockchain_ledger import blockchain_ledger
 from services.hospital_db_manager import hospital_db_manager
+
+
+def _read_local_cert_serial(hospital_id: str, certs_dir: str = CERTS_DIR) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", hospital_id)
+    cert_path = os.path.join(certs_dir, f"client-{safe}.crt")
+    if not os.path.isfile(cert_path):
+        return ""
+    try:
+        from cryptography import x509
+        with open(cert_path, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+        return hex(cert.serial_number)
+    except Exception:
+        return ""
 
 HOSPITAL_IDENTITIES = {
     "HOSP-METRO-01": ("DOC-METRO-01", "DOC-METRO-HEAD"),
@@ -70,6 +87,7 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         self.total_dp_steps = int(local_steps * total_rounds)
         self.doctor_id, self.head_doctor_id = HOSPITAL_IDENTITIES[hospital_id]
         self.ckks_pub_ctx = load_ckks_public_context()
+        self.cert_serial = _read_local_cert_serial(hospital_id)
 
         eth_keys = ensure_hospital_eth_keys()
         self.node_address = eth_keys["nodes"][hospital_id]["address"]
@@ -101,7 +119,9 @@ class HospitalFlowerClient(fl.client.NumPyClient):
     def fit(self, parameters: List[np.ndarray], config: Dict) -> Tuple[List[np.ndarray], int, Dict]:
         server_round = int(config.get("server_round", 1))
         challenge_nonce = str(config.get("challenge_nonce", ""))
+        update_expires_at = str(config.get("update_expires_at", ""))
         target_epsilon = float(config.get("epsilon", self.target_epsilon))
+        update_id = secrets.token_hex(12)
         init_vec = parameters_from_ndarrays(parameters)
 
         # 1. Local DP-SGD training on private hospital DB
@@ -167,6 +187,10 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             "doctor_id": self.doctor_id,
             "head_doctor_id": self.head_doctor_id,
             "node_address": self.node_address,
+            "cert_serial": self.cert_serial,
+            "update_id": update_id,
+            "challenge_nonce": challenge_nonce,
+            "update_expires_at": update_expires_at,
             "update_hash": ct_hash,
             "cmo_signature_hex": cmo_sig.hex(),
             "client_auth_sig_hex": client_auth_sig.hex(),
