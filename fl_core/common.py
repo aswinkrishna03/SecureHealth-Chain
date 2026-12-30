@@ -618,6 +618,54 @@ def verify_cmo_approval(expected_cmo_address: str, signature: bytes, chain_id: i
         return False
 
 
+def compute_cmo_extended_digest(chain_id: int, contract_address: str, round_num: int,
+                                hospital_id: str, node_address: str, doctor_id: str,
+                                head_doctor_id: str, challenge_nonce: str,
+                                expires_at: str, model_hash: str) -> bytes:
+    """Extended approval digest binding node address, challenge nonce, and expiry to the update."""
+    from web3 import Web3
+    return Web3.solidity_keccak(
+        ["uint256", "address", "uint256", "string", "address", "string", "string", "string", "string", "bytes32"],
+        [
+            int(chain_id), Web3.to_checksum_address(contract_address), int(round_num),
+            str(hospital_id), Web3.to_checksum_address(node_address), str(doctor_id),
+            str(head_doctor_id), str(challenge_nonce), str(expires_at), _to_b32(model_hash),
+        ],
+    )
+
+
+def sign_cmo_extended_approval(cmo_private_key: str, chain_id: int, contract_address: str,
+                               round_num: int, hospital_id: str, node_address: str,
+                               doctor_id: str, head_doctor_id: str, challenge_nonce: str,
+                               expires_at: str, model_hash: str) -> bytes:
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    digest = compute_cmo_extended_digest(
+        chain_id, contract_address, round_num, hospital_id, node_address,
+        doctor_id, head_doctor_id, challenge_nonce, expires_at, model_hash,
+    )
+    return bytes(Account.sign_message(encode_defunct(primitive=digest), private_key=cmo_private_key).signature)
+
+
+def verify_cmo_extended_approval(expected_cmo_address: str, signature: bytes, chain_id: int,
+                                 contract_address: str, round_num: int, hospital_id: str,
+                                 node_address: str, doctor_id: str, head_doctor_id: str,
+                                 challenge_nonce: str, expires_at: str, model_hash: str) -> bool:
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    if not expected_cmo_address or not signature or len(signature) != 65:
+        return False
+    try:
+        digest = compute_cmo_extended_digest(
+            chain_id, contract_address, round_num, hospital_id, node_address,
+            doctor_id, head_doctor_id, challenge_nonce, expires_at, model_hash,
+        )
+        recovered = Account.recover_message(encode_defunct(primitive=digest), signature=signature)
+        return recovered.lower() == expected_cmo_address.lower()
+    except Exception:
+        return False
+
+
 def sign_client_challenge(node_private_key: str, nonce: str, round_num: int,
                           hospital_id: str, doctor_id: str, ciphertext_hash: str) -> bytes:
     """Hospital client authenticates itself on Flower gRPC by signing the server's fresh challenge nonce."""

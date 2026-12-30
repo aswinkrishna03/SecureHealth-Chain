@@ -119,6 +119,8 @@ def main():
                 "--epsilon", str(args.epsilon),
                 "--rounds", str(args.rounds),
             ]
+            if args.registry_db:
+                cmd.extend(["--registry-db", args.registry_db])
             print(f"[Launcher] Starting Hospital Flower Client: {hid}")
             client_procs[hid] = subprocess.Popen(cmd)
 

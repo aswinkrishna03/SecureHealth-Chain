@@ -42,16 +42,17 @@ from common import (
     load_ckks_public_context,
     sign_client_challenge,
     sign_cmo_approval,
+    sign_cmo_extended_approval,
     train_local_dp_logistic,
 )
+from mtls_transport import start_mtls_flower_client
 from services.blockchain_ledger import blockchain_ledger
 from services.hospital_db_manager import hospital_db_manager
+from services.identity_registry import IdentityTrustRegistry, identity_registry as default_identity_registry
 
 
-def _read_local_cert_serial(hospital_id: str, certs_dir: str = CERTS_DIR) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_-]", "", hospital_id)
-    cert_path = os.path.join(certs_dir, f"client-{safe}.crt")
-    if not os.path.isfile(cert_path):
+def _read_local_cert_serial(cert_path: str) -> str:
+    if not cert_path or not os.path.isfile(cert_path):
         return ""
     try:
         from cryptography import x509
@@ -61,12 +62,13 @@ def _read_local_cert_serial(hospital_id: str, certs_dir: str = CERTS_DIR) -> str
     except Exception:
         return ""
 
-HOSPITAL_IDENTITIES = {
-    "HOSP-METRO-01": ("DOC-METRO-01", "DOC-METRO-HEAD"),
-    "HOSP-APOLLO-02": ("DOC-APOLLO-01", "DOC-APOLLO-HEAD"),
-    "HOSP-ASTER-03": ("DOC-ASTER-01", "DOC-ASTER-HEAD"),
-    "HOSP-CITY-04": ("DOC-CITY-01", "DOC-CITY-HEAD"),
-}
+
+def _default_client_cert_paths(hospital_id: str, certs_dir: str = CERTS_DIR) -> Tuple[str, str]:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", hospital_id.strip().upper())
+    return (
+        os.path.join(certs_dir, f"client-{safe}.crt"),
+        os.path.join(certs_dir, f"client-{safe}.key"),
+    )
 
 
 def parameters_from_ndarrays(ndarrays: List[np.ndarray]) -> np.ndarray:
@@ -80,22 +82,54 @@ def ndarrays_from_parameters(params: np.ndarray) -> List[np.ndarray]:
 
 
 class HospitalFlowerClient(fl.client.NumPyClient):
-    def __init__(self, hospital_id: str, epsilon: float = 1.0, local_steps: int = DEFAULT_LOCAL_STEPS, total_rounds: int = 2):
-        self.hospital_id = hospital_id
+    def __init__(
+        self,
+        hospital_id: str,
+        epsilon: float = 1.0,
+        local_steps: int = DEFAULT_LOCAL_STEPS,
+        total_rounds: int = 2,
+        identity_registry: Optional[IdentityTrustRegistry] = None,
+        doctor_id: Optional[str] = None,
+        client_cert_path: Optional[str] = None,
+    ):
+        self.hospital_id = hospital_id.strip().upper()
         self.target_epsilon = float(epsilon)
         self.local_steps = int(local_steps)
         self.total_dp_steps = int(local_steps * total_rounds)
-        self.doctor_id, self.head_doctor_id = HOSPITAL_IDENTITIES[hospital_id]
+
+        # Dynamically resolve hospital, attending doctor, and CMO from authoritative IdentityTrustRegistry
+        # (NO hardcoded 4-hospital mapping, NO default fallback, NO fabricated IDs!)
+        reg = identity_registry if identity_registry is not None else default_identity_registry
+        resolved = reg.resolve_hospital_fl_identities(self.hospital_id, doctor_id=doctor_id)
+        self.doctor_id = resolved["doctor_id"]
+        self.head_doctor_id = resolved["head_doctor_id"]
         self.ckks_pub_ctx = load_ckks_public_context()
-        self.cert_serial = _read_local_cert_serial(hospital_id)
+
+        default_cert, _ = _default_client_cert_paths(self.hospital_id)
+        self.cert_serial = _read_local_cert_serial(client_cert_path or default_cert)
 
         eth_keys = ensure_hospital_eth_keys()
-        self.node_address = eth_keys["nodes"][hospital_id]["address"]
-        self.node_private_key = eth_keys["nodes"][hospital_id]["private_key"]
+        node_entry = eth_keys.get("nodes", {}).get(self.hospital_id)
+        cmo_entry = eth_keys.get("cmos", {}).get(self.hospital_id)
+        if not node_entry or not cmo_entry:
+            raise PermissionError(
+                f"Local Ethereum signing keys missing for dynamically onboarded hospital '{self.hospital_id}'. "
+                "Provision node/CMO keys securely inside hospital_eth_keys.json (no fallback keys allowed)."
+            )
+        self.node_address = node_entry["address"]
+        self.node_private_key = node_entry["private_key"]
+        if self.node_address.lower() != str(resolved["node_address"]).lower():
+            raise PermissionError(
+                f"Local node key address does not match authoritative registry for '{self.hospital_id}'."
+            )
         # CMO signing key used strictly to produce the 65-byte ECDSA clinical approval signature
         # (production deploys CMO signing on a separate hardware token / CMO service)
-        self.cmo_address = eth_keys["cmos"][hospital_id]["address"]
-        self.cmo_private_key = eth_keys["cmos"][hospital_id]["private_key"]
+        self.cmo_address = cmo_entry["address"]
+        self.cmo_private_key = cmo_entry["private_key"]
+        if self.cmo_address.lower() != str(resolved["cmo_signer_address"]).lower():
+            raise PermissionError(
+                f"Local CMO key address does not match authoritative registry for '{self.head_doctor_id}'."
+            )
 
         X_list, y_list, breakdown = hospital_db_manager.load_local_training_matrix(hospital_id)
         if len(y_list) < 4 or len(set(y_list)) < 2:
@@ -159,6 +193,11 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             self.cmo_private_key, chain_id, contract_addr, server_round,
             self.hospital_id, self.doctor_id, self.head_doctor_id, ct_hash,
         )
+        cmo_ext_sig = sign_cmo_extended_approval(
+            self.cmo_private_key, chain_id, contract_addr, server_round,
+            self.hospital_id, self.node_address, self.doctor_id, self.head_doctor_id,
+            challenge_nonce, update_expires_at, ct_hash,
+        )
 
         # 5. Hospital ECDSA challenge-response signature proving sender identity to Flower server
         client_auth_sig = sign_client_challenge(
@@ -193,6 +232,7 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             "update_expires_at": update_expires_at,
             "update_hash": ct_hash,
             "cmo_signature_hex": cmo_sig.hex(),
+            "cmo_extended_sig_hex": cmo_ext_sig.hex(),
             "client_auth_sig_hex": client_auth_sig.hex(),
             "encrypted_ckks": True,
             "ciphertext_bytes": int(len(ct_bytes)),
@@ -235,22 +275,47 @@ class HospitalFlowerClient(fl.client.NumPyClient):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SecureHealth Chain Flower Hospital Client (CKKS + TLS + ECDSA)")
+    parser = argparse.ArgumentParser(description="SecureHealth Chain Flower Hospital Client (CKKS + Genuine mTLS + ECDSA)")
     parser.add_argument("--hospital-id", required=True)
     parser.add_argument("--server", default="127.0.0.1:8085")
     parser.add_argument("--epsilon", type=float, default=1.0)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--registry-db", default="")
+    parser.add_argument("--doctor-id", default="")
+    parser.add_argument("--client-cert", default="")
+    parser.add_argument("--client-key", default="")
     args = parser.parse_args()
 
     tls = ensure_fl_tls_certs()
+    def_cert, def_key = _default_client_cert_paths(args.hospital_id)
+    cert_path = args.client_cert or def_cert
+    key_path = args.client_key or def_key
+    if not os.path.isfile(cert_path) or not os.path.isfile(key_path):
+        raise FileNotFoundError(
+            f"mTLS client certificate/key missing for '{args.hospital_id}': {cert_path}, {key_path} (fail-closed)."
+        )
     with open(tls["ca_cert"], "rb") as f:
         ca_cert_bytes = f.read()
+    with open(cert_path, "rb") as f:
+        client_cert_bytes = f.read()
+    with open(key_path, "rb") as f:
+        client_key_bytes = f.read()
 
-    client = HospitalFlowerClient(args.hospital_id, epsilon=args.epsilon, total_rounds=args.rounds)
-    fl.client.start_client(
+    reg = IdentityTrustRegistry(db_path=args.registry_db) if args.registry_db else default_identity_registry
+    client = HospitalFlowerClient(
+        args.hospital_id,
+        epsilon=args.epsilon,
+        total_rounds=args.rounds,
+        identity_registry=reg,
+        doctor_id=args.doctor_id or None,
+        client_cert_path=cert_path,
+    )
+    start_mtls_flower_client(
         server_address=args.server,
         client=client.to_client(),
-        root_certificates=ca_cert_bytes,
+        ca_cert_bytes=ca_cert_bytes,
+        client_cert_bytes=client_cert_bytes,
+        client_key_bytes=client_key_bytes,
     )
 
 

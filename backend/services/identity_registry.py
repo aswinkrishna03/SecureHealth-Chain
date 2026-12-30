@@ -90,8 +90,20 @@ class UnconfiguredExternalRegistryAdapter(AuthoritativeRegistryAdapter):
         }
 
 
-def _issue_hospital_client_cert(hospital_id: str, certs_dir: str) -> Dict[str, str]:
-    """Issues a unique X.509 client certificate signed by the local FL Root CA."""
+def _issue_hospital_client_cert(
+    hospital_id: str,
+    certs_dir: str,
+    validity_days: int = 365,
+    key_passphrase: Optional[bytes] = None,
+    backup_existing: bool = True,
+) -> Dict[str, str]:
+    """
+    Issues a unique X.509 client certificate signed by the local FL Root CA.
+    - Backs up existing cert/key files before replacing (never silently overwrites).
+    - Encrypts the private key PEM when `key_passphrase` or `FL_CLIENT_KEY_PASSPHRASE` is set.
+    - Never logs private key material.
+    """
+    import shutil
     from common import ensure_fl_tls_certs
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -106,7 +118,7 @@ def _issue_hospital_client_cert(hospital_id: str, certs_dir: str) -> Dict[str, s
 
     cli_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     now = _utc_now()
-    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hospital_id)])
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hospital_id.strip().upper())])
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
@@ -114,17 +126,45 @@ def _issue_hospital_client_cert(hospital_id: str, certs_dir: str) -> Dict[str, s
         .public_key(cli_key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=365))
+        .not_valid_after(now + datetime.timedelta(days=int(validity_days)))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=True,
+                data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]),
+            critical=False,
+        )
         .sign(ca_key, hashes.SHA256())
     )
-    safe = re.sub(r"[^A-Za-z0-9_-]", "", hospital_id)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", hospital_id.strip().upper())
     cert_path = os.path.join(certs_dir, f"client-{safe}.crt")
     key_path = os.path.join(certs_dir, f"client-{safe}.key")
+    if backup_existing:
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        for existing in (cert_path, key_path):
+            if os.path.isfile(existing):
+                shutil.copy2(existing, f"{existing}.{stamp}.bak")
+
+    pw = key_passphrase
+    if pw is None:
+        env_pw = os.environ.get("FL_CLIENT_KEY_PASSPHRASE", "")
+        pw = env_pw.encode("utf-8") if env_pw else None
+    enc_algo = serialization.BestAvailableEncryption(pw) if pw else serialization.NoEncryption()
+
     with open(cert_path, "wb") as f:
         f.write(cert.public_bytes(serialization.Encoding.PEM))
     with open(key_path, "wb") as f:
-        f.write(cli_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+        f.write(cli_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, enc_algo))
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
     return {
         "cert_path": cert_path,
         "key_path": key_path,
@@ -209,6 +249,18 @@ class IdentityTrustRegistry:
                     accepted_at TEXT NOT NULL,
                     UNIQUE(round_number, hospital_id),
                     UNIQUE(hospital_id, challenge_nonce)
+                );
+                CREATE TABLE IF NOT EXISTS hospital_certificates (
+                    cert_serial TEXT PRIMARY KEY,
+                    hospital_id TEXT NOT NULL,
+                    cert_fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    issued_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    overlap_until TEXT,
+                    revoked_at TEXT,
+                    revoked_by TEXT,
+                    revoked_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS doctor_identities (
                     doctor_id TEXT PRIMARY KEY,
@@ -348,6 +400,7 @@ class IdentityTrustRegistry:
         now = _utc_now().isoformat()
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE;")
             conn.execute("""
                 INSERT INTO consumed_fl_updates (
                     update_id, round_number, hospital_id, node_address,
@@ -426,6 +479,12 @@ class IdentityTrustRegistry:
                 ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_VERIFICATION', ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (hid, hospital_name.strip(), reg_no, lic_no, ev_hash, str(evidence_doc_ref or "")[:500], submitted_by, verification_source, credential_expires_at, n_addr, cert_serial, cert_fp, cert_exp, now, now))
             self._audit(conn, "HOSPITAL_ONBOARDING_SUBMITTED", hid, "PENDING_VERIFICATION", {"reg_no": reg_no, "lic_no": lic_no, "node": n_addr, "evidence_doc_ref": str(evidence_doc_ref or "")[:200], "method": "document_format_validation_only"}, submitted_by)
+            if cert_serial and cert_fp and cert_exp:
+                conn.execute("""
+                    INSERT OR IGNORE INTO hospital_certificates (
+                        cert_serial, hospital_id, cert_fingerprint, status, issued_at, expires_at
+                    ) VALUES (?, ?, ?, 'ACTIVE', ?, ?);
+                """, (cert_serial, hid, cert_fp, now, cert_exp))
             self._reconcile(conn, "HOSPITAL", hid, "IDENTITY_REGISTRY", "SYNCED", "Onboarding record persisted (unverified).")
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -683,6 +742,158 @@ class IdentityTrustRegistry:
         res["recovered_address"] = recovered
         return res
 
+    def issue_or_rotate_hospital_cert(
+        self, hospital_id: str, actor_id: str, reason: str = "Scheduled rotation",
+        overlap_seconds: int = 0, validity_days: int = 365,
+    ) -> Dict[str, Any]:
+        """
+        Issues or rotates a hospital X.509 client certificate.
+        - Backs up existing cert/key files on disk.
+        - Previous certificate is immediately REVOKED unless `overlap_seconds > 0`
+          sets an explicit bounded overlap window.
+        - Never logs or returns private key material.
+        """
+        hid = str(hospital_id).strip().upper()
+        hosp = self.get_hospital(hid)
+        if not hosp:
+            raise ValueError(f"Unknown hospital: {hid}")
+        meta = _issue_hospital_client_cert(hid, self.certs_dir, validity_days=validity_days, backup_existing=True)
+        now_dt = _utc_now()
+        now = now_dt.isoformat()
+        old_serial = hosp.get("cert_serial")
+        conn = self._connect()
+        try:
+            if old_serial:
+                if int(overlap_seconds) > 0:
+                    ov_until = (now_dt + datetime.timedelta(seconds=int(overlap_seconds))).isoformat()
+                    conn.execute(
+                        "UPDATE hospital_certificates SET status = 'OVERLAP', overlap_until = ? WHERE LOWER(cert_serial) = LOWER(?);",
+                        (ov_until, old_serial),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE hospital_certificates SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoked_reason = ? WHERE LOWER(cert_serial) = LOWER(?);",
+                        (now, actor_id, f"Rotated: {reason}", old_serial),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO revoked_identities (target_value, target_type, hospital_id, reason, revoked_by, revoked_at) VALUES (?, 'CERT_SERIAL', ?, ?, ?, ?);",
+                        (old_serial, hid, f"Rotated: {reason}", actor_id, now),
+                    )
+            conn.execute("""
+                INSERT OR REPLACE INTO hospital_certificates (
+                    cert_serial, hospital_id, cert_fingerprint, status, issued_at, expires_at
+                ) VALUES (?, ?, ?, 'ACTIVE', ?, ?);
+            """, (meta["cert_serial"], hid, meta["cert_fingerprint"], now, meta["cert_expires_at"]))
+            conn.execute("""
+                UPDATE hospital_identities
+                SET cert_serial = ?, cert_fingerprint = ?, cert_expires_at = ?, updated_at = ?
+                WHERE hospital_id = ?;
+            """, (meta["cert_serial"], meta["cert_fingerprint"], meta["cert_expires_at"], now, hid))
+            self._audit(conn, "HOSPITAL_CERT_ROTATED", hid, "ROTATED", {
+                "old_serial": old_serial, "new_serial": meta["cert_serial"],
+                "overlap_seconds": int(overlap_seconds), "reason": reason,
+            }, actor_id)
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "hospital_id": hid,
+            "cert_path": meta["cert_path"],
+            "cert_serial": meta["cert_serial"],
+            "cert_fingerprint": meta["cert_fingerprint"],
+            "cert_expires_at": meta["cert_expires_at"],
+            "old_cert_serial": old_serial,
+            "overlap_seconds": int(overlap_seconds),
+        }
+
+    def revoke_certificate(self, cert_serial: str, hospital_id: str, reason: str, actor_id: str) -> Dict[str, Any]:
+        hid = str(hospital_id).strip().upper()
+        now = _utc_now().isoformat()
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_identities (target_value, target_type, hospital_id, reason, revoked_by, revoked_at) VALUES (?, 'CERT_SERIAL', ?, ?, ?, ?);",
+                (cert_serial, hid, reason, actor_id, now),
+            )
+            conn.execute(
+                "UPDATE hospital_certificates SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoked_reason = ? WHERE LOWER(cert_serial) = LOWER(?);",
+                (now, actor_id, reason, cert_serial),
+            )
+            self._audit(conn, "HOSPITAL_CERT_REVOKED", hid, "REVOKED", {"cert_serial": cert_serial, "reason": reason}, actor_id)
+            conn.commit()
+        finally:
+            conn.close()
+        return {"hospital_id": hid, "cert_serial": cert_serial, "status": "REVOKED"}
+
+    def is_certificate_authorized(self, hospital_id: str, cert_serial: str) -> Dict[str, Any]:
+        """Authoritative mTLS peer certificate check (bound to hospital + expiry + revocation + rotation overlap)."""
+        if not hospital_id or not cert_serial:
+            return {"authorized": False, "reason": "Missing hospital_id or certificate serial."}
+        try:
+            hosp = self.get_hospital(hospital_id)
+        except Exception as exc:
+            return {"authorized": False, "reason": f"Identity registry unavailable (fail-closed): {exc}"}
+        if not hosp:
+            return {"authorized": False, "reason": "Unknown hospital for client certificate."}
+        if hosp["status"] != "ACTIVE":
+            return {"authorized": False, "reason": f"Hospital status is {hosp['status']} (must be ACTIVE)."}
+        if not hosp.get("verified_by") or not hosp.get("verified_at"):
+            return {"authorized": False, "reason": "Hospital lacks independent verification metadata."}
+        hexp = _parse_iso(hosp["credential_expires_at"])
+        if not hexp or hexp <= _utc_now():
+            return {"authorized": False, "reason": "Hospital credential expired."}
+
+        conn = None
+        try:
+            conn = self._connect()
+            rev_node = conn.execute(
+                "SELECT 1 FROM revoked_identities WHERE LOWER(target_value) = LOWER(?);",
+                (str(hosp["node_address"] or ""),),
+            ).fetchone()
+            if rev_node:
+                return {"authorized": False, "reason": "Hospital node identity is revoked."}
+            rev_cert = conn.execute(
+                "SELECT 1 FROM revoked_identities WHERE LOWER(target_value) = LOWER(?);",
+                (str(cert_serial),),
+            ).fetchone()
+            if rev_cert:
+                return {"authorized": False, "reason": "Client certificate is revoked."}
+
+            cert_row = conn.execute(
+                "SELECT * FROM hospital_certificates WHERE LOWER(cert_serial) = LOWER(?);",
+                (str(cert_serial),),
+            ).fetchone()
+        except Exception as exc:
+            return {"authorized": False, "reason": f"Certificate check unavailable (fail-closed): {exc}"}
+        finally:
+            if conn:
+                conn.close()
+
+        if cert_row:
+            if str(cert_row["hospital_id"]).upper() != str(hospital_id).strip().upper():
+                return {"authorized": False, "reason": "Certificate belongs to a different hospital."}
+            cexp = _parse_iso(cert_row["expires_at"])
+            if not cexp or cexp <= _utc_now():
+                return {"authorized": False, "reason": "Hospital client certificate expired."}
+            if cert_row["status"] == "REVOKED":
+                return {"authorized": False, "reason": "Hospital client certificate is revoked."}
+            if cert_row["status"] == "OVERLAP":
+                ov = _parse_iso(cert_row["overlap_until"])
+                if not ov or ov <= _utc_now():
+                    return {"authorized": False, "reason": "Rotated certificate overlap period expired."}
+            elif cert_row["status"] != "ACTIVE":
+                return {"authorized": False, "reason": f"Certificate status is {cert_row['status']}."}
+            return {"authorized": True, "hospital_id": hosp["hospital_id"], "cert_serial": cert_row["cert_serial"], "node_address": hosp["node_address"]}
+
+        # Backward compatibility for certs created directly on hospital_identities before hospital_certificates table
+        if not hosp.get("cert_serial") or str(hosp["cert_serial"]).lower() != str(cert_serial).lower():
+            return {"authorized": False, "reason": "Client certificate serial is not bound to this hospital."}
+        if hosp.get("cert_expires_at"):
+            cexp = _parse_iso(hosp["cert_expires_at"])
+            if not cexp or cexp <= _utc_now():
+                return {"authorized": False, "reason": "Hospital client certificate expired."}
+        return {"authorized": True, "hospital_id": hosp["hospital_id"], "cert_serial": hosp["cert_serial"], "node_address": hosp["node_address"]}
+
     def discover_active_verified_hospitals(self) -> List[Dict[str, Any]]:
         """Dynamic discovery for Flower launcher (replaces hardcoded 4-hospital list!)."""
         now = _utc_now()
@@ -853,20 +1064,121 @@ class IdentityTrustRegistry:
             conn.close()
         return self.get_doctor(doctor_id)
 
-    def is_cmo_authorized(self, doctor_id: str, hospital_id: str, signer_address: str) -> bool:
-        doc = self.get_doctor(doctor_id)
-        if not doc or not doc["is_cmo"]:
-            return False
-        if not self.has_clinical_privileges(doctor_id, hospital_id)["allowed"]:
-            return False
-        if str(doc.get("cmo_signer_address") or "").lower() != str(signer_address or "").lower():
-            return False
-        conn = self._connect()
+    def verify_cmo_authorization_detailed(
+        self, doctor_id: str, hospital_id: str, signer_address: str,
+    ) -> Dict[str, Any]:
+        """
+        Strict fail-closed CMO verification.
+        Checks existence, verification, hospital affiliation, licence expiry,
+        CMO flag, independent CMO approval metadata, signer match, and revocation list.
+        """
+        hid = str(hospital_id or "").strip().upper()
+        did = str(doctor_id or "").strip()
+        if not did or not hid:
+            return {"authorized": False, "reason": "Missing CMO doctor_id or hospital_id."}
         try:
-            rev = conn.execute("SELECT 1 FROM revoked_identities WHERE target_value = ?;", (signer_address.lower(),)).fetchone()
-            return rev is None
+            doc = self.get_doctor(did)
+        except Exception as exc:
+            return {"authorized": False, "reason": f"Identity registry unavailable during CMO lookup (fail-closed): {exc}"}
+        if not doc:
+            return {"authorized": False, "reason": f"CMO '{did}' does not exist in IdentityTrustRegistry."}
+        if doc["hospital_id"].upper() != hid:
+            return {"authorized": False, "reason": f"CMO '{did}' belongs to '{doc['hospital_id']}', not '{hid}'."}
+        if doc["status"] != "VERIFIED" or not doc["is_verified"]:
+            return {"authorized": False, "reason": f"CMO '{did}' is not verified (status={doc['status']})."}
+        if not doc["affiliation_verified"]:
+            return {"authorized": False, "reason": f"CMO '{did}' hospital affiliation is not independently verified."}
+        exp_dt = _parse_iso(doc["credential_expires_at"])
+        if not exp_dt or exp_dt <= _utc_now():
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE doctor_identities SET status = 'EXPIRED', is_verified = 0, updated_at = ? WHERE doctor_id = ?;", (_utc_now().isoformat(), did))
+                conn.commit()
+            finally:
+                conn.close()
+            return {"authorized": False, "reason": f"CMO '{did}' credentials expired (auto-suspended)."}
+        if not doc["is_cmo"]:
+            return {"authorized": False, "reason": f"Doctor '{did}' does not hold active CMO authority."}
+        if not doc.get("cmo_verified_by") or not doc.get("cmo_verified_at"):
+            return {"authorized": False, "reason": f"CMO '{did}' lacks independent CMO authorization metadata."}
+        if not signer_address or str(doc.get("cmo_signer_address") or "").lower() != str(signer_address).lower():
+            return {"authorized": False, "reason": f"CMO signer address mismatch for '{did}'."}
+        conn = None
+        try:
+            conn = self._connect()
+            rev = conn.execute(
+                "SELECT 1 FROM revoked_identities WHERE LOWER(target_value) = LOWER(?);",
+                (str(signer_address),),
+            ).fetchone()
+            if rev:
+                return {"authorized": False, "reason": f"CMO signer key for '{did}' is revoked."}
+        except Exception as exc:
+            return {"authorized": False, "reason": f"CMO revocation check failed (fail-closed): {exc}"}
         finally:
-            conn.close()
+            if conn:
+                conn.close()
+        return {"authorized": True, "doctor_id": did, "hospital_id": hid, "signer_address": doc["cmo_signer_address"]}
+
+    def is_cmo_authorized(self, doctor_id: str, hospital_id: str, signer_address: str) -> bool:
+        return bool(self.verify_cmo_authorization_detailed(doctor_id, hospital_id, signer_address)["authorized"])
+
+    def resolve_hospital_fl_identities(self, hospital_id: str, doctor_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Dynamically resolves authoritative (hospital, node, attending doctor, CMO) identities
+        from IdentityTrustRegistry — zero hardcoded mappings, zero default fallbacks.
+        Rejects missing, unverified, expired, suspended, revoked, or ambiguous mappings.
+        """
+        hid = str(hospital_id or "").strip().upper()
+        hosp = self.get_hospital(hid)
+        if not hosp:
+            raise ValueError(f"Hospital '{hid}' is not registered in IdentityTrustRegistry.")
+        if hosp["status"] != "ACTIVE":
+            raise PermissionError(f"Hospital '{hid}' is not ACTIVE (status={hosp['status']}).")
+        hexp = _parse_iso(hosp["credential_expires_at"])
+        if not hexp or hexp <= _utc_now():
+            raise PermissionError(f"Hospital '{hid}' institutional credential has expired.")
+
+        docs = self.list_doctors(hospital_id=hid)
+        valid_cmos = []
+        valid_attending = []
+        for d in docs:
+            priv = self.has_clinical_privileges(d["doctor_id"], hid)
+            if not priv["allowed"]:
+                continue
+            if d["is_cmo"]:
+                if self.verify_cmo_authorization_detailed(d["doctor_id"], hid, d.get("cmo_signer_address") or "")["authorized"]:
+                    valid_cmos.append(d)
+            else:
+                valid_attending.append(d)
+
+        if len(valid_cmos) == 0:
+            raise PermissionError(f"No verified, active CMO found for hospital '{hid}'.")
+        if len(valid_cmos) > 1:
+            raise ValueError(f"Ambiguous CMO mapping for hospital '{hid}': {len(valid_cmos)} active CMOs registered.")
+        cmo = valid_cmos[0]
+
+        if doctor_id:
+            chosen = [d for d in valid_attending if d["doctor_id"] == doctor_id]
+            if not chosen:
+                raise PermissionError(f"Doctor '{doctor_id}' is not a verified, active attending doctor at '{hid}'.")
+            attending = chosen[0]
+        else:
+            if len(valid_attending) == 0:
+                raise PermissionError(f"No verified, active attending doctor found for hospital '{hid}'.")
+            if len(valid_attending) > 1:
+                raise ValueError(
+                    f"Ambiguous attending doctor mapping for hospital '{hid}' ({[d['doctor_id'] for d in valid_attending]}); specify --doctor-id explicitly."
+                )
+            attending = valid_attending[0]
+
+        return {
+            "hospital_id": hid,
+            "node_address": hosp["node_address"],
+            "cert_serial": hosp.get("cert_serial"),
+            "doctor_id": attending["doctor_id"],
+            "head_doctor_id": cmo["doctor_id"],
+            "cmo_signer_address": cmo["cmo_signer_address"],
+        }
 
     def renew_doctor_licence(self, doctor_id: str, new_expires_at: str, verifier_id: str, verification_source: str) -> Dict[str, Any]:
         doc = self.get_doctor(doctor_id)

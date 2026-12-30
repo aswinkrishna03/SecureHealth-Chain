@@ -1590,6 +1590,41 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, "doctor": doc})
             return
 
+        if path == "/api/identity/hospitals/cert/rotate":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                res = identity_registry.issue_or_rotate_hospital_cert(
+                    hospital_id=body.get("hospital_id", ""),
+                    actor_id=str(admin["id"]),
+                    reason=str(body.get("reason", "Scheduled rotation")),
+                    overlap_seconds=int(body.get("overlap_seconds", 0)),
+                    validity_days=int(body.get("validity_days", 365)),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "certificate": res})
+            return
+
+        if path == "/api/identity/hospitals/cert/revoke":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                res = identity_registry.revoke_certificate(
+                    cert_serial=body.get("cert_serial", ""),
+                    hospital_id=body.get("hospital_id", ""),
+                    reason=str(body.get("reason", "Manual revocation")),
+                    actor_id=str(admin["id"]),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "certificate": res})
+            return
+
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
         if path == "/api/patient/consent":
             user = self.require_role("patient")
