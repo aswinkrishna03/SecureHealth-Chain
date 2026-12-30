@@ -20,6 +20,11 @@ for p in (ROOT, os.path.join(ROOT, "backend"), os.path.join(ROOT, "fl_core")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# Test-only opt-in so fresh CI checkouts (where gitignored hospital_eth_keys.json is absent)
+# can exercise deterministic key/signature checks without weakening prod fail-closed defaults.
+os.environ.setdefault("SHC_ENV", "development")
+os.environ.setdefault("ALLOW_DEV_MNEMONIC", "1")
+
 import common
 import risk_model
 from flwr.common import FitRes, Status, Code, ndarrays_to_parameters
@@ -113,6 +118,9 @@ def _mk_fit_res(arrays, num_examples, metrics):
 def test_flower_server_rejects_plaintext_duplicates_and_incomplete_quorum():
     strat = StrictVerifiedCKKSFedAvg(
         target_epsilon=1.0, min_verified_hospitals=4, run_id="test-run",
+        require_identity_registry=False,
+        require_cert_serial=False,
+        require_mtls_peer=False,
         initial_parameters=ndarrays_to_parameters([np.zeros(13), np.zeros(1)]),
     )
     strat.current_nonce = "nonce-r1"
@@ -120,7 +128,7 @@ def test_flower_server_rejects_plaintext_duplicates_and_incomplete_quorum():
     # A. Plaintext update rejected
     plain_res = _mk_fit_res([np.zeros(13), np.zeros(1)], 100, {
         "hospital_id": "HOSP-METRO-01", "doctor_id": "DOC-METRO-01", "head_doctor_id": "DOC-METRO-HEAD",
-        "encrypted_ckks": False, "update_hash": "0x" + "1" * 64,
+        "update_id": "upd-plain-1", "encrypted_ckks": False, "update_hash": "0x" + "1" * 64,
     })
     items, acc, rej = strat.validate_and_filter_updates(1, [plain_res], "nonce-r1")
     assert len(items) == 0 and any("plaintext" in r["reason"] for r in rej)
@@ -132,7 +140,7 @@ def test_flower_server_rejects_plaintext_duplicates_and_incomplete_quorum():
     bad_ct[-5] ^= 0xAA
     tampered_res = _mk_fit_res([np.frombuffer(bytes(bad_ct), dtype=np.uint8)], 100, {
         "hospital_id": "HOSP-METRO-01", "doctor_id": "DOC-METRO-01", "head_doctor_id": "DOC-METRO-HEAD",
-        "encrypted_ckks": True, "update_hash": good_hash,
+        "update_id": "upd-tamper-1", "encrypted_ckks": True, "update_hash": good_hash,
     })
     items, acc, rej = strat.validate_and_filter_updates(1, [tampered_res], "nonce-r1")
     assert len(items) == 0 and any("mismatch" in r["reason"] for r in rej)
@@ -149,7 +157,7 @@ def test_flower_server_rejects_plaintext_duplicates_and_incomplete_quorum():
     auth_sig = common.sign_client_challenge(metro_node["private_key"], "nonce-r1", 1, "HOSP-METRO-01", "DOC-METRO-01", good_hash)
     dup_res = _mk_fit_res([np.frombuffer(ct, dtype=np.uint8)], 242, {
         "hospital_id": "HOSP-METRO-01", "doctor_id": "DOC-METRO-01", "head_doctor_id": "DOC-METRO-HEAD",
-        "encrypted_ckks": True, "update_hash": good_hash,
+        "update_id": "upd-dup-1", "encrypted_ckks": True, "update_hash": good_hash,
         "cmo_signature_hex": cmo_sig.hex(), "client_auth_sig_hex": auth_sig.hex(),
     })
     with patch("flower_server.blockchain_ledger") as mock_bc:
