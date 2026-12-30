@@ -38,6 +38,7 @@ from services.db_service import db_service, hash_password, verify_password, get_
 from services.hospital_db_manager import hospital_db_manager
 from services.governance_service import governance_service
 from services.identity_registry import identity_registry
+from services.model_lifecycle import model_lifecycle
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -521,6 +522,23 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             eid = urllib.parse.parse_qs(parsed.query).get("entity_id", [None])[0]
             self.send_json(200, {"success": True, "reviews": identity_registry.list_verification_reviews(entity_id=eid)})
+            return
+
+        # API: Phase 16 Persistent Model Lifecycle & Hospital Dataset Eligibility (GET)
+        if path == "/api/lifecycle/pending-approvals":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") if user["role"] == "doctor" else urllib.parse.parse_qs(parsed.query).get("hospital_id", [None])[0]
+            self.send_json(200, {"success": True, "pending": model_lifecycle.list_pending_approvals(hospital_id=hid)})
+            return
+
+        if path == "/api/hospital/dataset-stats":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            self.send_json(200, {"success": True, "stats": hospital_db_manager.get_dataset_eligibility_stats(hid)})
             return
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
@@ -1629,6 +1647,35 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
             self.send_json(200, {"success": True, "certificate": res})
+            return
+
+        if path == "/api/lifecycle/cmo-decision":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            if not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Only an authorized CMO may approve or reject model updates."})
+                return
+            try:
+                rec = model_lifecycle.record_cmo_decision(
+                    update_id=str(body.get("update_id", "")),
+                    approver_id=get_doctor_chain_id(user),
+                    approver_hospital_id=str(user.get("hospital_id") or ""),
+                    signer_address=str(body.get("signer_address", "")),
+                    decision=str(body.get("decision", "")),
+                    bound_ciphertext_hash=str(body.get("bound_ciphertext_hash", "")),
+                    identity_registry=identity_registry,
+                    signature_hex=str(body.get("signature_hex", "")),
+                    extended_signature_hex=str(body.get("extended_signature_hex", "")),
+                    reason=str(body.get("reason", "")),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "update": rec})
             return
 
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)

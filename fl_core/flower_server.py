@@ -18,7 +18,7 @@ import json
 import os
 import secrets
 import sys
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import flwr as fl
 import numpy as np
@@ -38,21 +38,44 @@ from common import (
     NUM_PARAMS,
     archive_global_model,
     ckks_hash_ciphertext,
-    ckks_homomorphic_fedavg,
     ensure_fl_tls_certs,
     hash_parameters,
     load_ckks_public_context,
-    load_ckks_secret_context,
     verify_client_challenge,
     verify_cmo_approval,
     verify_cmo_extended_approval,
 )
+from ckks_custodian import CKKSAggregateCustodian, aggregate_ciphertexts_homomorphic
 from mtls_transport import PeerCertStore, start_mtls_flower_server
 from services.blockchain_ledger import blockchain_ledger
 from services.identity_registry import IdentityTrustRegistry, identity_registry as default_identity_registry
+from services.model_lifecycle import ModelUpdateLifecycleService, model_lifecycle as default_model_lifecycle
 
 RUN_MANIFEST_PATH = os.path.join(_fl, "last_flower_run.json")
 UPDATE_TTL_SECONDS = 300
+MAX_AGGREGATE_DELTA_NORM = 250.0
+
+
+def validate_candidate_global_model(
+    candidate_vec: np.ndarray,
+    parent_vec: Optional[np.ndarray] = None,
+    max_delta_norm: float = MAX_AGGREGATE_DELTA_NORM,
+    max_param_abs: float = 1e4,
+) -> Dict[str, Any]:
+    """Central candidate numerical/delta validation BEFORE publication (Phase 16F)."""
+    vec = np.asarray(candidate_vec, dtype=np.float64).reshape(-1)
+    if vec.shape != (NUM_PARAMS,):
+        return {"decision": "QUARANTINED", "reason": f"Unexpected parameter length {vec.shape[0]} (expected {NUM_PARAMS})."}
+    if not np.all(np.isfinite(vec)):
+        return {"decision": "QUARANTINED", "reason": "Candidate aggregate contains NaN or Inf."}
+    if float(np.max(np.abs(vec))) > float(max_param_abs):
+        return {"decision": "QUARANTINED", "reason": f"Candidate magnitude exceeds limit ({max_param_abs})."}
+    delta_norm = None
+    if parent_vec is not None and np.asarray(parent_vec).shape == (NUM_PARAMS,):
+        delta_norm = float(np.linalg.norm(vec - np.asarray(parent_vec, dtype=np.float64)))
+        if delta_norm > float(max_delta_norm):
+            return {"decision": "QUARANTINED", "reason": f"Aggregate delta L2 norm {delta_norm:.2f} exceeds {max_delta_norm}.", "delta_norm": round(delta_norm, 4)}
+    return {"decision": "ACCEPTED", "reason": "Candidate passed numerical, dimension & delta checks.", "delta_norm": round(delta_norm, 4) if delta_norm is not None else None}
 
 
 class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
@@ -66,6 +89,9 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
         require_cert_serial: bool = True,
         require_mtls_peer: bool = True,
         verified_tls_peers: Optional[PeerCertStore] = None,
+        custodian: Optional[CKKSAggregateCustodian] = None,
+        lifecycle_service: Optional[ModelUpdateLifecycleService] = None,
+        federation_id: str = "securehealth-main",
         *args,
         **kwargs,
     ):
@@ -78,24 +104,34 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
         self.require_cert_serial = bool(require_cert_serial)
         self.require_mtls_peer = bool(require_mtls_peer)
         self.verified_tls_peers = verified_tls_peers or PeerCertStore()
+        # Coordinator holds ONLY the public CKKS context; decryption goes strictly through custodian!
         self.pub_ctx = load_ckks_public_context()
-        self.sec_ctx = load_ckks_secret_context()
+        self.custodian = custodian or CKKSAggregateCustodian(
+            public_ctx=self.pub_ctx,
+            identity_registry=self.identity_registry if self.require_identity_registry else None,
+        )
+        self.lifecycle_service = lifecycle_service or default_model_lifecycle
+        self.federation_id = federation_id
         self.current_nonce: str = ""
         self.current_nonce_expires_at: str = ""
         self.round_history: List[Dict] = []
         self.last_global_params: Optional[np.ndarray] = None
         self.last_global_meta: Dict = {}
         self.last_error: Optional[str] = None
+        self._model_version_counter: int = 0
 
     def configure_fit(self, server_round, parameters, client_manager):
         self.current_nonce = secrets.token_urlsafe(24)
         self.current_nonce_expires_at = (
             datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=UPDATE_TTL_SECONDS)
         ).isoformat()
+        parent_hash = self.last_global_meta.get("global_model_hash", "0x" + "0" * 64)
         cfg = super().configure_fit(server_round, parameters, client_manager)
         enriched = []
         for client, fit_ins in cfg:
             fit_ins.config["server_round"] = server_round
+            fit_ins.config["run_id"] = self.run_id
+            fit_ins.config["parent_model_hash"] = parent_hash
             fit_ins.config["epsilon"] = self.target_epsilon
             fit_ins.config["challenge_nonce"] = self.current_nonce
             fit_ins.config["update_expires_at"] = self.current_nonce_expires_at
@@ -342,7 +378,33 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
                 "round_accepted": False,
             }
 
-        global_vec = ckks_homomorphic_fedavg(self.pub_ctx, self.sec_ctx, encrypted_items)
+        # 1. Pure homomorphic aggregation using ONLY public CKKS context (capped influence weighting)
+        parent_hash = self.last_global_meta.get("global_model_hash", "0x" + "0" * 64)
+        agg_ct_bytes, total_weight = aggregate_ciphertexts_homomorphic(self.pub_ctx, encrypted_items)
+
+        # 2. Request quorum-gated aggregate-only decryption from isolated CKKSAggregateCustodian
+        try:
+            global_vec = self.custodian.decrypt_verified_aggregate(
+                agg_ct_bytes,
+                round_number=server_round,
+                accepted_hospitals=accepted_hospitals,
+                min_quorum=self.min_verified_hospitals,
+                requester_id=f"flower-coord-{self.run_id}",
+            )
+        except Exception as exc:
+            msg = f"Round #{server_round} REJECTED by CKKS custodian: {exc}"
+            print(f"[Flower Server] {msg}")
+            self.last_error = msg
+            return None, {"accepted_count": len(accepted_hospitals), "round_accepted": False, "reason": str(exc)}
+
+        # 3. Central candidate validation BEFORE blockchain publication (Phase 16F)
+        val_check = validate_candidate_global_model(global_vec, parent_vec=self.last_global_params)
+        if val_check["decision"] != "ACCEPTED":
+            msg = f"Round #{server_round} {val_check['decision']}: {val_check['reason']}"
+            print(f"[Flower Server] {msg}")
+            self.last_error = msg
+            return None, {"accepted_count": len(accepted_hospitals), "round_accepted": False, "validation_decision": val_check["decision"]}
+
         self.last_global_params = global_vec
         global_hash = hash_parameters(global_vec)
         receipt = blockchain_ledger.publish_global_fl_model(server_round, global_hash)
@@ -352,14 +414,36 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
             self.last_error = msg
             return None, {"accepted_count": len(accepted_hospitals), "round_accepted": False}
 
+        # 4. Record immutable global model publication history (Phase 16H)
+        self._model_version_counter += 1
+        try:
+            self.lifecycle_service.publish_global_model_immutable(
+                federation_id=self.federation_id,
+                run_id=self.run_id,
+                model_version=self._model_version_counter,
+                round_number=server_round,
+                parent_model_hash=parent_hash,
+                candidate_model_hash=global_hash,
+                participant_ids=accepted_hospitals,
+                validation_decision="ACCEPTED",
+                blockchain_tx_hash=receipt.get("tx_hash"),
+                blockchain_block=receipt.get("block_number"),
+            )
+        except Exception as pub_err:
+            print(f"[Flower Server] Publication history note: {pub_err}")
+
         meta = {
             "round": server_round,
+            "model_version": self._model_version_counter,
+            "parent_model_hash": parent_hash,
             "accepted_hospitals": accepted_hospitals,
             "rejected_hospitals": rejected,
             "global_model_hash": global_hash,
             "blockchain_block": receipt.get("block_number"),
             "blockchain_tx_hash": receipt.get("tx_hash"),
             "on_chain": True,
+            "total_weight": total_weight,
+            "validation": val_check,
             "ckks_total_bytes": sum(len(ct) for _, ct in encrypted_items),
         }
         self.last_global_meta = meta

@@ -719,8 +719,13 @@ class HospitalDatabaseManager:
     def record_privacy_spend(self, hospital_id: str, round_label: str, epsilon_spent: float,
                              noise_multiplier: float, steps: int, delta: float = 1e-5,
                              rdp_vector: Optional[List[float]] = None,
-                             target_epsilon: Optional[float] = None) -> Dict[str, Any]:
-        """Persists per-round RDP vector inside THIS hospital's DB for true cumulative DP accounting."""
+                             target_epsilon: Optional[float] = None,
+                             max_epsilon_budget: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Persists per-round RDP vector inside THIS hospital's DB for true cumulative DP accounting.
+        Uses BEGIN IMMEDIATE so simultaneous training jobs cannot overspend `max_epsilon_budget`.
+        """
+        import numpy as _np
         self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         if rdp_vector is None:
@@ -730,6 +735,25 @@ class HospitalDatabaseManager:
         step_eps = epsilon_from_rdp_vector(rdp_vec, float(delta))
         conn = self._connect(hospital_id)
         try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if max_epsilon_budget is not None:
+                prev_rows = conn.execute(
+                    "SELECT noise_multiplier, steps, rdp_vector_json FROM privacy_budget_log ORDER BY id ASC;"
+                ).fetchall()
+                summed = _np.zeros_like(RDP_ORDERS, dtype=_np.float64)
+                for pr in prev_rows:
+                    if pr["rdp_vector_json"]:
+                        pv = _np.asarray(json.loads(pr["rdp_vector_json"]), dtype=_np.float64)
+                        if pv.shape == RDP_ORDERS.shape:
+                            summed += pv
+                            continue
+                    summed += compute_step_rdp_vector(float(pr["noise_multiplier"]), int(pr["steps"]))
+                projected_eps = epsilon_from_rdp_vector(summed + _np.asarray(rdp_vec, dtype=_np.float64), float(delta))
+                if projected_eps > float(max_epsilon_budget):
+                    conn.rollback()
+                    raise PermissionError(
+                        f"Privacy budget exhausted for {hospital_id}: projected ε={projected_eps:.4f} exceeds max_epsilon_budget={float(max_epsilon_budget):.4f}."
+                    )
             conn.execute(
                 "INSERT INTO privacy_budget_log (round_label, epsilon_spent, noise_multiplier, steps, delta, rdp_vector_json, target_epsilon, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
                 (
@@ -787,6 +811,121 @@ class HospitalDatabaseManager:
             }
         finally:
             conn.close()
+
+    def get_dataset_eligibility_stats(self, hospital_id: str) -> Dict[str, Any]:
+        """Returns real hospital-level dataset eligibility statistics (Phase 16D)."""
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            total_reports = int(conn.execute("SELECT COUNT(*) FROM patient_reports;").fetchone()[0])
+            ehr_rows = conn.execute("SELECT patient_id, clinical_metrics_json FROM ehr_records;").fetchall()
+            imported_cnt = int(conn.execute("SELECT COUNT(*) FROM local_training_samples;").fetchone()[0])
+            consented_pids = {
+                int(r["patient_id"])
+                for r in conn.execute("SELECT patient_id FROM patient_consents WHERE research_consent = 1;").fetchall()
+            }
+            labeled_ehr = 0
+            eligible_ehr = 0
+            exclusions: Dict[str, int] = {"missing_consent": 0, "missing_label_or_features": 0}
+            for row in ehr_rows:
+                raw_m = self.key_manager.decrypt_field(hospital_id, row["clinical_metrics_json"] or "{}", "clinical_metrics")
+                try:
+                    m = json.loads(raw_m)
+                except Exception:
+                    m = {}
+                has_label = m.get("target") in (0, 1, "0", "1")
+                if not has_label or encode_clinical_record(m) is None:
+                    exclusions["missing_label_or_features"] += 1
+                    continue
+                labeled_ehr += 1
+                if int(row["patient_id"]) not in consented_pids:
+                    exclusions["missing_consent"] += 1
+                    continue
+                eligible_ehr += 1
+            return {
+                "hospital_id": hospital_id,
+                "total_uploaded_reports": total_reports,
+                "total_ehr_records": len(ehr_rows),
+                "labeled_ehr_records": labeled_ehr,
+                "consented_patients": len(consented_pids),
+                "eligible_ehr_records": eligible_ehr,
+                "imported_deidentified_samples": imported_cnt,
+                "total_training_eligible": eligible_ehr + imported_cnt,
+                "excluded_ehr_records": len(ehr_rows) - eligible_ehr,
+                "exclusion_reasons": exclusions,
+            }
+        finally:
+            conn.close()
+
+    def evaluate_and_promote_candidate_model(
+        self, hospital_id: str, round_number: int, expected_hash: str,
+        candidate_vec, x_val, y_val,
+        blockchain_tx_hash: Optional[str] = None,
+        blockchain_block: Optional[int] = None,
+        min_val_samples: int = 10,
+        max_accuracy_drop_pct: float = 5.0,
+    ) -> Dict[str, Any]:
+        """
+        Phase 16G safe candidate lifecycle:
+        verify hash & dims -> evaluate locally -> compare vs active model -> promote ONLY if ACCEPTED.
+        Returns explicit decision: ACCEPTED | REJECTED | INSUFFICIENT_EVIDENCE | QUARANTINED.
+        """
+        import numpy as _np
+        from common import NUM_PARAMS, evaluate_parameters, hash_parameters
+
+        vec = _np.asarray(candidate_vec, dtype=_np.float64).reshape(-1)
+        if vec.shape != (NUM_PARAMS,) or not _np.all(_np.isfinite(vec)):
+            self.save_adopted_global_model(
+                hospital_id, round_number, "INVALID_DIM_OR_NAN",
+                {"decision": "QUARANTINED", "reason": "Bad dimensions or NaN/Inf"},
+                blockchain_tx_hash, blockchain_block, verified_hash_match=False,
+            )
+            return {"decision": "QUARANTINED", "adopted": False, "reason": "Invalid dimensions or non-finite parameters."}
+
+        actual_hash = hash_parameters(vec)
+        if not expected_hash or actual_hash.lower() != expected_hash.lower():
+            self.save_adopted_global_model(
+                hospital_id, round_number, actual_hash,
+                {"decision": "REJECTED", "reason": "Hash mismatch"},
+                blockchain_tx_hash, blockchain_block, verified_hash_match=False,
+            )
+            return {"decision": "REJECTED", "adopted": False, "reason": "Global model SHA-256 hash mismatch."}
+
+        if len(y_val) < int(min_val_samples) or len(set(_np.asarray(y_val).tolist())) < 2:
+            return {"decision": "INSUFFICIENT_EVIDENCE", "adopted": False, "reason": f"Need >= {min_val_samples} labeled validation samples across both classes (got {len(y_val)})."}
+
+        cand_metrics = evaluate_parameters(x_val, y_val, vec)
+        active = self.get_latest_adopted_global_model(hospital_id)
+        if active and active.get("model", {}).get("coefficients"):
+            prev_vec = _np.asarray(active["model"]["coefficients"] + [active["model"].get("intercept", 0.0)], dtype=_np.float64)
+            prev_metrics = evaluate_parameters(x_val, y_val, prev_vec)
+            if cand_metrics["accuracy"] + float(max_accuracy_drop_pct) < prev_metrics["accuracy"]:
+                return {
+                    "decision": "REJECTED",
+                    "adopted": False,
+                    "reason": f"Candidate regressed accuracy from {prev_metrics['accuracy']}% to {cand_metrics['accuracy']}% (> {max_accuracy_drop_pct}% drop tolerance).",
+                    "candidate_metrics": cand_metrics,
+                    "active_metrics": prev_metrics,
+                }
+
+        payload = {
+            "coefficients": vec[:-1].tolist(),
+            "intercept": float(vec[-1]),
+            "decision": "ACCEPTED",
+            "local_eval_metrics": cand_metrics,
+            "parent_model_hash": active["global_model_hash"] if active else None,
+        }
+        self.save_adopted_global_model(
+            hospital_id, round_number, actual_hash, payload,
+            blockchain_tx_hash=blockchain_tx_hash, blockchain_block=blockchain_block,
+            verified_hash_match=True,
+        )
+        return {
+            "decision": "ACCEPTED",
+            "adopted": True,
+            "global_model_hash": actual_hash,
+            "candidate_metrics": cand_metrics,
+        }
 
     def save_adopted_global_model(self, hospital_id: str, round_number: int, global_model_hash: str,
                                   model_payload: Dict[str, Any], blockchain_tx_hash: Optional[str] = None,

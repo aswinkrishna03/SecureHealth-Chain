@@ -38,29 +38,51 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      SHC_ENV: staging
       SECUREHEALTH_ENV: staging
+      ENABLE_DEMO_SEED: "0"
+      DISABLE_DEMO_SEED: "1"
+      ALLOW_DEV_MNEMONIC: "0"
+      ALLOW_DEV_CMO_AUTOSIGN: "0"
+      SECUREHEALTH_ENABLE_TAMPER_DEMO: "false"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       CLAMAV_HOST: clamav
       CLAMAV_PORT: 3310
       REQUIRE_CLAMAV: "1"
-      DISABLE_DEMO_SEED: "1"
       KMS_MASTER_KEK: ${KMS_MASTER_KEK:?Set KMS_MASTER_KEK in .env}
     depends_on:
       mysql: { condition: service_healthy }
       clamav: { condition: service_healthy }
     volumes:
-      - fl_certs:/app/fl_core/certs:ro
+      # Phase 16J: NO shared private-key volume! Central sees only its own TLS identity & public CA/CKKS context.
+      - shared_ca_pub:/app/fl_core/public:ro
+      - central_tls:/app/fl_core/certs:ro
       - global_models:/app/fl_core/models
       - central_keystore:/app/backend/data/keystore
     networks: [central_net, fl_net]
     read_only: false
     security_opt: ["no-new-privileges:true"]
 
+  ckks-custodian:
+    build: { context: ., dockerfile: Dockerfile }
+    command: ["python", "-c", "print('CKKS custodian standby — attach HSM/KMS custodian endpoint in staging')"]
+    environment:
+      SHC_ENV: staging
+      ENABLE_DEMO_SEED: "0"
+    volumes:
+      - custodian_secrets:/app/fl_core/custodian:ro
+    networks: [fl_net]
+    security_opt: ["no-new-privileges:true"]
+
   hospital-a:
     build: { context: ., dockerfile: Dockerfile.hospital }
     environment:
+      SHC_ENV: staging
       SECUREHEALTH_ENV: staging
+      ENABLE_DEMO_SEED: "0"
+      ALLOW_DEV_MNEMONIC: "0"
+      ALLOW_DEV_CMO_AUTOSIGN: "0"
       HOSPITAL_ID: HOSP-METRO-01
       FL_SERVER_ADDRESS: central:8085
       CLAMAV_HOST: clamav
@@ -69,14 +91,19 @@ services:
     volumes:
       - hosp_a_db:/app/backend/data/hospitals
       - hosp_a_keystore:/app/backend/data/keystore
-      - fl_certs:/app/fl_core/certs:ro
+      - hosp_a_identity:/app/fl_core/certs:ro
+      - shared_ca_pub:/app/fl_core/public:ro
     networks: [hospital_a_net, fl_net]
     security_opt: ["no-new-privileges:true"]
 
   hospital-b:
     build: { context: ., dockerfile: Dockerfile.hospital }
     environment:
+      SHC_ENV: staging
       SECUREHEALTH_ENV: staging
+      ENABLE_DEMO_SEED: "0"
+      ALLOW_DEV_MNEMONIC: "0"
+      ALLOW_DEV_CMO_AUTOSIGN: "0"
       HOSPITAL_ID: HOSP-APOLLO-02
       FL_SERVER_ADDRESS: central:8085
       CLAMAV_HOST: clamav
@@ -85,7 +112,8 @@ services:
     volumes:
       - hosp_b_db:/app/backend/data/hospitals
       - hosp_b_keystore:/app/backend/data/keystore
-      - fl_certs:/app/fl_core/certs:ro
+      - hosp_b_identity:/app/fl_core/certs:ro
+      - shared_ca_pub:/app/fl_core/public:ro
     networks: [hospital_b_net, fl_net]
     security_opt: ["no-new-privileges:true"]
 
@@ -97,19 +125,23 @@ services:
       - "80:80"
     volumes:
       - ./deploy/nginx/securehealth.conf:/etc/nginx/conf.d/default.conf:ro
-      - ${TLS_CERT_DIR:-./fl_core/certs}:/etc/letsencrypt/live/staging:ro
+      - ${TLS_CERT_DIR:-./deploy/tls}:/etc/letsencrypt/live/staging:ro
     depends_on: [central]
     networks: [central_net]
 
 volumes:
   mysql_staging_data:
   central_keystore:
-  fl_certs:
+  central_tls:
+  custodian_secrets:
+  shared_ca_pub:
   global_models:
   hosp_a_db:
   hosp_a_keystore:
+  hosp_a_identity:
   hosp_b_db:
   hosp_b_keystore:
+  hosp_b_identity:
 
 networks:
   central_net:

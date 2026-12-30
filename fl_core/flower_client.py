@@ -38,6 +38,7 @@ from common import (
     ensure_fl_tls_certs,
     ensure_hospital_eth_keys,
     evaluate_parameters,
+    get_shc_env,
     hash_parameters,
     load_ckks_public_context,
     sign_client_challenge,
@@ -122,30 +123,43 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             raise PermissionError(
                 f"Local node key address does not match authoritative registry for '{self.hospital_id}'."
             )
-        # CMO signing key used strictly to produce the 65-byte ECDSA clinical approval signature
-        # (production deploys CMO signing on a separate hardware token / CMO service)
-        self.cmo_address = cmo_entry["address"]
-        self.cmo_private_key = cmo_entry["private_key"]
-        if self.cmo_address.lower() != str(resolved["cmo_signer_address"]).lower():
-            raise PermissionError(
-                f"Local CMO key address does not match authoritative registry for '{self.head_doctor_id}'."
-            )
+        # Phase 16C: Training client MUST NOT hold the CMO private key by default!
+        # Only permitted behind explicit dev-only flag (ALLOW_DEV_CMO_AUTOSIGN=1 in SHC_ENV=development).
+        self.allow_dev_cmo_autosign = (
+            get_shc_env() in ("development", "dev", "local")
+            and os.environ.get("ALLOW_DEV_CMO_AUTOSIGN", "0") == "1"
+        )
+        self.cmo_address = resolved["cmo_signer_address"]
+        self.cmo_private_key = None
+        if self.allow_dev_cmo_autosign:
+            self.cmo_private_key = cmo_entry["private_key"]
+            if cmo_entry["address"].lower() != str(resolved["cmo_signer_address"]).lower():
+                raise PermissionError(
+                    f"Local dev CMO key address does not match authoritative registry for '{self.head_doctor_id}'."
+                )
 
-        X_list, y_list, breakdown = hospital_db_manager.load_local_training_matrix(hospital_id)
+        # Phase 16E: Initial eligibility check; dataset is ALSO refreshed live before EVERY fit() round!
+        self._refresh_eligible_dataset()
+        print(
+            f"[Flower Client {self.hospital_id}] node={self.node_address[:10]}... | "
+            f"auto_sign_cmo={self.allow_dev_cmo_autosign} | "
+            f"train={len(self.y_train)}, val={len(self.y_val)} from {os.path.basename(hospital_db_manager.db_path(hospital_id))}."
+        )
+
+    def _refresh_eligible_dataset(self) -> str:
+        """Rebuilds eligible local dataset from DB (respecting live consent withdrawals!) and returns snapshot hash."""
+        import hashlib as _hl
+        X_list, y_list, breakdown = hospital_db_manager.load_local_training_matrix(self.hospital_id)
         if len(y_list) < 4 or len(set(y_list)) < 2:
-            raise ValueError(f"Hospital {hospital_id} has insufficient real labeled patient records ({len(y_list)}).")
-
+            raise ValueError(f"Hospital {self.hospital_id} has insufficient real consented labeled records ({len(y_list)}).")
         X = np.asarray(X_list, dtype=np.float64)
         y = np.asarray(y_list, dtype=np.int64)
         stratify = y if min(np.bincount(y)) >= 2 else None
         self.x_train, self.x_val, self.y_train, self.y_val = train_test_split(
             X, y, test_size=0.2, random_state=42, stratify=stratify
         )
-        print(
-            f"[Flower Client {self.hospital_id}] node={self.node_address[:10]}... | "
-            f"Loaded {breakdown['total']} real records from {os.path.basename(hospital_db_manager.db_path(hospital_id))} "
-            f"(train={len(self.y_train)}, val={len(self.y_val)})."
-        )
+        snap = _hl.sha256(X.tobytes() + y.tobytes()).hexdigest()
+        return "0x" + snap
 
     def get_parameters(self, config: Dict) -> List[np.ndarray]:
         return ndarrays_from_parameters(np.zeros(NUM_PARAMS, dtype=np.float64))
@@ -157,6 +171,9 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         target_epsilon = float(config.get("epsilon", self.target_epsilon))
         update_id = secrets.token_hex(12)
         init_vec = parameters_from_ndarrays(parameters)
+
+        # 0. Phase 16E: Refresh eligible dataset live before EVERY round (enforces consent withdrawals!)
+        consent_snapshot_hash = self._refresh_eligible_dataset()
 
         # 1. Local DP-SGD training on private hospital DB
         trained = train_local_dp_logistic(
@@ -186,18 +203,86 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         ct_bytes = ckks_encrypt_vector(self.ckks_pub_ctx, new_params)
         ct_hash = ckks_hash_ciphertext(ct_bytes)
 
-        # 4. Real 65-byte ECDSA CMO signature bound to (chainId, contract, round, hospital, doctor, cmo, ct_hash)
+        # 4. Real 65-byte ECDSA CMO signature — NEVER auto-signed unless explicit dev flag is enabled!
+        # Independent approval continuation loop: persists exact encrypted artifact, waits for external CMO
+        # decision in `model_lifecycle`, re-verifies consent snapshot + artifact SHA-256, NEVER retrains!
         chain_id = blockchain_ledger.get_chain_id()
         contract_addr = blockchain_ledger.contract_address or "0x0000000000000000000000000000000000000000"
-        cmo_sig = sign_cmo_approval(
-            self.cmo_private_key, chain_id, contract_addr, server_round,
-            self.hospital_id, self.doctor_id, self.head_doctor_id, ct_hash,
-        )
-        cmo_ext_sig = sign_cmo_extended_approval(
-            self.cmo_private_key, chain_id, contract_addr, server_round,
-            self.hospital_id, self.node_address, self.doctor_id, self.head_doctor_id,
-            challenge_nonce, update_expires_at, ct_hash,
-        )
+        if not self.cmo_private_key:
+            import time as _time
+            from services.model_lifecycle import model_lifecycle as default_lc
+            lc = getattr(self, "lifecycle_service", None) or default_lc
+            artifacts_dir = getattr(self, "artifacts_dir", os.path.join(_fl, "pending_artifacts", self.hospital_id))
+            os.makedirs(artifacts_dir, exist_ok=True)
+            artifact_path = os.path.join(artifacts_dir, f"{update_id}.ckks.bin")
+            with open(artifact_path, "wb") as af:
+                af.write(ct_bytes)
+
+            lc.create_update(
+                run_id=str(config.get("run_id", f"r{server_round}")),
+                round_number=server_round,
+                hospital_id=self.hospital_id,
+                doctor_id=self.doctor_id,
+                parent_model_hash=str(config.get("parent_model_hash", "0x" + "0" * 64)),
+                challenge_nonce=challenge_nonce,
+                update_id=update_id,
+                expires_at=update_expires_at or None,
+            )
+            lc.submit_for_approval(
+                update_id=update_id,
+                ciphertext_hash=ct_hash,
+                sample_count=len(self.y_train),
+                consent_snapshot_hash=consent_snapshot_hash,
+                eval_metrics=val_metrics,
+                privacy_summary=budget,
+                dataset_provenance=os.path.basename(hospital_db_manager.db_path(self.hospital_id)),
+                actor_id=self.doctor_id,
+                artifact_path=artifact_path,
+            )
+
+            wait_timeout = float(getattr(self, "approval_timeout_seconds", config.get("approval_timeout_seconds", 0)))
+            deadline = _time.monotonic() + max(0.0, wait_timeout)
+            bundle = lc.get_approved_bundle(update_id)
+            while bundle is None and _time.monotonic() < deadline:
+                cur = lc.get_update(update_id)
+                if cur and cur["state"] in ("REJECTED", "EXPIRED"):
+                    raise PermissionError(f"CMO rejected or expired update {update_id}: {cur.get('rejection_reason')}")
+                _time.sleep(0.25)
+                bundle = lc.get_approved_bundle(update_id)
+
+            if bundle is None:
+                raise PermissionError(
+                    f"Independent CMO authorization pending for update {update_id} (artifact persisted at {os.path.basename(artifact_path)}). "
+                    "Approve via POST /api/lifecycle/cmo-decision before submitting."
+                )
+
+            # Re-verify consent did NOT change while awaiting CMO sign-off!
+            live_snap = self._refresh_eligible_dataset()
+            if live_snap != consent_snapshot_hash:
+                lc.transition(update_id, "REJECTED", "consent-enforcer", detail="Consent changed while awaiting CMO approval")
+                raise PermissionError(f"Update {update_id} invalidated: patient research consent changed during approval wait.")
+
+            # Reload EXACT approved encrypted artifact (NEVER retrain or swap bytes!)
+            with open(artifact_path, "rb") as af:
+                ct_bytes = af.read()
+            if ckks_hash_ciphertext(ct_bytes).lower() != str(bundle["update"]["ciphertext_hash"]).lower():
+                lc.transition(update_id, "REJECTED", "integrity-guard", detail="Artifact tampered after CMO approval")
+                raise PermissionError(f"Encrypted artifact integrity mismatch after CMO approval for {update_id}.")
+
+            approval = bundle["approvals"][0]
+            cmo_sig = bytes.fromhex(approval["signature_hex"])
+            cmo_ext_sig = bytes.fromhex(approval["extended_signature_hex"]) if approval.get("extended_signature_hex") else b""
+            lc.transition(update_id, "SUBMITTED", self.doctor_id, detail="Submitting approved encrypted artifact")
+        else:
+            cmo_sig = sign_cmo_approval(
+                self.cmo_private_key, chain_id, contract_addr, server_round,
+                self.hospital_id, self.doctor_id, self.head_doctor_id, ct_hash,
+            )
+            cmo_ext_sig = sign_cmo_extended_approval(
+                self.cmo_private_key, chain_id, contract_addr, server_round,
+                self.hospital_id, self.node_address, self.doctor_id, self.head_doctor_id,
+                challenge_nonce, update_expires_at, ct_hash,
+            )
 
         # 5. Hospital ECDSA challenge-response signature proving sender identity to Flower server
         client_auth_sig = sign_client_challenge(
@@ -251,26 +336,25 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         server_round = int(config.get("server_round", 1))
         expected_hash = str(config.get("global_model_hash", ""))
         vec = parameters_from_ndarrays(parameters)
-        actual_hash = hash_parameters(vec)
-        hash_ok = bool(expected_hash and actual_hash.lower() == expected_hash.lower())
-
-        hospital_db_manager.save_adopted_global_model(
+        # Phase 16G: Evaluate candidate locally BEFORE promoting to active model!
+        decision = hospital_db_manager.evaluate_and_promote_candidate_model(
             self.hospital_id,
             round_number=server_round,
-            global_model_hash=actual_hash,
-            model_payload={"coefficients": vec[:-1].tolist(), "intercept": float(vec[-1])},
+            expected_hash=expected_hash,
+            candidate_vec=vec,
+            x_val=self.x_val,
+            y_val=self.y_val,
             blockchain_tx_hash=str(config.get("global_tx_hash", "")),
             blockchain_block=int(config.get("global_block", 0)) or None,
-            verified_hash_match=hash_ok,
         )
-
         metrics = evaluate_parameters(self.x_val, self.y_val, vec)
         return float(metrics["loss"]), int(len(self.y_val)), {
             "hospital_id": self.hospital_id,
             "accuracy": float(metrics["accuracy"]),
             "roc_auc": float(metrics["roc_auc"] or 0.0),
             "f1_score": float(metrics["f1_score"]),
-            "global_hash_verified": bool(hash_ok),
+            "global_hash_verified": bool(decision.get("adopted")),
+            "adoption_decision": str(decision.get("decision")),
         }
 
 

@@ -88,6 +88,32 @@ contract SecureHealthRegistry {
     // Round Number => Global Aggregated Model Hash
     mapping(uint256 => bytes32) public globalModelHashes;
 
+    // Phase 16H: Immutable Global Model Publications & Rollback Audit Trail
+    struct ModelPublication {
+        string publicationId;
+        string runId;
+        uint256 roundNumber;
+        bytes32 globalModelHash;
+        bytes32 parentModelHash;
+        uint256 timestamp;
+        bool finalized;
+    }
+
+    struct RollbackEvent {
+        string fromPublicationId;
+        string toPublicationId;
+        bytes32 fromHash;
+        bytes32 toHash;
+        string reason;
+        address recordedBy;
+        uint256 timestamp;
+    }
+
+    mapping(string => ModelPublication) private modelPublications;
+    mapping(uint256 => string) public roundPublicationId;
+    mapping(bytes32 => bool) private publishedGlobalHashes;
+    RollbackEvent[] private rollbackHistory;
+
     // O(1) Replay Protection & Hash-to-Identity Binding (eliminates r < 50 loop limit)
     mapping(bytes32 => bool) private committedModelHashes;
     mapping(bytes32 => string) private modelHashHospital;
@@ -108,6 +134,8 @@ contract SecureHealthRegistry {
     event EHRRegistered(string indexed recordUUID, bytes32 indexed recordHash, address indexed recordedBy, uint256 timestamp);
     event ModelUpdateSubmitted(uint256 indexed roundNumber, string indexed hospitalId, string doctorId, bytes32 modelHash, bytes32 headDoctorSigHash, uint256 timestamp);
     event GlobalModelPublished(uint256 indexed roundNumber, bytes32 globalModelHash, uint256 timestamp);
+    event ImmutableGlobalModelPublished(string indexed publicationId, string runId, uint256 indexed roundNumber, bytes32 globalModelHash, bytes32 parentModelHash, uint256 timestamp);
+    event GlobalModelRolledBack(string fromPublicationId, string toPublicationId, bytes32 fromHash, bytes32 toHash, string reason, address recordedBy, uint256 timestamp);
 
     modifier onlyOwner() {
         require(msg.sender == owner, "Caller is not contract owner");
@@ -518,8 +546,90 @@ contract SecureHealthRegistry {
 
     function publishGlobalModel(uint256 _round, bytes32 _globalHash) public onlyOwner {
         require(_globalHash != bytes32(0), "Invalid global model hash");
+        require(globalModelHashes[_round] == bytes32(0), "Finalized round global model is immutable and cannot be overwritten");
         globalModelHashes[_round] = _globalHash;
+        publishedGlobalHashes[_globalHash] = true;
         emit GlobalModelPublished(_round, _globalHash, block.timestamp);
+    }
+
+    function publishGlobalModelImmutable(
+        string memory _publicationId,
+        string memory _runId,
+        uint256 _round,
+        bytes32 _globalHash,
+        bytes32 _parentModelHash
+    ) public onlyOwner returns (bool) {
+        require(bytes(_publicationId).length > 0, "Invalid publication ID");
+        require(bytes(_runId).length > 0, "Invalid training run ID");
+        require(_globalHash != bytes32(0), "Invalid global model hash");
+        require(!modelPublications[_publicationId].finalized, "Publication ID already finalized (immutable)");
+        require(globalModelHashes[_round] == bytes32(0), "Finalized round global model is immutable and cannot be overwritten");
+        require(!publishedGlobalHashes[_globalHash], "Global model hash already published");
+        if (_parentModelHash != bytes32(0)) {
+            require(publishedGlobalHashes[_parentModelHash], "Parent model hash is not a published commitment");
+        }
+
+        modelPublications[_publicationId] = ModelPublication({
+            publicationId: _publicationId,
+            runId: _runId,
+            roundNumber: _round,
+            globalModelHash: _globalHash,
+            parentModelHash: _parentModelHash,
+            timestamp: block.timestamp,
+            finalized: true
+        });
+        roundPublicationId[_round] = _publicationId;
+        globalModelHashes[_round] = _globalHash;
+        publishedGlobalHashes[_globalHash] = true;
+
+        emit GlobalModelPublished(_round, _globalHash, block.timestamp);
+        emit ImmutableGlobalModelPublished(_publicationId, _runId, _round, _globalHash, _parentModelHash, block.timestamp);
+        return true;
+    }
+
+    function getModelPublication(string memory _publicationId)
+        public
+        view
+        returns (
+            bool finalized,
+            string memory runId,
+            uint256 roundNumber,
+            bytes32 globalModelHash,
+            bytes32 parentModelHash,
+            uint256 timestamp
+        )
+    {
+        ModelPublication memory p = modelPublications[_publicationId];
+        return (p.finalized, p.runId, p.roundNumber, p.globalModelHash, p.parentModelHash, p.timestamp);
+    }
+
+    function recordModelRollback(
+        string memory _fromPublicationId,
+        string memory _toPublicationId,
+        string memory _reason
+    ) public onlyOwner returns (bool) {
+        require(modelPublications[_fromPublicationId].finalized, "Source publication does not exist");
+        require(modelPublications[_toPublicationId].finalized, "Target rollback publication does not exist");
+        require(bytes(_reason).length > 0, "Rollback reason is required");
+        bytes32 fromHash = modelPublications[_fromPublicationId].globalModelHash;
+        bytes32 toHash = modelPublications[_toPublicationId].globalModelHash;
+        require(fromHash != toHash, "Rollback target must differ from source publication");
+
+        rollbackHistory.push(RollbackEvent({
+            fromPublicationId: _fromPublicationId,
+            toPublicationId: _toPublicationId,
+            fromHash: fromHash,
+            toHash: toHash,
+            reason: _reason,
+            recordedBy: msg.sender,
+            timestamp: block.timestamp
+        }));
+        emit GlobalModelRolledBack(_fromPublicationId, _toPublicationId, fromHash, toHash, _reason, msg.sender, block.timestamp);
+        return true;
+    }
+
+    function getRollbackEventsCount() public view returns (uint256) {
+        return rollbackHistory.length;
     }
 
     function getRegisteredHospitalsCount() public view returns (uint256) {

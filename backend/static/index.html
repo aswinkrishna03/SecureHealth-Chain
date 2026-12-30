@@ -791,6 +791,18 @@
                 </div>
             </div>
 
+            <!-- Hospital Training Eligibility Snapshot -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
+                <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
+                    <div>
+                        <h3 class="text-sm font-semibold text-white">Hospital Training Eligibility</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Live counts from this hospital's isolated database (consented, labeled, verified data only).</p>
+                    </div>
+                    <button onclick="loadHospitalDatasetEligibilityStats('hospital-dataset-stats')" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
+                </div>
+                <div id="hospital-dataset-stats" class="text-xs text-slate-400"></div>
+            </div>
+
             <!-- Head Doctor (CMO) Review Queue (visible only to Head Doctors) -->
             <div id="cmo-review-queue-card" class="hidden bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
                 <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
@@ -800,6 +812,7 @@
                     </div>
                     <button onclick="fetchCmoPendingUpdates()" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
                 </div>
+                <div id="cmo-lifecycle-pending-list" class="space-y-2 text-xs text-slate-300"></div>
                 <div id="cmo-pending-list" class="space-y-2 text-xs text-slate-300"></div>
             </div>
         </section>
@@ -1831,7 +1844,7 @@
 
             if (tabId === 'tab-predict') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor') checkDoctorModelUpdateNotification();
-            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); }
+            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); }
             if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); fetchBlockchainStatus(); }
@@ -2191,30 +2204,20 @@
             const updateHash = document.getElementById('edge-model-hash')?.textContent.trim();
 
             try {
-                const res = await apiFetch(`${API_BASE}/api/doctor/push-model-update`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ update_hash: updateHash })
-                });
+                // Phase 16B/16C: Legacy hash-only push removed — show authoritative pending approval queue!
+                const res = await apiFetch(`${API_BASE}/api/lifecycle/pending-approvals`);
                 const data = await res.json();
-                if (!res.ok || !data.success) throw new Error(data.message || 'Push failed');
-
-                appendLog(`[Blockchain] Mined on Ethereum Ganache block #${data.block_number} with action MODEL_UPDATE`, 'text-emerald-400');
-                appendLog(`[TxHash] ${data.tx_hash}`, 'text-blue-300 font-mono');
-                appendLog(`[Central Server Gate] Cryptographic SHA-256 hash verified authentic against SecureHealthRegistry.sol!`, 'text-emerald-400 font-bold');
-                appendLog(`[Aggregator] Admitted into FedAvg aggregation pool for Global Round #${data.round_number}. Ready for central broadcast!`, 'text-blue-300');
-
-                const receiptEl = document.getElementById('edge-blockchain-receipt');
-                if (receiptEl) receiptEl.classList.remove('hidden');
-                const blockEl = document.getElementById('edge-receipt-block');
-                const txEl = document.getElementById('edge-receipt-tx');
-                if (blockEl) blockEl.textContent = `Block #${data.block_number}`;
-                if (txEl) txEl.textContent = data.tx_hash;
-
+                if (!res.ok || !data.success) throw new Error(data.message || 'Could not query approval queue');
+                const pending = (data.pending || []).filter(u => !updateHash || u.ciphertext_hash === updateHash);
+                appendLog('[Lifecycle] Legacy hash-only push is disabled. Updates submit ONLY after independent CMO ECDSA approval via the genuine mTLS Flower client.', 'text-amber-300');
+                appendLog(`[Lifecycle] Pending independent CMO approvals for your hospital: ${(data.pending || []).length}`, 'text-blue-300');
+                if (pending.length) {
+                    appendLog(`[Lifecycle] Active update ${pending[0].update_id} state=${pending[0].state} expires=${pending[0].expires_at}`, 'text-emerald-400');
+                }
                 const pill = document.getElementById('edge-status-pill');
                 if (pill) {
-                    pill.textContent = 'Anchored on Chain';
-                    pill.className = 'text-xs font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800 px-2.5 py-1 rounded-lg';
+                    pill.textContent = 'AWAITING CMO / mTLS';
+                    pill.className = 'text-xs px-2.5 py-1 rounded-full bg-amber-950 text-amber-300 border border-amber-800';
                 }
             } catch (err) {
                 appendLog(`[Error] Push to ledger failed: ${err.message}`, 'text-rose-400');
@@ -2790,12 +2793,10 @@
         async function triggerFLRound() {
             const btn = document.getElementById('btn-trigger-fl');
             btn.disabled = true;
-            btn.innerText = "⏳ Training Across Edge Nodes...";
-            
-            appendFLLog('[*] Starting local training from the configured EHR dataset...', 'text-amber-400 font-bold mt-2');
-
+            btn.innerText = "Running mTLS + CKKS Flower Round...";
+            appendFLLog('[*] Legacy simulation disabled. Launching real mTLS + CKKS + ECDSA Flower network...', 'text-amber-400 font-bold mt-2');
             try {
-                const res = await apiFetch(`${API_BASE}/api/fl/trigger-round`, {
+                const res = await apiFetch(`${API_BASE}/api/fl/run-flower-network`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ rounds: 1, epsilon: 1.0 })
@@ -2803,30 +2804,55 @@
                 let data;
                 try { data = await res.json(); }
                 catch { throw new Error(`Server returned an unreadable response (HTTP ${res.status})`); }
-                if (!res.ok || !data.success || !data.results) {
-                    throw new Error(data.message || `Training request failed (HTTP ${res.status})`);
+                if (!res.ok || !data.success) {
+                    throw new Error(data.message || `Flower round failed (HTTP ${res.status})`);
                 }
-                const result = data.results;
-                const lastRound = result.history?.[result.history.length - 1];
-                appendFLLog(`   -> Dataset: ${result.dataset || 'configured sample dataset'}`, 'text-blue-400');
-                appendFLLog(`   -> Patients: ${result.dataset_summary?.patient_count ?? 'n/a'}; edge nodes: ${result.dataset_summary?.edge_node_count ?? 'n/a'}`, 'text-blue-400');
-                appendFLLog(`   -> Target: ${result.dataset_summary?.target ?? 'see dataset documentation'}`, 'text-blue-400');
-                appendFLLog(`   -> Rejected ${result.rejected_edge_rows ?? 0} invalid row(s) during preprocessing`, 'text-slate-400');
-                appendFLLog(`   -> Differential privacy: ${result.privacy_note}`, 'text-slate-400');
-                appendFLLog(`   -> Homomorphic encryption: ${result.homomorphic_encryption_note}`, 'text-slate-400');
-                appendFLLog('   -> Applied paper FedAvg on encrypted CKKS vectors, weighted by each node training sample count', 'text-slate-400');
-                appendFLLog(`   -> Round complete. Held-out accuracy: ${result.final_accuracy}%`, 'text-emerald-400 font-bold');
-                appendFLLog(`   -> Local simulation hash: ${result.latest_tx_hash || 'not available'}`, 'text-slate-400 break-all');
-                (lastRound?.node_updates || []).forEach((node) => appendFLLog(`   -> ${node.hospital}: ${node.samples} training rows; holdout ${node.local_accuracy}%`, 'text-slate-400'));
-                document.getElementById('fl-rounds-count').innerText = String(Number(document.getElementById('fl-rounds-count').innerText) + 1);
-                document.getElementById('fl-accuracy').innerText = `${result.final_accuracy}%`;
-                await fetchFLStatus();
+                const gm = data.global_model || {};
+                appendFLLog(`   -> ${escTxt(data.message || 'Flower round completed.')}`, 'text-emerald-400 font-bold');
+                appendFLLog(`   -> Global hash: ${escTxt(gm.global_hash || gm.global_model_hash || 'n/a')}`, 'text-blue-300 break-all');
+                if (gm.tx_hash) appendFLLog(`   -> Blockchain Tx: ${escTxt(gm.tx_hash)}`, 'text-slate-400 break-all');
             } catch (err) {
-                appendFLLog(`FL execution failed: ${err.message || err}`, 'text-rose-400');
+                appendFLLog(`[Error] ${err.message}`, 'text-rose-400');
             } finally {
                 btn.disabled = false;
-                btn.innerText = "🚀 Start FL Training Round";
+                btn.innerText = "Run Verified Flower FL Round";
             }
+        }
+
+        async function loadLifecyclePendingApprovals(targetId) {
+            const el = document.getElementById(targetId || 'cmo-pending-list');
+            if (!el) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/lifecycle/pending-approvals`);
+                const data = await res.json();
+                const rows = data.pending || [];
+                el.innerHTML = rows.length ? rows.map(u => `
+                    <div class="p-3 rounded border border-slate-700 bg-slate-900/60 text-xs flex justify-between gap-2">
+                        <div>
+                            <div class="font-mono text-blue-300">${escTxt(u.update_id)} · R#${escTxt(u.round_number)}</div>
+                            <div class="text-slate-300">${escTxt(u.hospital_id)} · Doctor ${escTxt(u.doctor_id)} · n=${escTxt(u.sample_count)}</div>
+                            <div class="text-slate-500 font-mono">${escTxt((u.ciphertext_hash || '').slice(0, 18))}...</div>
+                        </div>
+                        <span class="px-2 py-0.5 h-fit rounded bg-amber-950 text-amber-300 border border-amber-800">${escTxt(u.state)}</span>
+                    </div>
+                `).join('') : '<p class="text-xs text-slate-500">No updates pending CMO authorization.</p>';
+            } catch (e) { el.innerHTML = `<p class="text-xs text-rose-400">${escTxt(e.message)}</p>`; }
+        }
+
+        async function loadHospitalDatasetEligibilityStats(targetId) {
+            const el = document.getElementById(targetId || 'hospital-dataset-stats');
+            if (!el) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospital/dataset-stats`);
+                const data = await res.json();
+                const s = data.stats || {};
+                el.innerHTML = `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div class="p-2 rounded bg-slate-900 border border-slate-700"><div class="text-slate-400">Reports</div><div class="text-white font-semibold">${escTxt(s.total_uploaded_reports ?? 0)}</div></div>
+                    <div class="p-2 rounded bg-slate-900 border border-slate-700"><div class="text-slate-400">Labeled EHR</div><div class="text-white font-semibold">${escTxt(s.labeled_ehr_records ?? 0)}</div></div>
+                    <div class="p-2 rounded bg-slate-900 border border-slate-700"><div class="text-slate-400">Consented</div><div class="text-emerald-400 font-semibold">${escTxt(s.consented_patients ?? 0)}</div></div>
+                    <div class="p-2 rounded bg-slate-900 border border-slate-700"><div class="text-slate-400">Eligible Total</div><div class="text-blue-400 font-semibold">${escTxt(s.total_training_eligible ?? 0)}</div></div>
+                </div>`;
+            } catch (e) { el.innerHTML = `<p class="text-xs text-rose-400">${escTxt(e.message)}</p>`; }
         }
 
         // Modals
@@ -3304,6 +3330,35 @@
             document.getElementById('ehr-history-modal').classList.add('hidden');
         }
 
+        async function decideLifecycleUpdate(updateId, ciphertextHash, decision) {
+            const signerAddress = (document.getElementById('cmo-signer-addr')?.value || '').trim();
+            const signatureHex = (document.getElementById('cmo-sig-hex')?.value || '').trim();
+            const extendedSignatureHex = (document.getElementById('cmo-ext-sig-hex')?.value || '').trim();
+            const reason = decision === 'REJECT' ? (prompt('Rejection reason (required for audit log):') || '') : 'Approved after independent CMO review';
+            if (decision === 'REJECT' && !reason.trim()) return;
+            if (decision === 'APPROVE' && (!signerAddress || !signatureHex)) {
+                alert('Independent CMO ECDSA signing is required: enter your CMO signer address and detached ECDSA signature hex produced by your hospital signing key.');
+                return;
+            }
+            try {
+                const res = await apiFetch(`${API_BASE}/api/lifecycle/cmo-decision`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        update_id: updateId,
+                        decision,
+                        signer_address: signerAddress,
+                        bound_ciphertext_hash: ciphertextHash,
+                        signature_hex: signatureHex,
+                        extended_signature_hex: extendedSignatureHex,
+                        reason
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Lifecycle CMO decision failed');
+                fetchCmoPendingUpdates();
+            } catch (e) { alert(e.message); }
+        }
+
         async function fetchCmoPendingUpdates() {
             const card = document.getElementById('cmo-review-queue-card');
             if (!card) return;
@@ -3312,6 +3367,37 @@
                 return;
             }
             card.classList.remove('hidden');
+            const lcList = document.getElementById('cmo-lifecycle-pending-list');
+            if (lcList) {
+                try {
+                    const lcRes = await apiFetch(`${API_BASE}/api/lifecycle/pending-approvals`);
+                    const lcData = await lcRes.json();
+                    const lcRows = lcData.pending || [];
+                    lcList.innerHTML = lcRows.length ? `
+                        <div class="p-2.5 rounded-lg bg-[#0B1120] border border-slate-800 space-y-2 mb-2">
+                            <div class="text-[11px] font-semibold text-blue-300 uppercase tracking-wide">Cryptographic Lifecycle Approvals (${lcRows.length})</div>
+                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <input id="cmo-signer-addr" type="text" placeholder="CMO signer address (0x...)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
+                                <input id="cmo-sig-hex" type="text" placeholder="ECDSA sig hex (65 bytes)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
+                                <input id="cmo-ext-sig-hex" type="text" placeholder="Extended sig hex (optional)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
+                            </div>
+                            ${lcRows.map(u => `
+                                <div class="p-2.5 rounded border border-slate-700 bg-slate-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                    <div class="min-w-0">
+                                        <div class="font-mono text-blue-300 text-[11px]">${escTxt(u.update_id)} · R#${escTxt(u.round_number)} · ${escTxt(u.state)}</div>
+                                        <div class="text-slate-300 text-[11px]">${escTxt(u.hospital_id)} · Doctor ${escTxt(u.doctor_id)} · n=${escTxt(u.sample_count)}</div>
+                                        <div class="font-mono text-[10px] text-slate-500 truncate">${escTxt(u.ciphertext_hash)}</div>
+                                    </div>
+                                    <div class="flex gap-2 shrink-0">
+                                        <button onclick="decideLifecycleUpdate('${escTxt(u.update_id)}', '${escTxt(u.ciphertext_hash)}', 'APPROVE')" class="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded text-[11px] font-medium">Sign &amp; Approve</button>
+                                        <button onclick="decideLifecycleUpdate('${escTxt(u.update_id)}', '${escTxt(u.ciphertext_hash)}', 'REJECT')" class="px-2.5 py-1 bg-rose-900 hover:bg-rose-800 text-rose-100 rounded text-[11px] font-medium">Reject</button>
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    ` : '';
+                } catch (e) { lcList.innerHTML = `<p class="text-[11px] text-rose-400">Lifecycle queue error: ${escTxt(e.message)}</p>`; }
+            }
             const list = document.getElementById('cmo-pending-list');
             try {
                 const res = await apiFetch(`${API_BASE}/api/doctor/pending-updates`);
