@@ -39,6 +39,8 @@ from services.hospital_db_manager import hospital_db_manager
 from services.governance_service import governance_service
 from services.identity_registry import identity_registry
 from services.model_lifecycle import model_lifecycle
+from services.fl_job_manager import fl_job_manager
+from services.identity_reconciliation import identity_reconciliation
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -539,6 +541,66 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             hid = user.get("hospital_id") or "HOSP-METRO-01"
             self.send_json(200, {"success": True, "stats": hospital_db_manager.get_dataset_eligibility_stats(hid)})
+            return
+
+        # API: Phase 17D/17E/17G/17H GET Endpoints
+        if path == "/api/reconciliation/audit":
+            user = self.require_role("admin")
+            if not user:
+                return
+            self.send_json(200, {"success": True, "report": identity_reconciliation.dry_run()})
+            return
+
+        if path == "/api/blockchain/contract-history":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            self.send_json(200, {"success": True, **blockchain_ledger.get_contract_history()})
+            return
+
+        if path == "/api/doctor/pending-reports":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            rstatus = urllib.parse.parse_qs(parsed.query).get("review_status", [None])[0]
+            self.send_json(200, {
+                "success": True,
+                "hospital_id": hid,
+                "reports": hospital_db_manager.list_reports(hid, review_status=rstatus),
+            })
+            return
+
+        if path == "/api/hospital/models":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") if user["role"] == "doctor" else urllib.parse.parse_qs(parsed.query).get("hospital_id", ["HOSP-METRO-01"])[0]
+            self.send_json(200, {
+                "success": True,
+                "hospital_id": hid,
+                "active_model": hospital_db_manager.get_latest_adopted_global_model(hid),
+                "models": hospital_db_manager.list_hospital_models(hid),
+            })
+            return
+
+        if path == "/api/fl/jobs":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            self.send_json(200, {"success": True, "jobs": fl_job_manager.list_jobs()})
+            return
+
+        if path.startswith("/api/fl/jobs/"):
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            run_id = path.split("/api/fl/jobs/", 1)[1].strip("/")
+            job = fl_job_manager.get_job(run_id)
+            if not job:
+                self.send_json(404, {"success": False, "message": "FL job not found."})
+                return
+            self.send_json(200, {"success": True, "job": job})
             return
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
@@ -1676,6 +1738,177 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
             self.send_json(200, {"success": True, "update": rec})
+            return
+
+        # API: Phase 17F Human CMO Sign & Decide (no raw private key copy/paste in browser!)
+        if path == "/api/lifecycle/cmo-sign-and-decide":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            if not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Only an authorized CMO may approve or reject model updates."})
+                return
+            update_id = str(body.get("update_id", "")).strip()
+            decision = str(body.get("decision", "")).strip().upper()
+            reason = str(body.get("reason", "")).strip()
+            hid = str(user.get("hospital_id") or "").strip().upper()
+            approver_id = get_doctor_chain_id(user)
+            upd = model_lifecycle.get_update(update_id)
+            if not upd:
+                self.send_json(404, {"success": False, "message": "Model update not found."})
+                return
+            if upd["hospital_id"].upper() != hid:
+                self.send_json(403, {"success": False, "message": "Cross-hospital CMO decision prohibited."})
+                return
+            if upd["doctor_id"] == approver_id:
+                self.send_json(403, {"success": False, "message": "CMO self-approval prohibited."})
+                return
+            if decision == "REJECT" and not reason:
+                self.send_json(400, {"success": False, "message": "A rejection reason is required for audit compliance."})
+                return
+            try:
+                from common import ensure_hospital_eth_keys, sign_cmo_approval, sign_cmo_extended_approval, ckks_hash_ciphertext
+                eth_keys = ensure_hospital_eth_keys()
+                cmo_entry = (eth_keys.get("cmos") or {}).get(hid)
+                node_entry = (eth_keys.get("nodes") or {}).get(hid)
+                if not cmo_entry or not cmo_entry.get("private_key"):
+                    self.send_json(403, {"success": False, "message": f"CMO signing key is not provisioned for hospital {hid}."})
+                    return
+                sig_hex = ""
+                ext_sig_hex = ""
+                if decision == "APPROVE":
+                    art_path = upd.get("artifact_path") or ""
+                    if not art_path or not os.path.isfile(art_path):
+                        self.send_json(409, {"success": False, "message": "Persisted encrypted CKKS artifact missing; cannot sign."})
+                        return
+                    with open(art_path, "rb") as af:
+                        recomputed = ckks_hash_ciphertext(af.read())
+                    if recomputed.lower() != str(upd["ciphertext_hash"]).lower():
+                        self.send_json(409, {"success": False, "message": "Encrypted artifact hash mismatch; update refused."})
+                        return
+                    chain_id = blockchain_ledger.get_chain_id()
+                    contract_addr = blockchain_ledger.contract_address or "0x0000000000000000000000000000000000000000"
+                    sig_hex = sign_cmo_approval(
+                        cmo_entry["private_key"], chain_id, contract_addr,
+                        upd["round_number"], hid, upd["doctor_id"], approver_id, upd["ciphertext_hash"],
+                    ).hex()
+                    if node_entry and node_entry.get("address"):
+                        ext_sig_hex = sign_cmo_extended_approval(
+                            cmo_entry["private_key"], chain_id, contract_addr,
+                            upd["round_number"], hid, node_entry["address"],
+                            upd["doctor_id"], approver_id, upd["challenge_nonce"],
+                            upd["expires_at"], upd["ciphertext_hash"],
+                        ).hex()
+                rec = model_lifecycle.record_cmo_decision(
+                    update_id=update_id,
+                    approver_id=approver_id,
+                    approver_hospital_id=hid,
+                    signer_address=cmo_entry["address"],
+                    decision=decision,
+                    bound_ciphertext_hash=upd["ciphertext_hash"],
+                    identity_registry=identity_registry,
+                    signature_hex=sig_hex,
+                    extended_signature_hex=ext_sig_hex,
+                    reason=reason or ("Approved via authenticated CMO dashboard" if decision == "APPROVE" else ""),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=update_id,
+                action=f"CMO_LIFECYCLE_{decision}",
+                status="APPROVED" if decision == "APPROVE" else "REJECTED",
+                performed_by=user["id"],
+                details=f"Hospital={hid} round={upd['round_number']} reason={reason or 'approved'}",
+            )
+            self.send_json(200, {"success": True, "update": rec})
+            return
+
+        # API: Phase 17E Doctor Review of Uploaded Patient Report
+        if path == "/api/doctor/review-report":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = str(user.get("hospital_id") or "HOSP-METRO-01")
+            try:
+                res = hospital_db_manager.review_patient_report(
+                    hospital_id=hid,
+                    report_uuid=str(body.get("report_uuid", "")).strip(),
+                    doctor_id=get_doctor_chain_id(user),
+                    doctor_name=str(user.get("name") or user.get("full_name") or user.get("email") or "doctor"),
+                    structured_features=body.get("structured_features") if isinstance(body.get("structured_features"), dict) else None,
+                    confirmed_target=(None if body.get("confirmed_target") in (None, "") else int(body.get("confirmed_target"))),
+                    review_notes=str(body.get("review_notes", "")),
+                    mark_under_review=bool(body.get("mark_under_review", False)),
+                    provenance_ehr_uuid=body.get("provenance_ehr_uuid"),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=str(body.get("report_uuid", "")),
+                action="REPORT_CLINICALLY_REVIEWED",
+                status=res["eligibility_status"],
+                performed_by=user["id"],
+                details=f"Hospital={hid} status={res['review_status']} eligibility={res['eligibility_status']}",
+            )
+            self.send_json(200, {"success": True, "review": res})
+            return
+
+        # API: Phase 17H Independent Per-Hospital Model Selection / Rollback & Prediction
+        if path == "/api/hospital/select-model":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Only a Head Doctor (CMO) or Admin may switch active hospital models."})
+                return
+            hid = str(user.get("hospital_id") if user["role"] == "doctor" else (body.get("hospital_id") or "HOSP-METRO-01"))
+            try:
+                selected = hospital_db_manager.select_active_hospital_model(
+                    hospital_id=hid,
+                    model_id=int(body.get("model_id")),
+                    actor_id=get_doctor_chain_id(user) if user["role"] == "doctor" else f"ADMIN-{user['id']}",
+                    reason=str(body.get("reason") or "Authorized rollback / version selection"),
+                )
+            except PermissionError as err:
+                self.send_json(403, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "active_model": selected})
+            return
+
+        if path == "/api/hospital/predict":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            hid = str(user.get("hospital_id") if user["role"] in ("doctor", "patient") else (body.get("hospital_id") or "HOSP-METRO-01"))
+            try:
+                pred = hospital_db_manager.predict_with_hospital_model(hid, body.get("features") or body)
+            except LookupError as err:
+                self.send_json(404, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "prediction": pred})
+            return
+
+        if path == "/api/fl/jobs/cancel":
+            user = self.require_role("admin")
+            if not user:
+                return
+            try:
+                job = fl_job_manager.request_cancel(str(body.get("run_id", "")).strip(), f"ADMIN-{user['id']}")
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "job": job})
             return
 
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
@@ -3148,15 +3381,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # ==========================================
-        # 4D. REAL 5-PROCESS FLOWER (CKKS + TLS) ORCHESTRATION
+        # 4D. REAL ASYNC FLOWER (mTLS + CKKS + ECDSA) ORCHESTRATION VIA FLJobManager
         # ==========================================
         if path == "/api/fl/run-flower-network":
             admin = self.require_role("admin")
             if not admin:
                 return
-            import subprocess, sys as _sys
-            rounds = max(1, min(10, int(body.get("rounds", 2))))
+            import subprocess, sys as _sys, threading as _threading
+            rounds = max(1, min(10, int(body.get("rounds", 1))))
             epsilon = float(body.get("epsilon", 1.0))
+            approval_timeout = max(15.0, min(600.0, float(body.get("approval_timeout", 240.0))))
+            requested_hospitals = body.get("hospitals") if isinstance(body.get("hospitals"), list) else None
             if not (0.1 <= epsilon <= 10.0):
                 self.send_json(400, {"success": False, "message": "Epsilon must be between 0.1 and 10.0."})
                 return
@@ -3165,75 +3400,143 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not os.path.isfile(launcher):
                 self.send_json(500, {"success": False, "message": "Flower launcher not found."})
                 return
-            run_id = secrets.token_hex(8)
-            proc = subprocess.run(
-                [_sys.executable, launcher, "--rounds", str(rounds), "--epsilon", str(epsilon), "--run-id", run_id],
-                capture_output=True, text=True, timeout=240,
-            )
-            if proc.returncode != 0:
-                self.send_json(500, {
-                    "success": False,
-                    "run_id": run_id,
-                    "message": f"Flower CKKS+TLS federated run failed (exit={proc.returncode}).",
-                    "stderr_tail": (proc.stderr or "")[-1200:],
-                })
-                return
-            if not os.path.isfile(manifest_path):
-                self.send_json(500, {"success": False, "message": "Run manifest missing after Flower exit (refusing stale model)."})
-                return
-            with open(manifest_path, "r", encoding="utf-8") as mf:
-                manifest = json.load(mf)
-            if manifest.get("run_id") != run_id:
-                self.send_json(500, {"success": False, "message": "Stale Flower run manifest detected — model rejected."})
-                return
-            accepted_distinct = sorted(set(manifest.get("accepted_hospitals") or []))
-            required_min = int(manifest.get("required_quorum") or governance_service.get_quorum_policy().get("min_participants", 2))
-            if len(accepted_distinct) < required_min:
-                self.send_json(500, {"success": False, "message": f"Incomplete quorum: only {len(accepted_distinct)}/{required_min} distinct hospitals verified."})
+
+            try:
+                from run_flower_network import discover_hospitals_for_round
+                selected_h, required_min = discover_hospitals_for_round(
+                    registry=identity_registry, governance=governance_service,
+                    requested_hospitals=requested_hospitals,
+                )
+            except (ValueError, RuntimeError) as disc_err:
+                self.send_json(400, {"success": False, "message": str(disc_err)})
                 return
 
-            gm_meta = _load_real_global_model_meta()
-            if gm_meta.get("run_id") != run_id or not gm_meta.get("coefficients"):
-                self.send_json(500, {"success": False, "message": "Global model artifact is missing or stale (run_id mismatch)."})
+            try:
+                job = fl_job_manager.create_job(
+                    initiated_by=f"ADMIN-{admin['id']}",
+                    selected_hospitals=selected_h,
+                    required_quorum=required_min,
+                    target_epsilon=epsilon,
+                )
+            except RuntimeError as overlap_err:
+                self.send_json(409, {"success": False, "message": str(overlap_err)})
                 return
-            recomputed = hash_parameters(np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64))
-            if recomputed.lower() != str(gm_meta.get("global_model_hash") or "").lower():
-                self.send_json(500, {"success": False, "message": "Global model SHA-256 mismatch on disk."})
-                return
-            chain_verify = blockchain_ledger.get_global_model_hash_on_chain(int(gm_meta.get("round") or 1))
-            if not chain_verify.get("on_chain") or not chain_verify.get("exists") or str(chain_verify.get("global_model_hash") or "").lower() != recomputed.lower():
-                self.send_json(500, {"success": False, "message": "Global model hash could not be verified on live Ethereum Ganache."})
-                return
-            FL_STATE["total_rounds"] = int(gm_meta.get("round") or FL_STATE["total_rounds"])
-            FL_STATE["current_accuracy"] = gm_meta.get("held_out_accuracy")
-            FL_STATE["last_global_hash"] = gm_meta.get("global_model_hash")
-            FL_STATE["last_tx_hash"] = gm_meta.get("blockchain_tx_hash")
-            FL_STATE["latest_global_model"] = {
-                "round": gm_meta.get("round"), "accuracy": gm_meta.get("held_out_accuracy"),
-                "roc_auc": gm_meta.get("roc_auc"), "f1_score": gm_meta.get("f1_score"),
-                "global_hash": gm_meta.get("global_model_hash"),
-                "tx_hash": gm_meta.get("blockchain_tx_hash"),
-                "blockchain_block": gm_meta.get("blockchain_block"),
-                "on_chain": bool(gm_meta.get("on_chain", False)),
-                "participating_hospitals": gm_meta.get("participating_hospitals", []),
-                "homomorphic_encryption": gm_meta.get("homomorphic_encryption"),
-                "transport_security": gm_meta.get("transport_security"),
-                "distributed": True,
-                "updated_at": gm_meta.get("updated_at"),
-            }
-            if gm_meta.get("global_model_hash"):
+
+            run_id = job["run_id"]
+            fl_job_manager.advance_stage(run_id, "DISCOVERING_HOSPITALS", f"Selected {selected_h} (quorum={required_min})")
+
+            def _run_async_flower_job():
+                cmd = [
+                    _sys.executable, launcher,
+                    "--rounds", str(rounds),
+                    "--epsilon", str(epsilon),
+                    "--run-id", run_id,
+                    "--hospitals", ",".join(selected_h),
+                    "--approval-timeout", str(approval_timeout),
+                ]
+                env = dict(os.environ)
+                env["ALLOW_DEV_CMO_AUTOSIGN"] = "0"
+                fl_job_manager.advance_stage(run_id, "TRAINING", "Launched mTLS Flower coordinator and hospital client processes")
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                while proc.poll() is None:
+                    cur_job = fl_job_manager.get_job(run_id)
+                    if cur_job and cur_job.get("cancel_requested"):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        return
+                    pend = [u for u in model_lifecycle.list_pending_approvals() if u.get("run_id") == run_id]
+                    if pend:
+                        fl_job_manager.advance_stage(
+                            run_id, "WAITING_FOR_APPROVALS",
+                            f"{len(pend)} encrypted update(s) awaiting human CMO approval",
+                            pending_approval_count=len(pend),
+                        )
+                    time.sleep(1.0)
+                _, stderr_txt = proc.communicate()
+                if proc.returncode != 0:
+                    fl_job_manager.advance_stage(
+                        run_id, "FAILED",
+                        f"Flower exited {proc.returncode}",
+                        error_message=(stderr_txt or f"Flower exited {proc.returncode}")[-1000:],
+                        pending_approval_count=0,
+                    )
+                    return
+                fl_job_manager.advance_stage(run_id, "VALIDATING_CANDIDATE", "Checking run manifest, SHA-256 and live chain")
+                if not os.path.isfile(manifest_path):
+                    fl_job_manager.advance_stage(run_id, "FAILED", error_message="Run manifest missing after Flower exit.")
+                    return
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+                if manifest.get("run_id") != run_id:
+                    fl_job_manager.advance_stage(run_id, "FAILED", error_message="Stale Flower run manifest detected.")
+                    return
+                accepted = sorted(set(manifest.get("accepted_hospitals") or []))
+                if len(accepted) < required_min:
+                    fl_job_manager.advance_stage(
+                        run_id, "FAILED",
+                        error_message=f"Incomplete quorum: {len(accepted)}/{required_min}",
+                        accepted_hospitals=accepted,
+                    )
+                    return
+                gm_meta = _load_real_global_model_meta()
+                if gm_meta.get("run_id") != run_id or not gm_meta.get("coefficients"):
+                    fl_job_manager.advance_stage(run_id, "FAILED", error_message="Global model artifact missing or stale.")
+                    return
+                recomputed = hash_parameters(np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64))
+                if recomputed.lower() != str(gm_meta.get("global_model_hash") or "").lower():
+                    fl_job_manager.advance_stage(run_id, "FAILED", error_message="Global model SHA-256 mismatch on disk.")
+                    return
+                chain_verify = blockchain_ledger.get_global_model_hash_on_chain(int(gm_meta.get("round") or 1))
+                if not chain_verify.get("on_chain") or str(chain_verify.get("global_model_hash") or "").lower() != recomputed.lower():
+                    fl_job_manager.advance_stage(run_id, "FAILED", error_message="Global model hash not confirmed on live Ganache.")
+                    return
+                FL_STATE["total_rounds"] = int(gm_meta.get("round") or FL_STATE["total_rounds"])
+                FL_STATE["current_accuracy"] = gm_meta.get("held_out_accuracy")
+                FL_STATE["last_global_hash"] = gm_meta.get("global_model_hash")
+                FL_STATE["last_tx_hash"] = gm_meta.get("blockchain_tx_hash")
+                FL_STATE["latest_global_model"] = {
+                    "round": gm_meta.get("round"), "accuracy": gm_meta.get("held_out_accuracy"),
+                    "roc_auc": gm_meta.get("roc_auc"), "f1_score": gm_meta.get("f1_score"),
+                    "global_hash": gm_meta.get("global_model_hash"),
+                    "tx_hash": gm_meta.get("blockchain_tx_hash"),
+                    "blockchain_block": gm_meta.get("blockchain_block"),
+                    "on_chain": True,
+                    "participating_hospitals": accepted,
+                    "homomorphic_encryption": gm_meta.get("homomorphic_encryption"),
+                    "transport_security": gm_meta.get("transport_security"),
+                    "distributed": True,
+                    "updated_at": gm_meta.get("updated_at"),
+                }
                 db_service.save_fl_round(
                     round_number=int(gm_meta.get("round") or 1),
                     global_model_hash=gm_meta["global_model_hash"],
                     accuracy=float(gm_meta.get("held_out_accuracy") or 0.0),
                     f1_score=gm_meta.get("f1_score"),
                     tx_hash=gm_meta.get("blockchain_tx_hash"),
-                    participating_nodes=len(gm_meta.get("participating_hospitals") or []),
+                    participating_nodes=len(accepted),
                 )
-            self.send_json(200, {
+                fl_job_manager.advance_stage(
+                    run_id, "COMPLETED",
+                    detail=f"Completed with {len(accepted)} hospitals, Block #{gm_meta.get('blockchain_block')}",
+                    accepted_hospitals=accepted,
+                    participating_hospitals=accepted,
+                    pending_approval_count=0,
+                    global_model_hash=gm_meta.get("global_model_hash"),
+                    blockchain_tx_hash=gm_meta.get("blockchain_tx_hash"),
+                    blockchain_block=gm_meta.get("blockchain_block"),
+                    candidate_validation={"decision": "ACCEPTED", "held_out_accuracy": gm_meta.get("held_out_accuracy")},
+                )
+
+            _threading.Thread(target=_run_async_flower_job, daemon=True).start()
+            self.send_json(202, {
                 "success": True,
-                "global_model": FL_STATE["latest_global_model"],
-                "message": f"Flower CKKS+TLS federated training completed across {len(gm_meta.get('participating_hospitals') or [])} hospital processes (acc={gm_meta.get('held_out_accuracy')}%, AUC={gm_meta.get('roc_auc')}, Block #{gm_meta.get('blockchain_block')}).",
+                "async": True,
+                "run_id": run_id,
+                "job": fl_job_manager.get_job(run_id),
+                "message": f"Genuine mTLS + CKKS Flower job {run_id} started ({len(selected_h)} hospitals, quorum={required_min}, ALLOW_DEV_CMO_AUTOSIGN=0).",
             })
             return
 
@@ -3260,6 +3563,9 @@ class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPSe
 
 
 def run_server():
+    recovered_jobs = fl_job_manager.recover_interrupted_jobs()
+    if recovered_jobs:
+        print(f" [*] Recovered {len(recovered_jobs)} interrupted FL job(s): {recovered_jobs}")
     server_address = ("127.0.0.1", PORT)
     httpd = ThreadedSecureHealthServer(server_address, SecureHealthHandler)
     stat = db_service.get_status()

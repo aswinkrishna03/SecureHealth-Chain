@@ -274,6 +274,45 @@ class HospitalDatabaseManager:
                 conn.execute("ALTER TABLE privacy_budget_log ADD COLUMN rdp_vector_json TEXT;")
             if "target_epsilon" not in cols:
                 conn.execute("ALTER TABLE privacy_budget_log ADD COLUMN target_epsilon REAL;")
+
+            # Phase 17E: Patient report review & training eligibility lifecycle columns (additive!)
+            rcols = {r["name"] for r in conn.execute("PRAGMA table_info(patient_reports);").fetchall()}
+            for col_def in (
+                ("review_status", "TEXT DEFAULT 'PENDING_DOCTOR_REVIEW'"),
+                ("eligibility_status", "TEXT DEFAULT 'LABEL_PENDING'"),
+                ("structured_features_json", "TEXT"),
+                ("confirmed_target", "INTEGER"),
+                ("reviewed_by_doctor_id", "TEXT"),
+                ("reviewed_by_name", "TEXT"),
+                ("review_notes", "TEXT"),
+                ("reviewed_at", "TEXT"),
+                ("consent_version_at_review", "TEXT"),
+                ("provenance_ehr_uuid", "TEXT"),
+            ):
+                if col_def[0] not in rcols:
+                    conn.execute(f"ALTER TABLE patient_reports ADD COLUMN {col_def[0]} {col_def[1]};")
+
+            # Phase 17E: Patient-level provenance & deduplication on local_training_samples
+            scols = {r["name"] for r in conn.execute("PRAGMA table_info(local_training_samples);").fetchall()}
+            for col_def in (
+                ("patient_id", "INTEGER"),
+                ("source_report_uuid", "TEXT"),
+                ("consent_version", "TEXT"),
+            ):
+                if col_def[0] not in scols:
+                    conn.execute(f"ALTER TABLE local_training_samples ADD COLUMN {col_def[0]} {col_def[1]};")
+
+            # Phase 17H: Independent hospital model selection, decision status & rollback tracking
+            mcols = {r["name"] for r in conn.execute("PRAGMA table_info(adopted_global_models);").fetchall()}
+            for col_def in (
+                ("decision_status", "TEXT DEFAULT 'ACCEPTED'"),
+                ("decision_reason", "TEXT"),
+                ("policy_json", "TEXT"),
+                ("is_active", "INTEGER DEFAULT 0"),
+                ("decided_by", "TEXT"),
+            ):
+                if col_def[0] not in mcols:
+                    conn.execute(f"ALTER TABLE adopted_global_models ADD COLUMN {col_def[0]} {col_def[1]};")
             # Seed real clinical cohort ONCE per isolated hospital DB (zero fabricated rows)
             cnt = conn.execute("SELECT COUNT(*) AS c FROM local_training_samples;").fetchone()["c"]
             if cnt == 0:
@@ -552,21 +591,164 @@ class HospitalDatabaseManager:
             "report_type": report_type, "notes": notes, "created_at": now,
         }
 
-    def list_reports(self, hospital_id: str, patient_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    def list_reports(self, hospital_id: str, patient_id: Optional[int] = None,
+                     review_status: Optional[str] = None) -> List[Dict[str, Any]]:
         self.ensure_hospital_db(hospital_id)
         conn = self._connect(hospital_id)
         try:
+            clauses = []
+            params: List[Any] = []
             if patient_id is not None:
-                rows = conn.execute("SELECT * FROM patient_reports WHERE patient_id = ? ORDER BY created_at DESC;", (int(patient_id),)).fetchall()
+                clauses.append("patient_id = ?")
+                params.append(int(patient_id))
+            if review_status:
+                clauses.append("review_status = ?")
+                params.append(str(review_status).strip().upper())
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM patient_reports {where} ORDER BY created_at DESC;",
+                tuple(params),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = {k: r[k] for k in ("report_uuid", "patient_id", "hospital_id", "original_filename", "content_type", "size_bytes", "file_hash", "blockchain_tx_hash", "report_type", "created_at")}
+                d["notes"] = self.key_manager.decrypt_field(hospital_id, r["notes"] or "", "report.notes")
+                d["encrypted_at_rest"] = str(r["stored_filename"]).endswith(".enc")
+                d["review_status"] = r["review_status"] or "PENDING_DOCTOR_REVIEW"
+                d["eligibility_status"] = r["eligibility_status"] or "LABEL_PENDING"
+                d["confirmed_target"] = r["confirmed_target"]
+                d["reviewed_by_doctor_id"] = r["reviewed_by_doctor_id"]
+                d["reviewed_by_name"] = r["reviewed_by_name"]
+                d["reviewed_at"] = r["reviewed_at"]
+                d["provenance_ehr_uuid"] = r["provenance_ehr_uuid"]
+                d["review_notes"] = self.key_manager.decrypt_field(hospital_id, r["review_notes"] or "", "report.notes") if r["review_notes"] else ""
+                raw_sf = r["structured_features_json"]
+                if raw_sf:
+                    try:
+                        d["structured_features"] = json.loads(
+                            self.key_manager.decrypt_field(hospital_id, raw_sf, "report.features")
+                        )
+                    except Exception:
+                        d["structured_features"] = None
+                else:
+                    d["structured_features"] = None
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    @staticmethod
+    def validate_cardio_features(features: Dict[str, Any]) -> Dict[str, Any]:
+        """Strict canonical 13-feature cardiovascular schema validation (never manufactures defaults)."""
+        specs = {
+            "age": (1.0, 120.0, False),
+            "sex": (0.0, 1.0, True),
+            "cp": (0.0, 4.0, True),
+            "trestbps": (50.0, 300.0, False),
+            "chol": (50.0, 800.0, False),
+            "fbs": (0.0, 1.0, True),
+            "restecg": (0.0, 2.0, True),
+            "thalach": (40.0, 260.0, False),
+            "exang": (0.0, 1.0, True),
+            "oldpeak": (0.0, 12.0, False),
+            "slope": (0.0, 3.0, True),
+            "ca": (0.0, 4.0, True),
+            "thal": (0.0, 7.0, True),
+        }
+        cleaned: Dict[str, float] = {}
+        missing: List[str] = []
+        errors: List[str] = []
+        for k, (lo, hi, is_int) in specs.items():
+            val = features.get(k)
+            if val is None or str(val).strip() == "":
+                missing.append(k)
+                continue
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                errors.append(f"{k}: invalid numeric value")
+                continue
+            if num < lo or num > hi:
+                errors.append(f"{k}: value {num} outside valid clinical range [{lo}, {hi}]")
+                continue
+            cleaned[k] = float(int(round(num))) if is_int else round(num, 3)
+        return {
+            "valid": len(missing) == 0 and len(errors) == 0,
+            "complete": len(missing) == 0,
+            "cleaned": cleaned,
+            "missing_fields": missing,
+            "errors": errors,
+        }
+
+    def review_patient_report(
+        self, hospital_id: str, report_uuid: str,
+        doctor_id: str, doctor_name: str,
+        structured_features: Optional[Dict[str, Any]] = None,
+        confirmed_target: Optional[int] = None,
+        review_notes: str = "",
+        mark_under_review: bool = False,
+        provenance_ehr_uuid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Phase 17E: Doctor reviews an encrypted report, saves validated features & confirmed outcome."""
+        self.ensure_hospital_db(hospital_id)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            row = conn.execute("SELECT * FROM patient_reports WHERE report_uuid = ?;", (report_uuid,)).fetchone()
+            if not row:
+                raise ValueError(f"Report '{report_uuid}' not found in hospital {hospital_id}.")
+            pid = int(row["patient_id"])
+            if mark_under_review and not structured_features and confirmed_target is None:
+                conn.execute(
+                    "UPDATE patient_reports SET review_status = 'UNDER_REVIEW', reviewed_by_doctor_id = ?, reviewed_by_name = ?, reviewed_at = ? WHERE report_uuid = ?;",
+                    (str(doctor_id), str(doctor_name), now, report_uuid),
+                )
+                conn.commit()
+                return {"report_uuid": report_uuid, "review_status": "UNDER_REVIEW", "eligibility_status": row["eligibility_status"] or "LABEL_PENDING"}
+
+            feat_check = self.validate_cardio_features(structured_features or {})
+            if feat_check["errors"]:
+                raise ValueError("Invalid clinical feature values: " + "; ".join(feat_check["errors"]))
+            if confirmed_target is not None and int(confirmed_target) not in (0, 1):
+                raise ValueError("confirmed_target must be strictly 0, 1, or None (never AI prediction).")
+
+            c_row = conn.execute(
+                "SELECT research_consent, consent_version FROM patient_consents WHERE patient_id = ?;", (pid,)
+            ).fetchone()
+            has_consent = bool(c_row and int(c_row["research_consent"]) == 1)
+            c_ver = str(c_row["consent_version"]) if c_row else "0.0"
+
+            if not feat_check["complete"] or confirmed_target is None:
+                elig = "LABEL_PENDING"
+            elif not has_consent:
+                elig = "EXCLUDED"
             else:
-                rows = conn.execute("SELECT * FROM patient_reports ORDER BY created_at DESC;").fetchall()
-            return [
-                {
-                    **{k: r[k] for k in ("report_uuid", "patient_id", "hospital_id", "original_filename", "content_type", "size_bytes", "file_hash", "blockchain_tx_hash", "report_type", "notes", "created_at")},
-                    "encrypted_at_rest": str(r["stored_filename"]).endswith(".enc"),
-                }
-                for r in rows
-            ]
+                elig = "ELIGIBLE"
+
+            enc_sf = self.key_manager.encrypt_field(hospital_id, json.dumps(feat_check["cleaned"]), "report.features")
+            enc_notes = self.key_manager.encrypt_field(hospital_id, str(review_notes or "")[:500], "report.notes")
+            conn.execute("""
+                UPDATE patient_reports
+                SET review_status = 'REVIEWED', eligibility_status = ?, structured_features_json = ?,
+                    confirmed_target = ?, reviewed_by_doctor_id = ?, reviewed_by_name = ?,
+                    review_notes = ?, reviewed_at = ?, consent_version_at_review = ?, provenance_ehr_uuid = ?
+                WHERE report_uuid = ?;
+            """, (
+                elig, enc_sf, None if confirmed_target is None else int(confirmed_target),
+                str(doctor_id), str(doctor_name), enc_notes, now, c_ver, provenance_ehr_uuid, report_uuid,
+            ))
+            conn.commit()
+            return {
+                "report_uuid": report_uuid,
+                "patient_id": pid,
+                "review_status": "REVIEWED",
+                "eligibility_status": elig,
+                "missing_fields": feat_check["missing_fields"],
+                "confirmed_target": None if confirmed_target is None else int(confirmed_target),
+                "has_research_consent": has_consent,
+                "consent_version": c_ver,
+                "reviewed_at": now,
+            }
         finally:
             conn.close()
 
@@ -701,9 +883,42 @@ class HospitalDatabaseManager:
                         X.append(vec)
                         y.append(int(metrics["target"]))
                         ehr_labeled_count += 1
+            # Phase 17E: Include reviewed, complete, confirmed-outcome, consented patient reports (deduped!)
+            report_labeled_count = 0
+            seen_report_uuids = set()
+            for row in conn.execute(
+                "SELECT report_uuid, patient_id, structured_features_json, confirmed_target "
+                "FROM patient_reports WHERE review_status = 'REVIEWED' AND confirmed_target IN (0, 1);"
+            ):
+                if row["report_uuid"] in seen_report_uuids:
+                    continue
+                c_row = conn.execute(
+                    "SELECT research_consent FROM patient_consents WHERE patient_id = ?;",
+                    (int(row["patient_id"]),),
+                ).fetchone()
+                if not c_row or int(c_row["research_consent"]) != 1:
+                    continue
+                raw_sf = row["structured_features_json"]
+                if not raw_sf:
+                    continue
+                try:
+                    sf = json.loads(self.key_manager.decrypt_field(hospital_id, raw_sf, "report.features"))
+                except Exception:
+                    continue
+                vec = encode_clinical_record(sf)
+                if vec is not None:
+                    seen_report_uuids.add(row["report_uuid"])
+                    X.append(vec)
+                    y.append(int(row["confirmed_target"]))
+                    report_labeled_count += 1
         finally:
             conn.close()
-        return X, y, {"cohort_samples": cohort_count, "labeled_ehr_samples": ehr_labeled_count, "total": len(y)}
+        return X, y, {
+            "cohort_samples": cohort_count,
+            "labeled_ehr_samples": ehr_labeled_count,
+            "labeled_report_samples": report_labeled_count,
+            "total": len(y),
+        }
 
     def tamper_ehr(self, hospital_id: str, record_uuid: str, altered_diagnosis: str = "ALTERED: Unauthorized Tampering Detected") -> bool:
         """Demo helper: mutates diagnosis in SQLite WITHOUT updating blockchain hash."""
@@ -929,17 +1144,34 @@ class HospitalDatabaseManager:
 
     def save_adopted_global_model(self, hospital_id: str, round_number: int, global_model_hash: str,
                                   model_payload: Dict[str, Any], blockchain_tx_hash: Optional[str] = None,
-                                  blockchain_block: Optional[int] = None, verified_hash_match: bool = True) -> None:
-        """Persists the redistributed global model inside THIS hospital's local database."""
+                                  blockchain_block: Optional[int] = None, verified_hash_match: bool = True,
+                                  decision_status: Optional[str] = None, decision_reason: str = "",
+                                  policy: Optional[Dict[str, Any]] = None, decided_by: str = "hospital-policy",
+                                  set_active: Optional[bool] = None) -> int:
+        """Persists a candidate evaluation or adopted global model inside THIS hospital's local database."""
         self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        status = decision_status or model_payload.get("decision") or ("ACCEPTED" if verified_hash_match else "REJECTED")
+        activate = (status == "ACCEPTED" and bool(verified_hash_match)) if set_active is None else bool(set_active)
         conn = self._connect(hospital_id)
         try:
-            conn.execute(
-                "INSERT INTO adopted_global_models (round_number, global_model_hash, blockchain_tx_hash, blockchain_block, verified_hash_match, model_json, adopted_at) VALUES (?, ?, ?, ?, ?, ?, ?);",
-                (int(round_number), str(global_model_hash), blockchain_tx_hash, blockchain_block, 1 if verified_hash_match else 0, json.dumps(model_payload), now),
+            if activate:
+                conn.execute("UPDATE adopted_global_models SET is_active = 0 WHERE is_active = 1;")
+            cur = conn.execute(
+                "INSERT INTO adopted_global_models ("
+                "round_number, global_model_hash, blockchain_tx_hash, blockchain_block, "
+                "verified_hash_match, model_json, adopted_at, decision_status, decision_reason, "
+                "policy_json, is_active, decided_by"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    int(round_number), str(global_model_hash), blockchain_tx_hash, blockchain_block,
+                    1 if verified_hash_match else 0, json.dumps(model_payload), now,
+                    status, str(decision_reason or model_payload.get("reason") or ""),
+                    json.dumps(policy or {}), 1 if activate else 0, str(decided_by),
+                ),
             )
             conn.commit()
+            return int(cur.lastrowid)
         finally:
             conn.close()
 
@@ -948,21 +1180,106 @@ class HospitalDatabaseManager:
         conn = self._connect(hospital_id)
         try:
             row = conn.execute(
-                "SELECT round_number, global_model_hash, blockchain_tx_hash, blockchain_block, verified_hash_match, adopted_at, model_json FROM adopted_global_models WHERE verified_hash_match = 1 ORDER BY id DESC LIMIT 1;"
+                "SELECT id, round_number, global_model_hash, blockchain_tx_hash, blockchain_block, "
+                "verified_hash_match, adopted_at, model_json, decision_status, decision_reason, is_active "
+                "FROM adopted_global_models WHERE verified_hash_match = 1 AND is_active = 1 ORDER BY id DESC LIMIT 1;"
             ).fetchone()
+            if not row:
+                row = conn.execute(
+                    "SELECT id, round_number, global_model_hash, blockchain_tx_hash, blockchain_block, "
+                    "verified_hash_match, adopted_at, model_json, decision_status, decision_reason, is_active "
+                    "FROM adopted_global_models WHERE verified_hash_match = 1 AND COALESCE(decision_status, 'ACCEPTED') = 'ACCEPTED' ORDER BY id DESC LIMIT 1;"
+                ).fetchone()
             if not row:
                 return None
             return {
+                "id": row["id"],
                 "round_number": row["round_number"],
                 "global_model_hash": row["global_model_hash"],
                 "blockchain_tx_hash": row["blockchain_tx_hash"],
                 "blockchain_block": row["blockchain_block"],
                 "verified_hash_match": bool(row["verified_hash_match"]),
+                "decision_status": row["decision_status"] or "ACCEPTED",
+                "decision_reason": row["decision_reason"] or "",
+                "is_active": bool(row["is_active"]),
                 "adopted_at": row["adopted_at"],
                 "model": json.loads(row["model_json"]),
             }
         finally:
             conn.close()
+
+    def list_hospital_models(self, hospital_id: str) -> List[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            rows = conn.execute(
+                "SELECT id, round_number, global_model_hash, blockchain_tx_hash, blockchain_block, "
+                "verified_hash_match, adopted_at, decision_status, decision_reason, is_active, decided_by, model_json "
+                "FROM adopted_global_models ORDER BY id DESC;"
+            ).fetchall()
+            out = []
+            for r in rows:
+                payload = json.loads(r["model_json"] or "{}")
+                out.append({
+                    "id": r["id"],
+                    "round_number": r["round_number"],
+                    "global_model_hash": r["global_model_hash"],
+                    "blockchain_tx_hash": r["blockchain_tx_hash"],
+                    "blockchain_block": r["blockchain_block"],
+                    "verified_hash_match": bool(r["verified_hash_match"]),
+                    "decision_status": r["decision_status"] or ("ACCEPTED" if r["verified_hash_match"] else "REJECTED"),
+                    "decision_reason": r["decision_reason"] or payload.get("reason", ""),
+                    "is_active": bool(r["is_active"]),
+                    "decided_by": r["decided_by"] or "hospital-policy",
+                    "local_eval_metrics": payload.get("local_eval_metrics"),
+                    "adopted_at": r["adopted_at"],
+                })
+            return out
+        finally:
+            conn.close()
+
+    def select_active_hospital_model(self, hospital_id: str, model_id: int, actor_id: str, reason: str = "Authorized rollback") -> Dict[str, Any]:
+        """Switches THIS hospital's active model to a previously verified ACCEPTED version (rollback)."""
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            row = conn.execute("SELECT * FROM adopted_global_models WHERE id = ?;", (int(model_id),)).fetchone()
+            if not row:
+                raise ValueError(f"Model record #{model_id} not found for {hospital_id}.")
+            if int(row["verified_hash_match"]) != 1 or (row["decision_status"] or "ACCEPTED") not in ("ACCEPTED", "ROLLED_BACK"):
+                raise PermissionError(f"Cannot activate unverified or rejected model #{model_id} (status={row['decision_status']}).")
+            conn.execute("UPDATE adopted_global_models SET is_active = 0 WHERE is_active = 1;")
+            conn.execute(
+                "UPDATE adopted_global_models SET is_active = 1, decision_reason = ?, decided_by = ? WHERE id = ?;",
+                (f"{reason} (activated by {actor_id})", str(actor_id), int(model_id)),
+            )
+            conn.commit()
+            return self.get_latest_adopted_global_model(hospital_id)
+        finally:
+            conn.close()
+
+    def predict_with_hospital_model(self, hospital_id: str, features: Dict[str, Any]) -> Dict[str, Any]:
+        """Runs inference using strictly THIS hospital's currently active verified model."""
+        import numpy as _np
+        active = self.get_latest_adopted_global_model(hospital_id)
+        if not active or not active.get("model", {}).get("coefficients"):
+            raise LookupError(f"No verified active global model adopted yet for hospital '{hospital_id}'.")
+        vec = encode_clinical_record(features)
+        if vec is None:
+            raise ValueError("Invalid or incomplete cardiovascular feature payload.")
+        coeffs = _np.asarray(active["model"]["coefficients"], dtype=_np.float64)
+        intercept = float(active["model"].get("intercept", 0.0))
+        logit = float(_np.dot(_np.asarray(vec, dtype=_np.float64), coeffs) + intercept)
+        prob = float(1.0 / (1.0 + _np.exp(-max(-30.0, min(30.0, logit)))))
+        return {
+            "hospital_id": hospital_id,
+            "model_id": active["id"],
+            "model_round": active["round_number"],
+            "model_hash": active["global_model_hash"],
+            "risk_probability": round(prob, 4),
+            "risk_percent": round(prob * 100.0, 2),
+            "risk_tier": "HIGH" if prob >= 0.7 else ("MODERATE" if prob >= 0.4 else "LOW"),
+        }
 
     # ==========================================
     # PATIENT CONSENT & BREAK-GLASS EMERGENCY ACCESS

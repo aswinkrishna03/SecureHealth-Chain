@@ -78,6 +78,7 @@ def main():
     parser.add_argument("--run-id", default="")
     parser.add_argument("--hospitals", default="", help="Optional comma-separated subset of ACTIVE verified hospital IDs.")
     parser.add_argument("--registry-db", default="", help="Optional override path to identity_registry.db.")
+    parser.add_argument("--approval-timeout", type=float, default=180.0, help="Seconds each client waits for independent CMO approval.")
     args = parser.parse_args()
 
     reg = IdentityTrustRegistry(db_path=args.registry_db) if args.registry_db else default_identity_registry
@@ -118,6 +119,7 @@ def main():
                 "--server", args.address,
                 "--epsilon", str(args.epsilon),
                 "--rounds", str(args.rounds),
+                "--approval-timeout", str(args.approval_timeout),
             ]
             if args.registry_db:
                 cmd.extend(["--registry-db", args.registry_db])

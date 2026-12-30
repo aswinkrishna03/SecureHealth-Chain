@@ -368,6 +368,7 @@ def main():
     parser.add_argument("--doctor-id", default="")
     parser.add_argument("--client-cert", default="")
     parser.add_argument("--client-key", default="")
+    parser.add_argument("--approval-timeout", type=float, default=180.0, help="Seconds to wait for independent human CMO approval.")
     args = parser.parse_args()
 
     tls = ensure_fl_tls_certs()
@@ -394,6 +395,7 @@ def main():
         doctor_id=args.doctor_id or None,
         client_cert_path=cert_path,
     )
+    client.approval_timeout_seconds = float(args.approval_timeout)
     start_mtls_flower_client(
         server_address=args.server,
         client=client.to_client(),

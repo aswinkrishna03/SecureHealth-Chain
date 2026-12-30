@@ -78,7 +78,11 @@
                         const growthBadge = document.getElementById('banner-growth-badge');
                         const accVal = document.getElementById('banner-acc-val');
                         if (roundBadge) roundBadge.textContent = `Round #${data.available_global_model?.round || 1}`;
-                        if (growthBadge) growthBadge.textContent = `📈 +${data.growth_boost}% Accuracy Boost`;
+                        if (growthBadge) {
+                            growthBadge.textContent = (data.growth_boost != null && !Number.isNaN(Number(data.growth_boost)))
+                                ? `📈 +${data.growth_boost}% Accuracy Boost`
+                                : 'New Verified Global Model';
+                        }
                         if (accVal) accVal.textContent = `${data.available_global_model?.accuracy || 88.5}%`;
                     } else {
                         banner.classList.add('hidden');
@@ -803,6 +807,30 @@
                 <div id="hospital-dataset-stats" class="text-xs text-slate-400"></div>
             </div>
 
+            <!-- Phase 17E: Doctor Patient Report Review Queue -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
+                <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
+                    <div>
+                        <h3 class="text-sm font-semibold text-white">Uploaded Patient Reports Review Queue</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Review encrypted uploads, record validated clinical features and confirmed outcome before consented FL training inclusion.</p>
+                    </div>
+                    <button onclick="loadDoctorPendingReports()" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
+                </div>
+                <div id="doctor-pending-reports-list" class="space-y-2 text-xs text-slate-300"></div>
+            </div>
+
+            <!-- Phase 17H: Hospital Active Model Versions & Rollback -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
+                <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
+                    <div>
+                        <h3 class="text-sm font-semibold text-white">Hospital Model Adoption &amp; Rollback</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Independently view, evaluate, and switch active verified global model versions for this hospital.</p>
+                    </div>
+                    <button onclick="loadHospitalModelHistory()" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
+                </div>
+                <div id="hospital-model-history-list" class="space-y-2 text-xs text-slate-300"></div>
+            </div>
+
             <!-- Head Doctor (CMO) Review Queue (visible only to Head Doctors) -->
             <div id="cmo-review-queue-card" class="hidden bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
                 <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
@@ -1016,7 +1044,7 @@
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
                     <span class="text-xs text-slate-400 block">Participating Silos</span>
-                    <span class="text-2xl font-black text-purple-400">4 Hospitals</span>
+                    <span id="fl-hospital-count" class="text-2xl font-black text-purple-400">Dynamic N</span>
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
                     <span class="text-xs text-slate-400 block">Privacy & Security</span>
@@ -1844,7 +1872,7 @@
 
             if (tabId === 'tab-predict') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor') checkDoctorModelUpdateNotification();
-            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); }
+            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); loadDoctorPendingReports(); loadHospitalModelHistory(); }
             if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); fetchBlockchainStatus(); }
@@ -2793,24 +2821,40 @@
         async function triggerFLRound() {
             const btn = document.getElementById('btn-trigger-fl');
             btn.disabled = true;
-            btn.innerText = "Running mTLS + CKKS Flower Round...";
-            appendFLLog('[*] Legacy simulation disabled. Launching real mTLS + CKKS + ECDSA Flower network...', 'text-amber-400 font-bold mt-2');
+            btn.innerText = "Starting Async Flower Job...";
+            appendFLLog('[*] Launching real async mTLS + CKKS + ECDSA Flower job (ALLOW_DEV_CMO_AUTOSIGN=0)...', 'text-amber-400 font-bold mt-2');
             try {
                 const res = await apiFetch(`${API_BASE}/api/fl/run-flower-network`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ rounds: 1, epsilon: 1.0 })
+                    body: JSON.stringify({ rounds: 1, epsilon: 1.0, approval_timeout: 240 })
                 });
-                let data;
-                try { data = await res.json(); }
-                catch { throw new Error(`Server returned an unreadable response (HTTP ${res.status})`); }
+                const data = await res.json();
                 if (!res.ok || !data.success) {
-                    throw new Error(data.message || `Flower round failed (HTTP ${res.status})`);
+                    throw new Error(data.message || `Flower job rejected (HTTP ${res.status})`);
                 }
-                const gm = data.global_model || {};
-                appendFLLog(`   -> ${escTxt(data.message || 'Flower round completed.')}`, 'text-emerald-400 font-bold');
-                appendFLLog(`   -> Global hash: ${escTxt(gm.global_hash || gm.global_model_hash || 'n/a')}`, 'text-blue-300 break-all');
-                if (gm.tx_hash) appendFLLog(`   -> Blockchain Tx: ${escTxt(gm.tx_hash)}`, 'text-slate-400 break-all');
+                const runId = data.run_id;
+                appendFLLog(`   -> Job created: ${escTxt(runId)} (${escTxt(data.message || '')})`, 'text-blue-300');
+                let lastStage = '';
+                for (let i = 0; i < 150; i++) {
+                    await new Promise(r => setTimeout(r, 2000));
+                    const jr = await apiFetch(`${API_BASE}/api/fl/jobs/${encodeURIComponent(runId)}`);
+                    const jd = await jr.json();
+                    const job = jd.job;
+                    if (!job) break;
+                    if (job.stage !== lastStage) {
+                        lastStage = job.stage;
+                        appendFLLog(`   -> [${escTxt(runId)}] Stage: ${escTxt(job.stage)} (pending CMO approvals: ${escTxt(job.pending_approval_count ?? 0)})`, job.stage === 'COMPLETED' ? 'text-emerald-400 font-bold' : (job.stage === 'FAILED' || job.stage === 'CANCELLED' ? 'text-rose-400 font-bold' : 'text-slate-300'));
+                    }
+                    if (job.stage === 'COMPLETED') {
+                        appendFLLog(`   -> Global hash: ${escTxt(job.global_model_hash || 'n/a')} | Block #${escTxt(job.blockchain_block || 'n/a')}`, 'text-emerald-400 break-all');
+                        if (job.blockchain_tx_hash) appendFLLog(`   -> Tx: ${escTxt(job.blockchain_tx_hash)}`, 'text-slate-400 break-all');
+                        break;
+                    }
+                    if (job.stage === 'FAILED' || job.stage === 'CANCELLED') {
+                        throw new Error(job.error_message || `Job ended in ${job.stage}`);
+                    }
+                }
             } catch (err) {
                 appendFLLog(`[Error] ${err.message}`, 'text-rose-400');
             } finally {
@@ -3331,31 +3375,81 @@
         }
 
         async function decideLifecycleUpdate(updateId, ciphertextHash, decision) {
-            const signerAddress = (document.getElementById('cmo-signer-addr')?.value || '').trim();
-            const signatureHex = (document.getElementById('cmo-sig-hex')?.value || '').trim();
-            const extendedSignatureHex = (document.getElementById('cmo-ext-sig-hex')?.value || '').trim();
-            const reason = decision === 'REJECT' ? (prompt('Rejection reason (required for audit log):') || '') : 'Approved after independent CMO review';
+            const reason = decision === 'REJECT' ? (prompt('Rejection reason (required for audit log):') || '') : '';
             if (decision === 'REJECT' && !reason.trim()) return;
-            if (decision === 'APPROVE' && (!signerAddress || !signatureHex)) {
-                alert('Independent CMO ECDSA signing is required: enter your CMO signer address and detached ECDSA signature hex produced by your hospital signing key.');
-                return;
-            }
             try {
-                const res = await apiFetch(`${API_BASE}/api/lifecycle/cmo-decision`, {
+                const res = await apiFetch(`${API_BASE}/api/lifecycle/cmo-sign-and-decide`, {
                     method: 'POST',
-                    body: JSON.stringify({
-                        update_id: updateId,
-                        decision,
-                        signer_address: signerAddress,
-                        bound_ciphertext_hash: ciphertextHash,
-                        signature_hex: signatureHex,
-                        extended_signature_hex: extendedSignatureHex,
-                        reason
-                    })
+                    body: JSON.stringify({ update_id: updateId, decision, reason })
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Lifecycle CMO decision failed');
                 fetchCmoPendingUpdates();
+            } catch (e) { alert(e.message); }
+        }
+
+        async function loadDoctorPendingReports() {
+            const el = document.getElementById('doctor-pending-reports-list');
+            if (!el) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/doctor/pending-reports`);
+                const data = await res.json();
+                const rows = data.reports || [];
+                el.innerHTML = rows.length ? rows.map(r => `
+                    <div class="p-3 rounded-lg bg-[#0B1120] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="font-medium text-white">${escTxt(r.original_filename)} <span class="text-slate-500 font-mono text-[10px]">${escTxt(r.report_uuid)}</span></div>
+                            <div class="text-[11px] text-slate-400">Patient #${escTxt(r.patient_id)} · Review: <strong class="text-blue-300">${escTxt(r.review_status)}</strong> · Training: <strong class="text-emerald-400">${escTxt(r.eligibility_status)}</strong></div>
+                        </div>
+                        <button onclick="markReportUnderReview('${escTxt(r.report_uuid)}')" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] shrink-0">Start Review</button>
+                    </div>
+                `).join('') : '<p class="text-slate-500">No uploaded patient reports queued for review.</p>';
+            } catch (e) { el.innerHTML = `<p class="text-rose-400">${escTxt(e.message)}</p>`; }
+        }
+
+        async function markReportUnderReview(reportUuid) {
+            try {
+                const res = await apiFetch(`${API_BASE}/api/doctor/review-report`, {
+                    method: 'POST',
+                    body: JSON.stringify({ report_uuid: reportUuid, mark_under_review: true })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Review update failed');
+                loadDoctorPendingReports();
+            } catch (e) { alert(e.message); }
+        }
+
+        async function loadHospitalModelHistory() {
+            const el = document.getElementById('hospital-model-history-list');
+            if (!el) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospital/models`);
+                const data = await res.json();
+                const rows = data.models || [];
+                el.innerHTML = rows.length ? rows.map(m => `
+                    <div class="p-3 rounded-lg bg-[#0B1120] border ${m.is_active ? 'border-emerald-700' : 'border-slate-800'} flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="text-white font-mono text-[11px]">R#${escTxt(m.round_number)} · ${escTxt(m.decision_status)} ${m.is_active ? '<span class="ml-1 px-1.5 py-0.5 bg-emerald-950 text-emerald-300 border border-emerald-700 rounded text-[10px]">ACTIVE</span>' : ''}</div>
+                            <div class="text-[10px] font-mono text-slate-500 truncate">${escTxt(m.global_model_hash)}</div>
+                            <div class="text-[11px] text-slate-400">${escTxt(m.decision_reason || '')}</div>
+                        </div>
+                        ${(!m.is_active && m.verified_hash_match && m.decision_status === 'ACCEPTED') ? `<button onclick="rollbackHospitalModel(${Number(m.id)})" class="px-2.5 py-1 bg-amber-900 hover:bg-amber-800 text-amber-100 rounded text-[11px] shrink-0">Activate / Rollback</button>` : ''}
+                    </div>
+                `).join('') : '<p class="text-slate-500">No global model versions evaluated at this hospital yet.</p>';
+            } catch (e) { el.innerHTML = `<p class="text-rose-400">${escTxt(e.message)}</p>`; }
+        }
+
+        async function rollbackHospitalModel(modelId) {
+            const reason = prompt('Reason for switching/rolling back active hospital model:');
+            if (!reason || !reason.trim()) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospital/select-model`, {
+                    method: 'POST',
+                    body: JSON.stringify({ model_id: modelId, reason })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Model switch failed');
+                loadHospitalModelHistory();
             } catch (e) { alert(e.message); }
         }
 
@@ -3376,11 +3470,6 @@
                     lcList.innerHTML = lcRows.length ? `
                         <div class="p-2.5 rounded-lg bg-[#0B1120] border border-slate-800 space-y-2 mb-2">
                             <div class="text-[11px] font-semibold text-blue-300 uppercase tracking-wide">Cryptographic Lifecycle Approvals (${lcRows.length})</div>
-                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                <input id="cmo-signer-addr" type="text" placeholder="CMO signer address (0x...)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
-                                <input id="cmo-sig-hex" type="text" placeholder="ECDSA sig hex (65 bytes)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
-                                <input id="cmo-ext-sig-hex" type="text" placeholder="Extended sig hex (optional)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono">
-                            </div>
                             ${lcRows.map(u => `
                                 <div class="p-2.5 rounded border border-slate-700 bg-slate-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                                     <div class="min-w-0">
@@ -3389,7 +3478,7 @@
                                         <div class="font-mono text-[10px] text-slate-500 truncate">${escTxt(u.ciphertext_hash)}</div>
                                     </div>
                                     <div class="flex gap-2 shrink-0">
-                                        <button onclick="decideLifecycleUpdate('${escTxt(u.update_id)}', '${escTxt(u.ciphertext_hash)}', 'APPROVE')" class="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded text-[11px] font-medium">Sign &amp; Approve</button>
+                                        <button onclick="decideLifecycleUpdate('${escTxt(u.update_id)}', '${escTxt(u.ciphertext_hash)}', 'APPROVE')" class="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded text-[11px] font-medium">Approve &amp; Sign</button>
                                         <button onclick="decideLifecycleUpdate('${escTxt(u.update_id)}', '${escTxt(u.ciphertext_hash)}', 'REJECT')" class="px-2.5 py-1 bg-rose-900 hover:bg-rose-800 text-rose-100 rounded text-[11px] font-medium">Reject</button>
                                     </div>
                                 </div>

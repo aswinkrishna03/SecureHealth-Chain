@@ -1,10 +1,12 @@
 {
   "contractName": "SecureHealthRegistry",
   "contractAddress": "0xe78A0F7E598Cc8b0Bb87894B0F60dD2a88d6a8Ab",
-  "transactionHash": "87655c4a8618498a9f26ac21645f16b86d2349b3b3f525a84325ed57b4a5d430",
-  "blockNumber": 1,
   "deployer": "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1",
+  "chainId": 1337,
   "rpcUrl": "http://127.0.0.1:7545",
+  "persistentDb": "backend/data/ganache_chain",
+  "version": "phase17-27fn",
+  "deployedAt": "2026-12-30T20:02:40.561528+00:00",
   "abi": [
     {
       "inputs": [],
@@ -120,6 +122,55 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "string",
+          "name": "fromPublicationId",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "toPublicationId",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "fromHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "toHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "recordedBy",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "timestamp",
+          "type": "uint256"
+        }
+      ],
+      "name": "GlobalModelRolledBack",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "string",
           "name": "hospitalId",
@@ -145,6 +196,49 @@
         }
       ],
       "name": "HospitalRegistered",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "string",
+          "name": "publicationId",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "runId",
+          "type": "string"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "roundNumber",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "globalModelHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "parentModelHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "timestamp",
+          "type": "uint256"
+        }
+      ],
+      "name": "ImmutableGlobalModelPublished",
       "type": "event"
     },
     {
@@ -193,6 +287,64 @@
     {
       "inputs": [
         {
+          "internalType": "uint256",
+          "name": "_round",
+          "type": "uint256"
+        },
+        {
+          "internalType": "string",
+          "name": "_hospitalId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_doctorId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_headDoctorId",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_modelHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeApprovalDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_doctorId",
+          "type": "string"
+        }
+      ],
+      "name": "getDoctorSignerAddress",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "_recordUUID",
           "type": "string"
@@ -220,8 +372,103 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "_round",
+          "type": "uint256"
+        }
+      ],
+      "name": "getGlobalModelHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_hospitalId",
+          "type": "string"
+        }
+      ],
+      "name": "getHospitalNodeAddress",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_publicationId",
+          "type": "string"
+        }
+      ],
+      "name": "getModelPublication",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "finalized",
+          "type": "bool"
+        },
+        {
+          "internalType": "string",
+          "name": "runId",
+          "type": "string"
+        },
+        {
+          "internalType": "uint256",
+          "name": "roundNumber",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "globalModelHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "parentModelHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "timestamp",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "getRegisteredHospitalsCount",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "getRollbackEventsCount",
       "outputs": [
         {
           "internalType": "uint256",
@@ -369,6 +616,74 @@
       "inputs": [
         {
           "internalType": "string",
+          "name": "_publicationId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_runId",
+          "type": "string"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_round",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_globalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_parentModelHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "publishGlobalModelImmutable",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_fromPublicationId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_toPublicationId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_reason",
+          "type": "string"
+        }
+      ],
+      "name": "recordModelRollback",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
           "name": "_doctorId",
           "type": "string"
         },
@@ -404,6 +719,60 @@
         }
       ],
       "name": "registerDoctor",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_doctorId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_hospitalId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_doctorName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_specialty",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_licenseNumber",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_doctorHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "_isHeadDoctor",
+          "type": "bool"
+        },
+        {
+          "internalType": "address",
+          "name": "_signerAddress",
+          "type": "address"
+        }
+      ],
+      "name": "registerDoctorWithSigner",
       "outputs": [
         {
           "internalType": "bool",
@@ -480,12 +849,65 @@
     {
       "inputs": [
         {
+          "internalType": "string",
+          "name": "_hospitalId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_hospitalName",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_hospitalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "_nodeAddress",
+          "type": "address"
+        }
+      ],
+      "name": "registerHospitalWithNode",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "",
           "type": "uint256"
         }
       ],
       "name": "registeredHospitalIds",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "name": "roundPublicationId",
       "outputs": [
         {
           "internalType": "string",
@@ -538,6 +960,89 @@
         }
       ],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "_round",
+          "type": "uint256"
+        },
+        {
+          "internalType": "string",
+          "name": "_hospitalId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_doctorId",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_headDoctorId",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_modelHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "_cmoSignature",
+          "type": "bytes"
+        }
+      ],
+      "name": "submitVerifiedModelUpdateSigned",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "_ethSignedMessageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "_v",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_r",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "_s",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "_expectedSigner",
+          "type": "address"
+        }
+      ],
+      "name": "verifyCMOECDSASignature",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "pure",
       "type": "function"
     },
     {
@@ -632,6 +1137,643 @@
       ],
       "stateMutability": "view",
       "type": "function"
+    }
+  ],
+  "historicalContracts": [
+    {
+      "contractAddress": "0xe78A0F7E598Cc8b0Bb87894B0F60dD2a88d6a8Ab",
+      "version": "legacy-14fn",
+      "abi": [
+        {
+          "inputs": [],
+          "stateMutability": "nonpayable",
+          "type": "constructor"
+        },
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "string",
+              "name": "doctorId",
+              "type": "string"
+            },
+            {
+              "indexed": true,
+              "internalType": "string",
+              "name": "hospitalId",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "string",
+              "name": "doctorName",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "string",
+              "name": "specialty",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "bytes32",
+              "name": "doctorHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": false,
+              "internalType": "bool",
+              "name": "isHeadDoctor",
+              "type": "bool"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "name": "DoctorRegistered",
+          "type": "event"
+        },
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "string",
+              "name": "recordUUID",
+              "type": "string"
+            },
+            {
+              "indexed": true,
+              "internalType": "bytes32",
+              "name": "recordHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": true,
+              "internalType": "address",
+              "name": "recordedBy",
+              "type": "address"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "name": "EHRRegistered",
+          "type": "event"
+        },
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "uint256",
+              "name": "roundNumber",
+              "type": "uint256"
+            },
+            {
+              "indexed": false,
+              "internalType": "bytes32",
+              "name": "globalModelHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "name": "GlobalModelPublished",
+          "type": "event"
+        },
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "string",
+              "name": "hospitalId",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "string",
+              "name": "hospitalName",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "bytes32",
+              "name": "hospitalHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "name": "HospitalRegistered",
+          "type": "event"
+        },
+        {
+          "anonymous": false,
+          "inputs": [
+            {
+              "indexed": true,
+              "internalType": "uint256",
+              "name": "roundNumber",
+              "type": "uint256"
+            },
+            {
+              "indexed": true,
+              "internalType": "string",
+              "name": "hospitalId",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "string",
+              "name": "doctorId",
+              "type": "string"
+            },
+            {
+              "indexed": false,
+              "internalType": "bytes32",
+              "name": "modelHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": false,
+              "internalType": "bytes32",
+              "name": "headDoctorSigHash",
+              "type": "bytes32"
+            },
+            {
+              "indexed": false,
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "name": "ModelUpdateSubmitted",
+          "type": "event"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_recordUUID",
+              "type": "string"
+            }
+          ],
+          "name": "getEHR",
+          "outputs": [
+            {
+              "internalType": "bytes32",
+              "name": "recordHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "recordedBy",
+              "type": "address"
+            },
+            {
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [],
+          "name": "getRegisteredHospitalsCount",
+          "outputs": [
+            {
+              "internalType": "uint256",
+              "name": "",
+              "type": "uint256"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "uint256",
+              "name": "",
+              "type": "uint256"
+            }
+          ],
+          "name": "globalModelHashes",
+          "outputs": [
+            {
+              "internalType": "bytes32",
+              "name": "",
+              "type": "bytes32"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            }
+          ],
+          "name": "isDoctorVerified",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "isVerified",
+              "type": "bool"
+            },
+            {
+              "internalType": "string",
+              "name": "doctorName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "specialty",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "licenseNumber",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "doctorHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bool",
+              "name": "isHeadDoctor",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            }
+          ],
+          "name": "isHospitalRegistered",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "isRegistered",
+              "type": "bool"
+            },
+            {
+              "internalType": "string",
+              "name": "hospitalName",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hospitalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "nodeAddress",
+              "type": "address"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [],
+          "name": "owner",
+          "outputs": [
+            {
+              "internalType": "address",
+              "name": "",
+              "type": "address"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "uint256",
+              "name": "_round",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_globalHash",
+              "type": "bytes32"
+            }
+          ],
+          "name": "publishGlobalModel",
+          "outputs": [],
+          "stateMutability": "nonpayable",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_doctorName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_specialty",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_licenseNumber",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_doctorHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bool",
+              "name": "_isHeadDoctor",
+              "type": "bool"
+            }
+          ],
+          "name": "registerDoctor",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "nonpayable",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_recordUUID",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_recordHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "_doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            }
+          ],
+          "name": "registerEHR",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "nonpayable",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_hospitalName",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_hospitalHash",
+              "type": "bytes32"
+            }
+          ],
+          "name": "registerHospital",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "nonpayable",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "uint256",
+              "name": "",
+              "type": "uint256"
+            }
+          ],
+          "name": "registeredHospitalIds",
+          "outputs": [
+            {
+              "internalType": "string",
+              "name": "",
+              "type": "string"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "uint256",
+              "name": "_round",
+              "type": "uint256"
+            },
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_headDoctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_modelHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_headDoctorSigHash",
+              "type": "bytes32"
+            }
+          ],
+          "name": "submitVerifiedModelUpdate",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "nonpayable",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_recordUUID",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_incomingHash",
+              "type": "bytes32"
+            }
+          ],
+          "name": "verifyEHR",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "isValid",
+              "type": "bool"
+            },
+            {
+              "internalType": "uint256",
+              "name": "timestamp",
+              "type": "uint256"
+            },
+            {
+              "internalType": "address",
+              "name": "recordedBy",
+              "type": "address"
+            },
+            {
+              "internalType": "string",
+              "name": "doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "hospitalId",
+              "type": "string"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        },
+        {
+          "inputs": [
+            {
+              "internalType": "string",
+              "name": "_hospitalId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_doctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "_headDoctorId",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "_modelHash",
+              "type": "bytes32"
+            }
+          ],
+          "name": "verifyHospitalAndDoctorModel",
+          "outputs": [
+            {
+              "internalType": "bool",
+              "name": "isHospitalValid",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "isDoctorValid",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "isHeadDoctorValid",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "isModelHashCommitted",
+              "type": "bool"
+            }
+          ],
+          "stateMutability": "view",
+          "type": "function"
+        }
+      ],
+      "archivedAt": "2026-12-30T20:02:38.639220+00:00",
+      "note": "Archived before Phase 17 27-function upgrade (previous ephemeral Ganache state was unavailable)."
     }
   ]
 }

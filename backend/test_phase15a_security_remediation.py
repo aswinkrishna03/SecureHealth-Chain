@@ -194,13 +194,16 @@ def run_tests():
         ok("New doctor accounts stay unverified by default with no fake licence generated")
 
         # 13 & 14. Outdated ABI detection & missing required contract functions
-        legacy_dep = json.load(open(os.path.join(_root, "blockchain", "build", "deployed_contract.json"), encoding="utf-8"))
+        dep_meta = json.load(open(os.path.join(_root, "blockchain", "build", "deployed_contract.json"), encoding="utf-8"))
         canon_abi = json.load(open(os.path.join(_root, "blockchain", "build", "SecureHealthRegistry.abi"), encoding="utf-8"))
-        legacy_chk = validate_contract_interface(legacy_dep["abi"])
+        hist_legacy = next((h["abi"] for h in (dep_meta.get("historicalContracts") or []) if h.get("version") == "legacy-14fn"), None)
+        legacy_abi = hist_legacy if hist_legacy is not None else dep_meta["abi"]
+        legacy_chk = validate_contract_interface(legacy_abi)
         canon_chk = validate_contract_interface(canon_abi)
         assert legacy_chk["compatible"] is False and "submitVerifiedModelUpdateSigned" in legacy_chk["missing_functions"]
         assert canon_chk["compatible"] is True and not canon_chk["missing_functions"]
-        ok("Outdated deployed ABI flagged incompatible; canonical SecureHealthRegistry.abi passes all required checks")
+        assert validate_contract_interface(dep_meta["abi"])["compatible"] is True
+        ok("Outdated archived legacy ABI flagged incompatible; active deployed & canonical ABIs pass all required checks")
 
         # 15. Hospital transaction signer isolation (key mismatch blocked, unlocked RPC refused)
         wrong_key_acct = Account.create()

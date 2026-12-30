@@ -67,5 +67,7 @@ backend/data/keystore/
 backend/data/governance.db*
 backend/data/identity_registry.db*
 backend/data/model_lifecycle.db*
+backend/data/fl_jobs.db*
+backend/data/ganache_chain/
 backend/data/custodian_audit.log
 fl_core/pending_artifacts/

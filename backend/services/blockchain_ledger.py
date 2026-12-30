@@ -139,6 +139,7 @@ class BlockchainLedger:
         self.contract = None
         self.contract_address: Optional[str] = None
         self.contract_abi: Optional[list] = None
+        self.historical_contracts: List[Dict[str, Any]] = []
         self.deployer_account: Optional[str] = None
         self.abi_compatible: bool = False
         self.missing_contract_functions: List[str] = []
@@ -189,6 +190,7 @@ class BlockchainLedger:
                 self.contract_address = meta.get("contractAddress")
                 manifest_abi = meta.get("abi")
                 self.deployer_account = meta.get("deployer")
+                self.historical_contracts = list(meta.get("historicalContracts") or [])
 
             # Enforce canonical ABI interface check (fail closed on outdated deployed contract!)
             iface = validate_contract_interface(manifest_abi)
@@ -222,6 +224,100 @@ class BlockchainLedger:
         if self.w3 and self.w3.is_connected() and self.contract:
             return True
         return self._init_live_web3()
+
+    def supports_immutable_publications(self) -> bool:
+        if not self.contract_abi:
+            return False
+        names = {x.get("name") for x in self.contract_abi if x.get("type") == "function"}
+        return {"publishGlobalModelImmutable", "getModelPublication", "recordModelRollback"}.issubset(names)
+
+    def get_contract_history(self) -> Dict[str, Any]:
+        return {
+            "active_contract": self.contract_address,
+            "abi_compatible": self.abi_compatible,
+            "supports_immutable_publications": self.supports_immutable_publications(),
+            "missing_functions": list(self.missing_contract_functions),
+            "historical_contracts": [
+                {"contractAddress": h.get("contractAddress"), "version": h.get("version"), "archivedAt": h.get("archivedAt")}
+                for h in self.historical_contracts
+            ],
+        }
+
+    def publish_global_fl_model_immutable(
+        self, publication_id: str, run_id: str, round_num: int,
+        global_hash: str, parent_model_hash: str = "0x" + "0" * 64,
+    ) -> Dict[str, Any]:
+        if not (self.check_live_ganache() and self.contract and self.w3 and self.supports_immutable_publications()):
+            return {"on_chain": False, "error": "Live 27-function contract unavailable for immutable publication."}
+        sender = self.deployer_account or (self.w3.eth.accounts[0] if self.w3.eth.accounts else None)
+        if not sender:
+            return {"on_chain": False, "error": "No deployer account configured for global publication."}
+        b32_global = to_bytes32(global_hash)
+        b32_parent = b"\x00" * 32 if not parent_model_hash or set(parent_model_hash.replace("0x", "")) == {"0"} else to_bytes32(parent_model_hash)
+        try:
+            tx_hash = self.contract.functions.publishGlobalModelImmutable(
+                str(publication_id), str(run_id), int(round_num), b32_global, b32_parent
+            ).transact({"from": sender, "gas": 700000})
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+            if receipt.status != 1:
+                return {"on_chain": False, "error": f"Immutable publication reverted (status={receipt.status})."}
+            tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
+            self.global_models[int(round_num)] = global_hash
+            return {
+                "on_chain": True,
+                "publication_id": publication_id,
+                "tx_hash": tx_hex,
+                "block_number": receipt.blockNumber,
+                "contract_address": self.contract_address,
+            }
+        except Exception as exc:
+            return {"on_chain": False, "error": str(exc)}
+
+    def record_model_rollback_on_chain(self, from_pub_id: str, to_pub_id: str, reason: str) -> Dict[str, Any]:
+        if not (self.check_live_ganache() and self.contract and self.w3 and self.supports_immutable_publications()):
+            return {"on_chain": False, "error": "Live 27-function contract unavailable for rollback recording."}
+        sender = self.deployer_account or (self.w3.eth.accounts[0] if self.w3.eth.accounts else None)
+        try:
+            tx_hash = self.contract.functions.recordModelRollback(
+                str(from_pub_id), str(to_pub_id), str(reason)[:240]
+            ).transact({"from": sender, "gas": 500000})
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+            if receipt.status != 1:
+                return {"on_chain": False, "error": f"Rollback event reverted (status={receipt.status})."}
+            return {
+                "on_chain": True,
+                "tx_hash": "0x" + receipt.transactionHash.hex().replace("0x", ""),
+                "block_number": receipt.blockNumber,
+            }
+        except Exception as exc:
+            return {"on_chain": False, "error": str(exc)}
+
+    def verify_ehr_with_history(self, record_uuid: str, incoming_hash: str) -> Dict[str, Any]:
+        """Checks active contract first, then preserves read-only verification against historical contracts."""
+        res = self.verify_ehr_on_chain(record_uuid, incoming_hash)
+        if res.get("exists") or not self.w3 or not self.w3.is_connected():
+            return res
+        b32 = to_bytes32(incoming_hash)
+        for hist in self.historical_contracts:
+            addr = hist.get("contractAddress")
+            abi = hist.get("abi")
+            if not addr or not abi:
+                continue
+            try:
+                hc = self.w3.eth.contract(address=Web3.to_checksum_address(addr), abi=abi)
+                is_valid, ts, rec_by, doc_id, hosp_id = hc.functions.verifyEHR(record_uuid, b32).call()
+                return {
+                    "exists": True,
+                    "is_valid": bool(is_valid),
+                    "timestamp": ts,
+                    "recorded_by": rec_by,
+                    "doctor_id": doc_id,
+                    "hospital_id": hosp_id,
+                    "verified_on_historical_contract": addr,
+                }
+            except Exception:
+                continue
+        return res
 
     def mine_pending(self) -> Block:
         prev_hash = self.chain[-1].hash if self.chain else "0x0"
