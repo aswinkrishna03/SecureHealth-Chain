@@ -1,149 +1,192 @@
 """
-End-to-End Verification Test for Multi-Hospital, Multi-Doctor,
-Head Doctor Sign-Off, and On-Chain Central Gate Verification
+End-to-End Verification Test for Priority 1 (Items 1-7):
+- Physically isolated per-hospital EHR databases
+- Multi-hospital / multi-doctor registry & strict Head Doctor (CMO) approval enforcement
+- Patient profile editing & medical report upload (with SHA-256 on-chain anchor)
+- Doctor EHR create, update (versioning), and version history
+- Real local DP-SGD training on private hospital UCI cohort (zero mock rows)
+- 4-point on-chain verification gate (including is_mod_val commitment check)
+- Verified Central FedAvg over CMO-approved hospital updates
 """
 
-import urllib.request
-import urllib.parse
+import base64
 import json
-import time
+import urllib.error
+import urllib.request
 
 BASE_URL = "http://127.0.0.1:5000"
 
+
 def req(path, method="GET", body=None, token=None):
     url = f"{BASE_URL}{path}"
-    data = json.dumps(body).encode("utf-8") if body else None
+    data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     r = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(r, timeout=10) as resp:
+        with urllib.request.urlopen(r, timeout=15) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode("utf-8"))
 
-def run_tests():
-    print("=" * 70)
-    print(" [*] RUNNING END-TO-END MULTI-HOSPITAL & CLINICAL VERIFICATION TESTS")
-    print("=" * 70)
 
-    # 1. Login as Dr. Sarah Jenkins (Cardiologist, Metro Health)
-    status, login_res = req("/api/auth/login", method="POST", body={
+def run_tests():
+    print("=" * 72)
+    print(" [*] RUNNING PRIORITY 1 END-TO-END VERIFICATION SUITE")
+    print("=" * 72)
+
+    # 1. Login as attending doctor (Dr. Sarah Jenkins — NOT Head Doctor)
+    status, login_res = req("/api/auth/login", "POST", {
         "email": "doctor@securehealth.org",
         "password": "doctor"
     })
-    assert status == 200 and login_res.get("success"), f"Login failed: {login_res}"
+    assert status == 200 and login_res.get("success"), f"Doctor login failed: {login_res}"
     doc_token = login_res["token"]
     doc_user = login_res["user"]
-    print(f" [PASS] Logged in as: {doc_user['name']} ({doc_user['specialty']}, {doc_user['hospital_name']})")
+    assert not doc_user.get("is_head_doctor"), "Dr. Sarah should NOT be CMO"
+    print(f" [PASS] Logged in as attending doctor: {doc_user['name']} ({doc_user['specialty']}, {doc_user['hospital_id']})")
 
-    # 2. Test Hospitals List (now strictly requires authentication)
-    status, unauth_res = req("/api/hospitals/list")
-    assert status == 401, f"Expected 401 for unauthenticated /api/hospitals/list, got {status}"
-    print(" [PASS] Unauthenticated /api/hospitals/list correctly blocked (401).")
-
+    # 2. Hospitals list requires auth & deduplicates doctors cleanly
+    status, _ = req("/api/hospitals/list")
+    assert status == 401, f"Expected 401 unauthenticated, got {status}"
     status, res = req("/api/hospitals/list", token=doc_token)
-    assert status == 200 and res.get("success"), f"Hospitals list failed: {res}"
-    print(f" [PASS] GET /api/hospitals/list returned {len(res['hospitals'])} registered hospitals.")
-    for h in res['hospitals']:
+    assert status == 200 and res.get("success")
+    print(f" [PASS] GET /api/hospitals/list returned {len(res['hospitals'])} hospitals (auth enforced).")
+    for h in res["hospitals"]:
         print(f"       -> {h['hospital_name']} ({h['hospital_id']}) - {len(h['doctors'])} doctors, CMO: {h['head_doctor']['name'] if h['head_doctor'] else 'None'}")
 
-    # 3. Verify Doctor on Ethereum Blockchain
+    # 3. Verify attending doctor credentials on chain
     status, v_res = req("/api/doctor/verify-credentials", token=doc_token)
-    assert status == 200 and v_res.get("success"), f"Doctor verify failed: {v_res}"
+    assert status == 200 and v_res.get("success")
     print(f" [PASS] Doctor on-chain verification: is_verified_on_chain={v_res['is_verified_on_chain']}")
     print(f"       -> Doctor Hash:   {v_res['doctor_hash']}")
     print(f"       -> Hospital Hash: {v_res['hospital_hash']}")
-    print(f"       -> Smart Contract: {v_res['contract_address']}")
 
-    # 4. Create an EHR Record
+    # 4. Create EHR in isolated hospital DB, then update it (v2) & check history
     status, p_res = req("/api/ehr/patients", token=doc_token)
-    assert status == 200 and p_res.get("success"), f"Fetch patients failed: {p_res}"
-    target_patient_id = p_res["patients"][0]["id"] if p_res["patients"] else 3
-    print(f" [PASS] Fetched patients: using Patient ID {target_patient_id}")
+    assert status == 200 and p_res.get("success")
+    target_patient_id = p_res["patients"][0]["id"] if p_res["patients"] else 7
 
-    status, ehr_res = req("/api/ehr/create", method="POST", body={
+    status, ehr_res = req("/api/ehr/create", "POST", {
         "patient_id": target_patient_id,
-        "diagnosis": "Cardiovascular Diagnostic Screening",
+        "diagnosis": "Initial Cardiovascular Screening",
         "clinical_metrics": {
-            "age": 52,
-            "resting_bp": 130,
-            "cholesterol": 210,
-            "heart_rate": 75,
-            "blood_glucose": 105,
-            "oxygen_saturation": 98
+            "age": 52, "resting_bp": 130, "cholesterol": 210,
+            "heart_rate": 75, "blood_glucose": 105, "oxygen_saturation": 98
         }
     }, token=doc_token)
-    assert status == 201 and ehr_res.get("success"), f"EHR creation failed: {ehr_res}"
-    print(f" [PASS] Created EHR Record: {ehr_res['record']['record_uuid']} sealed on Ethereum (Tx: {ehr_res['record']['blockchain_tx_hash'][:16]}...)")
+    assert status == 201 and ehr_res.get("success"), f"EHR create failed: {ehr_res}"
+    rec_uuid = ehr_res["record"]["record_uuid"]
+    print(f" [PASS] Created EHR {rec_uuid} in isolated hospital DB.")
 
-    # 5. Doctor Trains Local Model Update
-    status, train_res = req("/api/doctor/train-local-model", method="POST", body={
-        "epochs": 5,
-        "epsilon": 1.0
+    status, upd_res = req("/api/ehr/update", "POST", {
+        "record_uuid": rec_uuid,
+        "diagnosis": "Follow-up Cardiovascular Review (Improved BP)",
+        "clinical_metrics": {
+            "age": 52, "resting_bp": 124, "cholesterol": 198,
+            "heart_rate": 72, "blood_glucose": 100, "oxygen_saturation": 99
+        },
+        "change_note": "Updated vitals at follow-up visit"
     }, token=doc_token)
-    assert status == 200 and train_res.get("success"), f"Local training failed: {train_res}"
-    train_data = train_res["result"]
-    update_hash = train_data["update_hash"]
-    print(f" [PASS] Local Model Trained! Loss: {train_data['local_loss']}, Acc: {train_data['local_accuracy']}%, Samples: {train_data['samples_count']}")
-    print(f"       -> Model Update Hash: {update_hash}")
-    print(f"       -> Approval Status:   {train_data['approval_status']}")
+    assert status == 200 and upd_res.get("success"), f"EHR update failed: {upd_res}"
+    assert upd_res["record"]["version"] == 2
+    print(f" [PASS] Updated EHR {rec_uuid} to v2 and re-sealed on ledger.")
 
-    # 6. Verify Push is BLOCKED before Head Doctor signs off
-    status, push_block_res = req("/api/doctor/push-model-update", method="POST", body={
-        "update_hash": update_hash
-    }, token=doc_token)
-    assert status == 403, f"Expected 403 Forbidden without CMO sign-off, got: {status}"
-    print(f" [PASS] Push correctly blocked: '{push_block_res['message']}'")
+    status, hist_res = req(f"/api/ehr/versions?record_uuid={rec_uuid}", token=doc_token)
+    assert status == 200 and len(hist_res.get("versions", [])) >= 2
+    print(f" [PASS] EHR version history returned {len(hist_res['versions'])} versions.")
 
-    # 7. Head Doctor Review & Sign-Off
-    status, sign_res = req("/api/doctor/approve-edge-update", method="POST", body={
-        "update_hash": update_hash
+    # 5. Train local DP-SGD model on real hospital UCI cohort (zero mock rows)
+    status, train_res = req("/api/doctor/train-local-model", "POST", {
+        "epochs": 5, "epsilon": 1.0
     }, token=doc_token)
-    assert status == 200 and sign_res.get("success"), f"Head doctor approval failed: {sign_res}"
-    print(f" [PASS] Head Doctor Sign-off successful: CMO '{sign_res['head_doctor_name']}' signed update.")
-    print(f"       -> CMO Signature Hash: {sign_res['head_doctor_signature_hash']}")
+    assert status == 200 and train_res.get("success"), f"Local train failed: {train_res}"
+    td = train_res["result"]
+    update_hash = td["update_hash"]
+    print(f" [PASS] Real local training complete: acc={td['local_accuracy']}%, loss={td['local_loss']}, samples={td['samples_count']}")
 
-    # 8. Doctor Pushes Model Update to Central Server & Blockchain
-    status, push_res = req("/api/doctor/push-model-update", method="POST", body={
-        "update_hash": update_hash
-    }, token=doc_token)
+    # 6. Push must be BLOCKED before Head Doctor approval
+    status, push_blk = req("/api/doctor/push-model-update", "POST", {"update_hash": update_hash}, token=doc_token)
+    assert status == 403, f"Expected 403 before CMO sign-off, got {status}"
+    print(" [PASS] Push correctly blocked (403) before CMO sign-off.")
+
+    # 7. Attending doctor (non-CMO) trying to self-approve MUST be rejected with 403!
+    status, self_app = req("/api/doctor/approve-edge-update", "POST", {"update_hash": update_hash, "decision": "approve"}, token=doc_token)
+    assert status == 403, f"SECURITY BUG: non-CMO was allowed to approve! status={status} body={self_app}"
+    print(" [PASS] Non-CMO self-approval correctly blocked (403 Forbidden).")
+
+    # 8. Login as Metro Health Head Doctor (CMO: Dr. Marcus Vance) and approve
+    status, cmo_login = req("/api/auth/login", "POST", {
+        "email": "head.doctor@metrohealth.org",
+        "password": "doctor"
+    })
+    assert status == 200 and cmo_login["user"].get("is_head_doctor"), f"CMO login failed: {cmo_login}"
+    cmo_token = cmo_login["token"]
+    status, q_res = req("/api/doctor/pending-updates", token=cmo_token)
+    assert status == 200 and q_res.get("success")
+    print(f" [PASS] CMO pending queue returned {len(q_res['updates'])} update(s) for {cmo_login['user']['hospital_id']}.")
+
+    status, sign_res = req("/api/doctor/approve-edge-update", "POST", {
+        "update_hash": update_hash, "decision": "approve"
+    }, token=cmo_token)
+    assert status == 200 and sign_res.get("success"), f"CMO approval failed: {sign_res}"
+    print(f" [PASS] CMO '{sign_res['head_doctor_name']}' signed update (sig={sign_res['head_doctor_signature_hash'][:18]}...).")
+
+    # 9. Attending doctor pushes CMO-signed update to Central Server + Blockchain
+    status, push_res = req("/api/doctor/push-model-update", "POST", {"update_hash": update_hash}, token=doc_token)
     assert status == 200 and push_res.get("success"), f"Push failed: {push_res}"
-    print(f" [PASS] Pushed to Central Server! Mined on Ethereum Ganache Block #{push_res['block_number']}")
-    print(f"       -> Ethereum Tx Hash: {push_res['tx_hash']}")
+    print(f" [PASS] Pushed verified update to ledger Block #{push_res['block_number']}.")
 
-    # 9. Verify Central Server Gate (4-Point Checklist)
-    status, in_res = req("/api/fl/incoming-updates", token=doc_token)
-    assert status == 200 and in_res.get("success"), f"Incoming updates failed: {in_res}"
-    metro_update = next((u for u in in_res["incoming_updates"] if u["hospital_id"] == "HOSP-METRO-01"), None)
-    assert metro_update is not None, "Metro Health update not found in incoming pool"
-    print(f" [PASS] Central Server 4-Point Verification Checklist:")
-    print(f"       -> [1] Hospital Verified on Ethereum:    {metro_update['hospital_verified_on_chain']}")
-    print(f"       -> [2] Doctor Verified on Ethereum:      {metro_update['doctor_verified_on_chain']} ({metro_update['doctor_name']}, {metro_update['doctor_specialty']})")
-    print(f"       -> [3] Head Doctor Signed on Ethereum:   {metro_update['head_doctor_approved_on_chain']} ({metro_update['head_doctor_name']})")
-    print(f"       -> [4] Model Hash Committed on Ethereum: {metro_update['model_hash_committed_on_chain']}")
-    print(f"       -> Central Server Gate Status:          {metro_update['status']}")
+    # 10. Patient Portal: profile edit + report upload
+    status, pat_login = req("/api/auth/login", "POST", {
+        "email": "patient@securehealth.org",
+        "password": "patient"
+    })
+    assert status == 200 and pat_login.get("success")
+    pat_token = pat_login["token"]
 
-    # 10. Login as Admin and Trigger FedAvg
-    status, admin_login = req("/api/auth/login", method="POST", body={
+    status, prof_res = req("/api/patient/profile", "POST", {
+        "full_name": "Aswin Krishna",
+        "phone": "+1-555-0100",
+        "blood_group": "O+",
+        "allergies": "None reported"
+    }, token=pat_token)
+    assert status == 200 and prof_res.get("success"), f"Profile save failed: {prof_res}"
+    print(" [PASS] Patient profile saved in isolated hospital DB.")
+
+    sample_b64 = base64.b64encode(b"Sample cardiology lab summary: BP 124/80, LDL 95 mg/dL.\n").decode("ascii")
+    status, rpt_res = req("/api/patient/reports/upload", "POST", {
+        "filename": "cardio_lab_test.txt",
+        "content_type": "text/plain",
+        "content_base64": sample_b64,
+        "report_type": "Lab Report",
+        "notes": "Automated Priority 1 test upload"
+    }, token=pat_token)
+    assert status in (200, 201) and rpt_res.get("success"), f"Report upload failed: {rpt_res}"
+    print(f" [PASS] Patient medical report uploaded & hash anchored ({rpt_res['report']['report_uuid']}).")
+
+    # 11. Admin: isolated DB inventory + real verified FedAvg
+    status, admin_login = req("/api/auth/login", "POST", {
         "email": "admin@securehealth.org",
         "password": "admin"
     })
+    assert status == 200 and admin_login.get("success")
     admin_token = admin_login["token"]
-    status, fl_res = req("/api/fl/trigger-round", method="POST", body={
-        "rounds": 1,
-        "epsilon": 1.0
-    }, token=admin_token)
-    assert status == 200 and fl_res.get("success"), f"FL Round failed: {fl_res}"
-    history = fl_res["results"].get("history") or []
-    global_block = history[-1].get("global_ledger_block", "--") if history else "--"
-    print(f" [PASS] FedAvg Completed! Final Global Model Accuracy: {fl_res['results']['final_accuracy']}%")
-    print(f"       -> Global Model Anchored on Ethereum Block #{global_block}")
 
-    print("=" * 70)
-    print(" [ALL TESTS PASSED PERFECTLY!] Multi-Hospital architecture verified.")
-    print("=" * 70)
+    status, db_stats = req("/api/hospitals/databases", token=admin_token)
+    assert status == 200 and len(db_stats.get("databases", [])) >= 4
+    print(f" [PASS] Admin isolated DB inventory returned {len(db_stats['databases'])} hospital databases.")
+
+    status, agg_res = req("/api/fl/aggregate-verified", "POST", {}, token=admin_token)
+    assert status == 200 and agg_res.get("success"), f"Verified FedAvg failed: {agg_res}"
+    print(f" [PASS] Verified FedAvg aggregated {agg_res['participating_hospitals']} -> Block #{agg_res['blockchain_block']}")
+    print(f"       -> Global Model Hash: {agg_res['global_model_hash']}")
+
+    print("=" * 72)
+    print(" [ALL PRIORITY 1 TESTS PASSED!]")
+    print("=" * 72)
+
 
 if __name__ == "__main__":
     run_tests()

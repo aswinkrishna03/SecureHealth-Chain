@@ -8,6 +8,14 @@ import json
 import sys
 import hashlib
 
+def compute_hospital_hash(hospital_id: str, hospital_name: str, node_id: str) -> str:
+    return "0x" + hashlib.sha256(f"HOSPITAL:{hospital_id}:{hospital_name}:{node_id}".encode("utf-8")).hexdigest()
+
+
+def compute_doctor_hash(doctor_id: str, hospital_id: str, license_number: str, specialty: str) -> str:
+    return "0x" + hashlib.sha256(f"DOCTOR:{doctor_id}:{hospital_id}:{license_number}:{specialty}".encode("utf-8")).hexdigest()
+
+
 def to_b32(val: str) -> bytes:
     clean = val.replace("0x", "").strip()
     if len(clean) == 64:
@@ -76,32 +84,49 @@ def deploy():
     # Initialize Contract Instance
     contract = w3.eth.contract(address=contract_address, abi=abi)
 
-    # 1. Register Multi-Hospital Nodes on Blockchain
+    # 1. Register Multi-Hospital Nodes on Blockchain (real deterministic SHA-256 hashes matching MySQL)
     print(" [*] Minting Multi-Hospital Registrations on Ethereum...")
     hospitals = [
-        ("HOSP-METRO-01", "Metro Health General Hospital", "0x0111111111111111111111111111111111111111111111111111111111111111"),
-        ("HOSP-APOLLO-02", "Apollo Healthcare Network", "0x0222222222222222222222222222222222222222222222222222222222222222"),
-        ("HOSP-ASTER-03", "Aster Medcity Silo", "0x0333333333333333333333333333333333333333333333333333333333333333"),
-        ("HOSP-CITY-04", "City Central Clinic", "0x0444444444444444444444444444444444444444444444444444444444444444")
+        ("HOSP-METRO-01", "Metro Health General Hospital", compute_hospital_hash("HOSP-METRO-01", "Metro Health General Hospital", "Hospital-Edge-metro-health")),
+        ("HOSP-APOLLO-02", "Apollo Healthcare Network", compute_hospital_hash("HOSP-APOLLO-02", "Apollo Healthcare Network", "Hospital-Edge-apollo-health")),
+        ("HOSP-ASTER-03", "Aster Medcity Silo", compute_hospital_hash("HOSP-ASTER-03", "Aster Medcity Silo", "Hospital-Edge-aster-medcity")),
+        ("HOSP-CITY-04", "City Central Clinic", compute_hospital_hash("HOSP-CITY-04", "City Central Clinic", "Hospital-Edge-city-central")),
     ]
     for hid, hname, hhash in hospitals:
         tx = contract.functions.registerHospital(hid, hname, to_b32(hhash)).transact({"from": deployer, "gas": 500000})
         w3.eth.wait_for_transaction_receipt(tx)
-        print(f"     -> Registered Hospital: {hname} ({hid}) on chain")
+        print(f"     -> Registered Hospital: {hname} ({hid}) Hash: {hhash[:16]}...")
 
-    # 2. Register Certified Doctors & Head Doctors on Blockchain
+    # 2. Register Certified Doctors & Head Doctors on Blockchain (real SHA-256 hashes matching MySQL)
     print(" [*] Minting Doctor Cryptographic Credentials on Ethereum...")
+    h_sarah = compute_doctor_hash("DOC-METRO-01", "HOSP-METRO-01", "MD-CARDIO-8821", "Cardiologist")
+    h_alex = compute_doctor_hash("DOC-METRO-02", "HOSP-METRO-01", "MD-INT-4412", "General Physician")
+    h_marcus = compute_doctor_hash("DOC-METRO-HEAD", "HOSP-METRO-01", "MD-CHIEF-0010", "Chief Medical Officer")
+    h_priya = compute_doctor_hash("DOC-APOLLO-01", "HOSP-APOLLO-02", "MD-CARDIO-5510", "Cardiologist")
+    h_elena = compute_doctor_hash("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "MD-CHIEF-0020", "Chief Medical Officer")
+    h_lukas = compute_doctor_hash("DOC-ASTER-01", "HOSP-ASTER-03", "MD-CARDIO-7710", "Cardiologist")
+    h_hannah = compute_doctor_hash("DOC-ASTER-HEAD", "HOSP-ASTER-03", "MD-CHIEF-0030", "Chief Medical Officer")
+    h_david = compute_doctor_hash("DOC-CITY-01", "HOSP-CITY-04", "MD-CARDIO-6610", "Cardiologist")
+    h_maya = compute_doctor_hash("DOC-CITY-HEAD", "HOSP-CITY-04", "MD-CHIEF-0040", "Chief Medical Officer")
     doctors = [
-        ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", "0x8a3f91b2c4e567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", "0x8a3f91b2c4e567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", "0x7b2e81a1c3d4567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", "0x7b2e81a1c3d4567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", "0x9c4e02b3d5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-        ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", "0x9c4e02b3d5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-        ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", "0x5d1c92a2b4e67890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", "0x5d1c92a2b4e67890123456789abcdef0123456789abcdef0123456789abcdef", False),
-        ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", "0x6e2d03b4c5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-        ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", "0x6e2d03b4c5e67890123456789abcdef0123456789abcdef0123456789abcdef", True)
+        ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+        ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+        ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+        ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+        ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+        ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+        ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+        ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+        ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+        ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+        ("DOC-ASTER-01", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+        ("DOC-8", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+        ("DOC-ASTER-HEAD", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+        ("DOC-9", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+        ("DOC-CITY-01", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+        ("DOC-10", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+        ("DOC-CITY-HEAD", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
+        ("DOC-11", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
     ]
     for doc in doctors:
         tx = contract.functions.registerDoctor(

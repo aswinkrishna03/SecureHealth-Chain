@@ -11,6 +11,7 @@ import json
 import datetime
 import hashlib
 import hmac
+import re
 import secrets
 from typing import Dict, Any, List, Optional
 
@@ -83,6 +84,34 @@ def compute_hospital_hash(hospital_id: str, hospital_name: str, node_id: str) ->
 def compute_doctor_hash(doctor_id: str, hospital_id: str, license_number: str, specialty: str) -> str:
     raw = f"DOCTOR:{doctor_id}:{hospital_id}:{license_number}:{specialty}"
     return "0x" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# Canonical on-chain doctor IDs independent of MySQL AUTO_INCREMENT ids
+_CANONICAL_DOCTOR_IDS = {
+    ("HOSP-METRO-01", "MD-CARDIO-8821"): "DOC-METRO-01",
+    ("HOSP-METRO-01", "MD-INT-4412"): "DOC-METRO-02",
+    ("HOSP-METRO-01", "MD-CHIEF-0010"): "DOC-METRO-HEAD",
+    ("HOSP-APOLLO-02", "MD-CARDIO-5510"): "DOC-APOLLO-01",
+    ("HOSP-APOLLO-02", "MD-CHIEF-0020"): "DOC-APOLLO-HEAD",
+    ("HOSP-ASTER-03", "MD-CARDIO-7710"): "DOC-ASTER-01",
+    ("HOSP-ASTER-03", "MD-CHIEF-0030"): "DOC-ASTER-HEAD",
+    ("HOSP-CITY-04", "MD-CARDIO-6610"): "DOC-CITY-01",
+    ("HOSP-CITY-04", "MD-CHIEF-0040"): "DOC-CITY-HEAD",
+}
+
+
+def get_doctor_chain_id(user: Dict[str, Any]) -> str:
+    """Returns the canonical, hospital-scoped on-chain doctorId (never depends on fragile DB row order)."""
+    if not user:
+        return "DOC-UNKNOWN"
+    hid = str(user.get("hospital_id") or "").strip().upper()
+    lic = str(user.get("license_number") or "").strip().upper()
+    canonical = _CANONICAL_DOCTOR_IDS.get((hid, lic))
+    if canonical:
+        return canonical
+    # Safe hospital-scoped fallback for newly registered doctors
+    safe_lic = re.sub(r"[^A-Za-z0-9]", "", lic)
+    return f"DOC-{hid}-{safe_lic or user.get('id', '0')}"
 
 class DatabaseService:
     def __init__(self):
@@ -275,6 +304,72 @@ class DatabaseService:
                 "is_verified": True,
                 "eth_address": "0x299480aE0259E42A94BCaec8530f01Ce4173428D",
                 "created_at": "2026-10-26T20:09:00Z"
+            },
+            # Hospital 3: Aster Medcity Silo
+            {
+                "id": 8,
+                "name": "Dr. Lukas Weber",
+                "email": "lukas.weber@astermedcity.org",
+                "password_hash": hash_password("doctor"),
+                "role": "doctor",
+                "hospital_id": "HOSP-ASTER-03",
+                "hospital_name": "Aster Medcity Silo",
+                "specialty": "Cardiologist",
+                "license_number": "MD-CARDIO-7710",
+                "is_head_doctor": False,
+                "doctor_hash": compute_doctor_hash("DOC-ASTER-01", "HOSP-ASTER-03", "MD-CARDIO-7710", "Cardiologist"),
+                "is_verified": True,
+                "eth_address": "0x45Bc9f17C10Fcd882E3790f7390986f70D825eBc",
+                "created_at": "2026-10-26T20:09:10Z"
+            },
+            {
+                "id": 9,
+                "name": "Dr. Hannah Keller (CMO)",
+                "email": "head.doctor@astermedcity.org",
+                "password_hash": hash_password("doctor"),
+                "role": "doctor",
+                "hospital_id": "HOSP-ASTER-03",
+                "hospital_name": "Aster Medcity Silo",
+                "specialty": "Chief Medical Officer",
+                "license_number": "MD-CHIEF-0030",
+                "is_head_doctor": True,
+                "doctor_hash": compute_doctor_hash("DOC-ASTER-HEAD", "HOSP-ASTER-03", "MD-CHIEF-0030", "Chief Medical Officer"),
+                "is_verified": True,
+                "eth_address": "0x45Bc9f17C10Fcd882E3790f7390986f70D825eBc",
+                "created_at": "2026-10-26T20:09:20Z"
+            },
+            # Hospital 4: City Central Clinic
+            {
+                "id": 10,
+                "name": "Dr. David Chen",
+                "email": "david.chen@citycentral.org",
+                "password_hash": hash_password("doctor"),
+                "role": "doctor",
+                "hospital_id": "HOSP-CITY-04",
+                "hospital_name": "City Central Clinic",
+                "specialty": "Cardiologist",
+                "license_number": "MD-CARDIO-6610",
+                "is_head_doctor": False,
+                "doctor_hash": compute_doctor_hash("DOC-CITY-01", "HOSP-CITY-04", "MD-CARDIO-6610", "Cardiologist"),
+                "is_verified": True,
+                "eth_address": "0x2c06353B41FB7076511A7f47F82BEE53D1A31AAe",
+                "created_at": "2026-10-26T20:09:30Z"
+            },
+            {
+                "id": 11,
+                "name": "Dr. Maya Patel (CMO)",
+                "email": "head.doctor@citycentral.org",
+                "password_hash": hash_password("doctor"),
+                "role": "doctor",
+                "hospital_id": "HOSP-CITY-04",
+                "hospital_name": "City Central Clinic",
+                "specialty": "Chief Medical Officer",
+                "license_number": "MD-CHIEF-0040",
+                "is_head_doctor": True,
+                "doctor_hash": compute_doctor_hash("DOC-CITY-HEAD", "HOSP-CITY-04", "MD-CHIEF-0040", "Chief Medical Officer"),
+                "is_verified": True,
+                "eth_address": "0x2c06353B41FB7076511A7f47F82BEE53D1A31AAe",
+                "created_at": "2026-10-26T20:09:40Z"
             },
             # Patients
             {
@@ -581,28 +676,35 @@ class DatabaseService:
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
                     """, (h["id"], h["hospital_id"], h["hospital_name"], h["city"], h["node_id"], h["hospital_hash"], h["eth_address"], h["is_registered"]))
 
-            # Seed or update doctors
+            # Seed or update default accounts safely by email (never overwrite user accounts sharing an auto-increment id)
             for u in self.users_cache.values():
-                cursor.execute("""
-                    INSERT INTO users (id, name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON DUPLICATE KEY UPDATE
-                        name = VALUES(name),
-                        role = VALUES(role),
-                        hospital_id = VALUES(hospital_id),
-                        hospital_name = VALUES(hospital_name),
-                        specialty = VALUES(specialty),
-                        license_number = VALUES(license_number),
-                        is_head_doctor = VALUES(is_head_doctor),
-                        doctor_hash = VALUES(doctor_hash),
-                        is_verified = VALUES(is_verified);
-                """, (
-                    u["id"], u["name"], u["email"], u["password_hash"], u["role"],
-                    u.get("hospital_id", "HOSP-METRO-01"), u.get("hospital_name", "Metro Health General Hospital"),
-                    u.get("specialty", "General Medicine"), u.get("license_number"),
-                    u.get("is_head_doctor", False), u.get("doctor_hash"), u.get("is_verified", True),
-                    u.get("eth_address")
-                ))
+                cursor.execute("SELECT id FROM users WHERE email = %s LIMIT 1;", (u["email"],))
+                existing_row = cursor.fetchone()
+                if existing_row:
+                    cursor.execute("""
+                        UPDATE users
+                        SET name = %s, role = %s, hospital_id = %s, hospital_name = %s,
+                            specialty = %s, license_number = %s, is_head_doctor = %s,
+                            doctor_hash = %s, is_verified = %s
+                        WHERE email = %s;
+                    """, (
+                        u["name"], u["role"],
+                        u.get("hospital_id", "HOSP-METRO-01"), u.get("hospital_name", "Metro Health General Hospital"),
+                        u.get("specialty", "General Medicine"), u.get("license_number"),
+                        u.get("is_head_doctor", False), u.get("doctor_hash"), u.get("is_verified", True),
+                        u["email"]
+                    ))
+                else:
+                    cursor.execute("""
+                        INSERT INTO users (name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """, (
+                        u["name"], u["email"], u["password_hash"], u["role"],
+                        u.get("hospital_id", "HOSP-METRO-01"), u.get("hospital_name", "Metro Health General Hospital"),
+                        u.get("specialty", "General Medicine"), u.get("license_number"),
+                        u.get("is_head_doctor", False), u.get("doctor_hash"), u.get("is_verified", True),
+                        u.get("eth_address")
+                    ))
 
             # Sync from MySQL to in-memory cache
             self._sync_cache_from_db(cursor)
@@ -710,24 +812,144 @@ class DatabaseService:
         return list(self.hospitals_cache.values())
 
     def get_hospital(self, hospital_id: str) -> Optional[Dict[str, Any]]:
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM hospitals WHERE hospital_id = %s LIMIT 1;", (hospital_id,))
+                row = cursor.fetchone()
+                cursor.close()
+                conn.close()
+                if row:
+                    d = dict(row)
+                    if isinstance(d.get("created_at"), (datetime.date, datetime.datetime)):
+                        d["created_at"] = d["created_at"].isoformat()
+                    self.hospitals_cache[hospital_id] = d
+                    return d
+            except Exception as e:
+                self.last_error = str(e)
         return self.hospitals_cache.get(hospital_id)
 
+    def create_hospital(self, hospital_id: str, hospital_name: str, city: str,
+                        node_id: Optional[str] = None, eth_address: Optional[str] = None) -> Dict[str, Any]:
+        hid = hospital_id.strip().upper()
+        node = node_id or f"Hospital-Edge-{hid.lower()}"
+        h_hash = compute_hospital_hash(hid, hospital_name.strip(), node)
+        rec = {
+            "id": max((h.get("id", 0) for h in self.hospitals_cache.values()), default=0) + 1,
+            "hospital_id": hid,
+            "hospital_name": hospital_name.strip(),
+            "city": (city or "Unknown").strip(),
+            "node_id": node,
+            "hospital_hash": h_hash,
+            "eth_address": eth_address,
+            "is_registered": True,
+        }
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO hospitals (hospital_id, hospital_name, city, node_id, hospital_hash, eth_address, is_registered)
+                    VALUES (%s, %s, %s, %s, %s, %s, TRUE);
+                """, (rec["hospital_id"], rec["hospital_name"], rec["city"], rec["node_id"], rec["hospital_hash"], rec["eth_address"]))
+                rec["id"] = cursor.lastrowid or rec["id"]
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+                raise
+        self.hospitals_cache[hid] = rec
+        return rec
+
     def get_doctors_for_hospital(self, hospital_id: str) -> List[Dict[str, Any]]:
-        doctors = [
-            u for u in self.users_cache.values()
-            if u.get("role") == "doctor" and u.get("hospital_id") == hospital_id
-        ]
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT * FROM users WHERE role = 'doctor' AND hospital_id = %s ORDER BY is_head_doctor DESC, id ASC;",
+                    (hospital_id,),
+                )
+                rows = cursor.fetchall()
+                cursor.close()
+                conn.close()
+                seen_emails = set()
+                out = []
+                for r in rows:
+                    em = (r.get("email") or "").strip().lower()
+                    if em in seen_emails:
+                        continue
+                    seen_emails.add(em)
+                    d = dict(r)
+                    d["is_head_doctor"] = bool(d.get("is_head_doctor", False))
+                    if isinstance(d.get("created_at"), (datetime.date, datetime.datetime)):
+                        d["created_at"] = d["created_at"].isoformat()
+                    out.append(d)
+                return out
+            except Exception as e:
+                self.last_error = str(e)
+        seen_emails = set()
+        doctors = []
+        for u in self.users_cache.values():
+            em = (u.get("email") or "").strip().lower()
+            if u.get("role") == "doctor" and u.get("hospital_id") == hospital_id and em not in seen_emails:
+                seen_emails.add(em)
+                doctors.append(u)
         return doctors
 
     def get_head_doctor_for_hospital(self, hospital_id: str) -> Optional[Dict[str, Any]]:
-        for u in self.users_cache.values():
-            if u.get("role") == "doctor" and u.get("hospital_id") == hospital_id and u.get("is_head_doctor"):
-                return u
-        # Fallback to any doctor if specific head doctor flag not set
+        # Strictly return ONLY a user flagged is_head_doctor = True (no fallback to regular doctors!)
+        for d in self.get_doctors_for_hospital(hospital_id):
+            if d.get("is_head_doctor"):
+                return d
+        return None
+
+    def assign_head_doctor(self, hospital_id: str, doctor_user_id: int) -> Optional[Dict[str, Any]]:
+        """Atomically assigns exactly ONE Head Doctor (CMO) for a hospital."""
+        target = self.get_user_by_id(doctor_user_id)
+        if not target or target.get("role") != "doctor" or target.get("hospital_id") != hospital_id:
+            return None
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET is_head_doctor = FALSE WHERE role = 'doctor' AND hospital_id = %s;", (hospital_id,))
+                cursor.execute("UPDATE users SET is_head_doctor = TRUE WHERE id = %s AND hospital_id = %s;", (doctor_user_id, hospital_id))
+                cursor.close()
+                conn.close()
+            except Exception as e:
+                self.last_error = str(e)
+                return None
         for u in self.users_cache.values():
             if u.get("role") == "doctor" and u.get("hospital_id") == hospital_id:
-                return u
-        return None
+                u["is_head_doctor"] = (int(u["id"]) == int(doctor_user_id))
+        for uid, u in self.users_by_id.items():
+            if u.get("role") == "doctor" and u.get("hospital_id") == hospital_id:
+                u["is_head_doctor"] = (int(uid) == int(doctor_user_id))
+        return self.get_user_by_id(doctor_user_id)
+
+    def update_user_basic_name(self, user_id: int, full_name: str) -> bool:
+        clean = (full_name or "").strip()[:100]
+        if not clean:
+            return False
+        if user_id in self.users_by_id:
+            self.users_by_id[user_id]["name"] = clean
+            em = self.users_by_id[user_id].get("email")
+            if em and em in self.users_cache:
+                self.users_cache[em]["name"] = clean
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE users SET name = %s WHERE id = %s;", (clean, user_id))
+                cursor.close()
+                conn.close()
+                return True
+            except Exception as e:
+                self.last_error = str(e)
+                return False
+        return True
 
     # ==========================================
     # USER DATA ACCESS METHODS
@@ -960,6 +1182,18 @@ class DatabaseService:
             try:
                 conn = self._get_raw_connection()
                 cursor = conn.cursor()
+                raw_doc_id = update_data.get("doctor_user_id") if update_data.get("doctor_user_id") is not None else update_data.get("doctor_id")
+                doc_id_int = int(raw_doc_id) if str(raw_doc_id or "").isdigit() else 0
+                raw_head_id = update_data.get("head_doctor_user_id") if update_data.get("head_doctor_user_id") is not None else update_data.get("head_doctor_id")
+                head_id_int = int(raw_head_id) if str(raw_head_id or "").isdigit() else None
+                raw_status = str(update_data.get("approval_status") or "PENDING_REVIEW").upper()
+                if "APPROV" in raw_status:
+                    sql_status = "APPROVED_BY_HEAD_DOCTOR"
+                elif "REJECT" in raw_status:
+                    sql_status = "REJECTED"
+                else:
+                    sql_status = "PENDING_REVIEW"
+                model_hash_val = update_data.get("model_hash") or update_data.get("update_hash") or ("0x" + "0" * 64)
                 cursor.execute("""
                     INSERT INTO edge_model_updates
                     (update_uuid, round_number, hospital_id, hospital_name, doctor_id, doctor_name, doctor_specialty, model_hash, samples_count, local_loss, local_accuracy, dp_epsilon, noise_sigma, head_doctor_id, head_doctor_name, head_doctor_signature_hash, approval_status, blockchain_tx_hash, central_verification_status)
@@ -974,12 +1208,12 @@ class DatabaseService:
                 """, (
                     update_uuid, update_data.get("round_number", 1),
                     update_data.get("hospital_id", "HOSP-METRO-01"), update_data.get("hospital_name", "Metro Health"),
-                    update_data.get("doctor_id"), update_data.get("doctor_name"), update_data.get("doctor_specialty", "Doctor"),
-                    update_data.get("model_hash"), update_data.get("samples_count", 1),
+                    doc_id_int, update_data.get("doctor_name") or "Doctor", update_data.get("doctor_specialty", "Doctor"),
+                    model_hash_val, update_data.get("samples_count", 1),
                     update_data.get("local_loss", 0.0), update_data.get("local_accuracy", 0.0),
                     update_data.get("dp_epsilon", 1.0), update_data.get("noise_sigma", 0.24),
-                    update_data.get("head_doctor_id"), update_data.get("head_doctor_name"),
-                    update_data.get("head_doctor_signature_hash"), update_data.get("approval_status", "PENDING_REVIEW"),
+                    head_id_int, update_data.get("head_doctor_name"),
+                    update_data.get("head_doctor_signature_hash"), sql_status,
                     update_data.get("blockchain_tx_hash"), update_data.get("central_verification_status", "PENDING")
                 ))
                 cursor.close()

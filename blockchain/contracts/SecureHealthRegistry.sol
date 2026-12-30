@@ -87,6 +87,13 @@ contract SecureHealthRegistry {
     // Round Number => Global Aggregated Model Hash
     mapping(uint256 => bytes32) public globalModelHashes;
 
+    // O(1) Replay Protection & Hash-to-Identity Binding (eliminates r < 50 loop limit)
+    mapping(bytes32 => bool) private committedModelHashes;
+    mapping(bytes32 => string) private modelHashHospital;
+    mapping(bytes32 => string) private modelHashDoctor;
+    mapping(bytes32 => string) private modelHashHeadDoctor;
+    mapping(bytes32 => uint256) private modelHashRound;
+
     // ==========================================
     // EVENTS
     // ==========================================
@@ -114,7 +121,7 @@ contract SecureHealthRegistry {
         string memory _hospitalId,
         string memory _hospitalName,
         bytes32 _hospitalHash
-    ) public returns (bool) {
+    ) public onlyOwner returns (bool) {
         require(!hospitals[_hospitalId].isRegistered, "Hospital already registered");
         require(_hospitalHash != bytes32(0), "Invalid hospital hash");
 
@@ -153,7 +160,7 @@ contract SecureHealthRegistry {
         string memory _licenseNumber,
         bytes32 _doctorHash,
         bool _isHeadDoctor
-    ) public returns (bool) {
+    ) public onlyOwner returns (bool) {
         require(hospitals[_hospitalId].isRegistered, "Hospital not registered on blockchain");
         require(!doctors[_doctorId].isVerified, "Doctor already registered");
         require(_doctorHash != bytes32(0), "Invalid doctor hash");
@@ -205,7 +212,9 @@ contract SecureHealthRegistry {
         require(!ehrRecords[_recordUUID].exists, "EHR Record already registered on blockchain");
         require(_recordHash != bytes32(0), "Invalid record hash");
         require(hospitals[_hospitalId].isRegistered, "Hospital unverified on blockchain");
+        require(msg.sender == owner || msg.sender == hospitals[_hospitalId].nodeAddress, "Unauthorized EHR submitter");
         require(doctors[_doctorId].isVerified, "Doctor unverified on blockchain");
+        require(keccak256(bytes(doctors[_doctorId].hospitalId)) == keccak256(bytes(_hospitalId)), "Doctor does not belong to hospital");
 
         ehrRecords[_recordUUID] = EHRRecord({
             recordHash: _recordHash,
@@ -254,10 +263,20 @@ contract SecureHealthRegistry {
         bytes32 _headDoctorSigHash
     ) public returns (bool) {
         require(hospitals[_hospitalId].isRegistered, "Hospital unverified on blockchain");
+        require(msg.sender == owner || msg.sender == hospitals[_hospitalId].nodeAddress, "Unauthorized update submitter");
         require(doctors[_doctorId].isVerified, "Doctor unverified on blockchain");
+        require(keccak256(bytes(doctors[_doctorId].hospitalId)) == keccak256(bytes(_hospitalId)), "Doctor does not belong to hospital");
         require(doctors[_headDoctorId].isVerified && doctors[_headDoctorId].isHeadDoctor, "Head Doctor signature unverified on blockchain");
+        require(keccak256(bytes(doctors[_headDoctorId].hospitalId)) == keccak256(bytes(_hospitalId)), "Head Doctor does not belong to hospital");
         require(_modelHash != bytes32(0), "Invalid model update hash");
         require(_headDoctorSigHash != bytes32(0), "Invalid Head Doctor approval signature hash");
+        require(!committedModelHashes[_modelHash], "Duplicate model update hash (replay rejected)");
+
+        committedModelHashes[_modelHash] = true;
+        modelHashHospital[_modelHash] = _hospitalId;
+        modelHashDoctor[_modelHash] = _doctorId;
+        modelHashHeadDoctor[_modelHash] = _headDoctorId;
+        modelHashRound[_modelHash] = _round;
 
         flRoundUpdates[_round].push(
             VerifiedModelUpdate({
@@ -277,6 +296,24 @@ contract SecureHealthRegistry {
         return true;
     }
 
+    /**
+     * @dev Verifies an Ethereum ECDSA signature (ecrecover) against an expected signer address.
+     * Supports per-CMO wallet signature recovery when CMO Ethereum addresses are provisioned.
+     */
+    function verifyCMOECDSASignature(
+        bytes32 _ethSignedMessageHash,
+        uint8 _v,
+        bytes32 _r,
+        bytes32 _s,
+        address _expectedSigner
+    ) public pure returns (bool) {
+        if (_expectedSigner == address(0)) {
+            return false;
+        }
+        address recovered = ecrecover(_ethSignedMessageHash, _v, _r, _s);
+        return recovered == _expectedSigner;
+    }
+
     function verifyHospitalAndDoctorModel(
         string memory _hospitalId,
         string memory _doctorId,
@@ -292,20 +329,20 @@ contract SecureHealthRegistry {
         isDoctorValid = doctors[_doctorId].isVerified && (keccak256(bytes(doctors[_doctorId].hospitalId)) == keccak256(bytes(_hospitalId)));
         isHeadDoctorValid = doctors[_headDoctorId].isVerified && doctors[_headDoctorId].isHeadDoctor && (keccak256(bytes(doctors[_headDoctorId].hospitalId)) == keccak256(bytes(_hospitalId)));
 
-        // Check if model update is recorded
-        isModelHashCommitted = false;
-        // Search through current round updates
-        for (uint256 r = 0; r < 50; r++) {
-            for (uint256 i = 0; i < flRoundUpdates[r].length; i++) {
-                if (flRoundUpdates[r][i].modelHash == _modelHash) {
-                    isModelHashCommitted = true;
-                    break;
-                }
-            }
-            if (isModelHashCommitted) break;
-        }
+        // O(1) commitment check bound strictly to hospital, attending doctor, and CMO (no round cap!)
+        isModelHashCommitted = (
+            _modelHash != bytes32(0)
+            && committedModelHashes[_modelHash]
+            && (keccak256(bytes(modelHashHospital[_modelHash])) == keccak256(bytes(_hospitalId)))
+            && (keccak256(bytes(modelHashDoctor[_modelHash])) == keccak256(bytes(_doctorId)))
+            && (keccak256(bytes(modelHashHeadDoctor[_modelHash])) == keccak256(bytes(_headDoctorId)))
+        );
 
         return (isHospitalValid, isDoctorValid, isHeadDoctorValid, isModelHashCommitted);
+    }
+
+    function getGlobalModelHash(uint256 _round) public view returns (bytes32) {
+        return globalModelHashes[_round];
     }
 
     function publishGlobalModel(uint256 _round, bytes32 _globalHash) public onlyOwner {

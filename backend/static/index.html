@@ -6,6 +6,7 @@
     <title>SecureHealth Chain - Federated Learning & Blockchain EHR Platform</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
     <script>
         tailwind.config = {
             theme: {
@@ -376,14 +377,90 @@
         </div>
 
 
-        <!-- PATIENT PORTAL: authenticated patient's own records only -->
+        <!-- PATIENT PORTAL: authenticated patient's own records, profile, and reports -->
         <section id="tab-patient" class="hidden space-y-5">
             <div>
                 <h2 class="text-xl font-semibold tracking-tight text-white">My Health Records</h2>
-                <p class="mt-1 text-sm text-slate-400">Records associated with your patient account.</p>
+                <p class="mt-1 text-sm text-slate-400">Records, profile details, and medical reports stored in your hospital's private database.</p>
                 <p id="patient-records-status" class="mt-3 text-xs text-slate-400" role="status">Loading records…</p>
             </div>
             <div id="patient-records-container" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
+                <!-- Patient Profile Form -->
+                <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-4">
+                    <div class="border-b border-slate-800/90 pb-2.5">
+                        <h3 class="text-sm font-semibold text-white">Patient Profile</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Stored privately in your hospital EHR database.</p>
+                    </div>
+                    <form id="patient-profile-form" onsubmit="savePatientProfile(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <div class="sm:col-span-2">
+                            <label class="block text-slate-400 mb-1">Full Name</label>
+                            <input id="prof-full-name" type="text" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Phone</label>
+                            <input id="prof-phone" type="text" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Date of Birth</label>
+                            <input id="prof-dob" type="date" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Blood Group</label>
+                            <input id="prof-blood-group" type="text" placeholder="e.g. O+" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Emergency Contact</label>
+                            <input id="prof-emergency" type="text" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="sm:col-span-2">
+                            <label class="block text-slate-400 mb-1">Allergies</label>
+                            <input id="prof-allergies" type="text" placeholder="None reported" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="sm:col-span-2">
+                            <label class="block text-slate-400 mb-1">Address</label>
+                            <input id="prof-address" type="text" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="sm:col-span-2 flex items-center justify-between pt-1">
+                            <span id="prof-status" class="text-xs text-slate-400"></span>
+                            <button type="submit" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition">Save Profile</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Patient Medical Reports Upload & List -->
+                <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-4">
+                    <div class="border-b border-slate-800/90 pb-2.5">
+                        <h3 class="text-sm font-semibold text-white">Medical Reports</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Upload PDF, image, TXT, or CSV reports (max 5 MB). SHA-256 hash sealed on ledger.</p>
+                    </div>
+                    <form id="patient-report-form" onsubmit="uploadPatientReport(event)" class="space-y-3 text-xs">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-slate-400 mb-1">Report Type</label>
+                                <select id="rpt-type" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none">
+                                    <option value="Lab Report">Lab Report</option>
+                                    <option value="ECG / Cardiology">ECG / Cardiology</option>
+                                    <option value="Imaging / Scan">Imaging / Scan</option>
+                                    <option value="Prescription">Prescription</option>
+                                    <option value="Discharge Summary">Discharge Summary</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">File</label>
+                                <input id="rpt-file" type="file" required accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" class="w-full text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 text-xs" />
+                            </div>
+                        </div>
+                        <input id="rpt-notes" type="text" placeholder="Optional notes" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        <div class="flex items-center justify-between">
+                            <span id="rpt-status" class="text-xs text-slate-400"></span>
+                            <button type="submit" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition">Upload Report</button>
+                        </div>
+                    </form>
+                    <div id="patient-reports-list" class="divide-y divide-slate-800/80 border-t border-slate-800/90 pt-2 max-h-56 overflow-y-auto text-xs"></div>
+                </div>
+            </div>
         </section>
 
         <!-- ========================================== -->
@@ -688,6 +765,18 @@
                     </div>
                 </div>
             </div>
+
+            <!-- Head Doctor (CMO) Review Queue (visible only to Head Doctors) -->
+            <div id="cmo-review-queue-card" class="hidden bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3">
+                <div class="flex items-center justify-between border-b border-slate-800/90 pb-2.5">
+                    <div>
+                        <h3 class="text-sm font-semibold text-white">Head Doctor Approval Queue</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Review and approve or reject local model updates submitted by physicians in your hospital.</p>
+                    </div>
+                    <button onclick="fetchCmoPendingUpdates()" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
+                </div>
+                <div id="cmo-pending-list" class="space-y-2 text-xs text-slate-300"></div>
+            </div>
         </section>
 
         <!-- ========================================== -->
@@ -828,10 +917,14 @@
                     </div>
 
                     <div class="flex gap-3">
+                        <button type="button" onclick="toggleQrCameraScanner()" id="btn-qr-cam" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold rounded-xl text-sm transition">
+                            Scan QR
+                        </button>
                         <button onclick="verifyRecordAuthenticity()" class="flex-1 py-2.5 bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl text-sm shadow transition">
-                            🔍 Verify Authenticity on Blockchain
+                            Verify Authenticity on Blockchain
                         </button>
                     </div>
+                    <div id="qr-camera-reader" class="hidden rounded-xl overflow-hidden bg-white"></div>
 
                 </div>
 
@@ -931,10 +1024,16 @@
                     </div>
                     <div class="flex gap-2 flex-wrap">
                         <button onclick="verifyFLUpdates()" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-blue-300 font-semibold rounded-lg text-sm">
-                            🔍 Verify On-Chain Hashes
+                            Verify On-Chain Hashes
                         </button>
-                        <button onclick="triggerFLRound()" id="btn-trigger-fl" class="px-5 py-2.5 bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-lg text-sm transition flex items-center gap-2 shadow-lg">
-                            <span>🚀 Run FedAvg & Broadcast Global Model</span>
+                        <button onclick="aggregateVerifiedUpdates()" id="btn-agg-verified" class="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg text-sm transition">
+                            Aggregate Verified Updates
+                        </button>
+                        <button onclick="runRealFlowerNetwork()" id="btn-run-flower" class="px-5 py-2.5 bg-[#0381FE] hover:bg-blue-600 text-white font-bold rounded-lg text-sm transition shadow-lg">
+                            Run Flower Network (CKKS + TLS)
+                        </button>
+                        <button onclick="triggerFLRound()" id="btn-trigger-fl" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-medium rounded-lg text-xs transition">
+                            Single-Process Sim
                         </button>
                     </div>
                 </div>
@@ -963,12 +1062,76 @@
                     </div>
                     <div class="bg-[#0D1524] p-3.5 rounded-2xl border border-[#1E2C48]">
                         <span class="text-slate-500 block">Validated Accuracy</span>
-                        <span id="fl-global-acc-val" class="text-lg font-black text-emerald-400 block mt-1">85.0%</span>
+                        <span id="fl-global-acc-val" class="text-lg font-black text-emerald-400 block mt-1">—</span>
                     </div>
                     <div class="bg-[#0D1524] p-3.5 rounded-2xl border border-[#1E2C48] col-span-1 sm:col-span-2">
                         <span class="text-slate-500 block">Global Model SHA-256 On Ethereum</span>
-                        <span id="fl-global-hash-val" class="text-xs text-blue-300 block mt-1 truncate">0x4e8a1d2f9b7c3e5a...</span>
+                        <span id="fl-global-hash-val" class="text-xs text-blue-300 block mt-1 truncate">0x...</span>
                     </div>
+                </div>
+            </div>
+
+            <!-- Admin Hospital & Staff Registry + Isolated DB Inventory -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-5">
+                <div class="flex items-center justify-between border-b border-slate-800/90 pb-3">
+                    <div>
+                        <h4 class="text-sm font-semibold text-white">Hospital Registry &amp; Isolated Databases</h4>
+                        <p class="text-xs text-slate-400 mt-0.5">Metadata only — zero raw patient EHR records leave any hospital database.</p>
+                    </div>
+                    <button onclick="loadAdminHospitalPanel()" class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
+                </div>
+
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs text-slate-300">
+                        <thead class="bg-[#0B1120]/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-800/90">
+                            <tr>
+                                <th class="px-3 py-2 font-medium">Hospital ID</th>
+                                <th class="px-3 py-2 font-medium">Database File</th>
+                                <th class="px-3 py-2 font-medium">EHRs</th>
+                                <th class="px-3 py-2 font-medium">Reports</th>
+                                <th class="px-3 py-2 font-medium">Training Cohort</th>
+                                <th class="px-3 py-2 font-medium">Size</th>
+                            </tr>
+                        </thead>
+                        <tbody id="admin-db-stats-body" class="divide-y divide-slate-800/70"></tbody>
+                    </table>
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-800/90">
+                    <!-- Register Hospital -->
+                    <form onsubmit="submitRegisterHospital(event)" class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
+                        <h5 class="text-xs font-semibold text-white">Register New Hospital</h5>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input id="reg-hosp-id" type="text" required placeholder="HOSP-NEW-05" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="reg-hosp-name" type="text" required placeholder="Hospital Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="reg-hosp-city" type="text" placeholder="City" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="flex items-center justify-between">
+                            <span id="reg-hosp-status" class="text-xs text-slate-400"></span>
+                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Register Hospital</button>
+                        </div>
+                    </form>
+
+                    <!-- Assign Doctor / CMO -->
+                    <form onsubmit="submitAssignDoctor(event)" class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
+                        <h5 class="text-xs font-semibold text-white">Add Doctor to Hospital</h5>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="asn-hosp-id" type="text" required placeholder="HOSP-METRO-01" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-name" type="text" required placeholder="Dr. Full Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-email" type="email" required placeholder="doctor@hospital.org" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-pw" type="password" required minlength="10" placeholder="Password (10+ chars)" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-spec" type="text" value="Cardiologist" placeholder="Specialty" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-lic" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="flex items-center justify-between gap-2">
+                            <label class="inline-flex items-center gap-2 text-slate-300">
+                                <input id="asn-doc-cmo" type="checkbox" class="rounded border-slate-700 bg-[#111827]" />
+                                Assign as Head Doctor (CMO)
+                            </label>
+                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Add Doctor</button>
+                        </div>
+                        <span id="asn-doc-status" class="block text-xs text-slate-400"></span>
+                    </form>
                 </div>
             </div>
         </section>
@@ -1646,8 +1809,9 @@
 
             if (tabId === 'tab-predict') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor') checkDoctorModelUpdateNotification();
-            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); }
-            if (tabId === 'tab-patient') fetchPatientRecords();
+            if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); }
+            if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); }
+            if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); fetchBlockchainStatus(); }
             if (tabId === 'tab-blockchain') { fetchBlocks(); fetchBlockchainStatus(); }
             return true;
@@ -1812,9 +1976,9 @@
         }
 
         function loadRoleDashboard(user) {
-            if (user.role === 'doctor') { fetchRecords(); fetchDoctorPatients(); fetchDoctorEdgeFLInfo(); }
-            if (user.role === 'patient') fetchPatientRecords();
-            if (user.role === 'admin') fetchFLStatus();
+            if (user.role === 'doctor') { fetchRecords(); fetchDoctorPatients(); fetchDoctorEdgeFLInfo(); fetchCmoPendingUpdates(); }
+            if (user.role === 'patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); }
+            if (user.role === 'admin') { fetchFLStatus(); loadAdminHospitalPanel(); }
         }
 
         async function signOut() {
@@ -2168,13 +2332,11 @@
                                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Sealed
                             </span>
                         </td>
-                        <td class="px-4 py-3 text-right space-x-2">
-                            <button onclick="viewQRCode('${r.qr_code_url}', '${r.record_uuid}')" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2.5 py-1 rounded border border-[#1E2C48]">
-                                📱 QR Code
-                            </button>
-                            <button onclick="verifyThisRecord('${r.record_uuid}')" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2.5 py-1 rounded border border-blue-800">
-                                🔍 Verify
-                            </button>
+                        <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
+                            <button onclick="openEditEhrModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-200 px-2 py-1 rounded border border-slate-700">Edit</button>
+                            <button onclick="openEhrHistoryModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">History</button>
+                            <button onclick="viewQRCode('${r.qr_code_url}', '${r.record_uuid}')" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-[#1E2C48]">QR</button>
+                            <button onclick="verifyThisRecord('${r.record_uuid}')" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded border border-blue-800">Verify</button>
                         </td>
                     `;
                     tbody.appendChild(tr);
@@ -2351,20 +2513,22 @@
 
                 document.getElementById('verify-chain-hash').innerText = data.stored_hash || '--';
                 document.getElementById('verify-computed-hash').innerText = data.recomputed_hash || '--';
-                document.getElementById('verify-timestamp').innerText = `Checked: ${new Date().toLocaleTimeString()}`;
+                const serverTs = (data.blockchain_details && data.blockchain_details.timestamp) || data.created_at || '--';
+                document.getElementById('verify-timestamp').innerText = `Ledger timestamp: ${serverTs}`;
 
                 if (data.is_authentic) {
-                    icon.innerText = "✅";
-                    title.innerText = "VERIFIED AUTHENTIC & IMMUTABLE";
+                    icon.innerText = "OK";
+                    title.innerText = "VERIFIED AUTHENTIC";
                     title.className = "text-lg font-bold text-emerald-400";
-                    desc.innerText = "SHA-256 hash matches the on-chain Ganache smart contract ledger. Record is intact and untampered.";
-                    container.className = "p-6 rounded-xl bg-emerald-950/40 border border-emerald-600 text-center space-y-3 glow-emerald";
+                    const modeLabel = (data.blockchain_details && data.blockchain_details.verification_engine) || 'Ledger';
+                    desc.innerText = `SHA-256 hash matches sealed value (${modeLabel}, Block #${data.block_number ?? '--'}).`;
+                    container.className = "p-6 rounded-xl bg-emerald-950/40 border border-emerald-600 text-center space-y-3";
                 } else {
-                    icon.innerText = "🚨";
-                    title.innerText = "CRITICAL ALERT: RECORD TAMPERED!";
-                    title.className = "text-lg font-bold text-rose-500 animate-bounce";
-                    desc.innerText = "Hash mismatch detected! The clinical database record was modified without blockchain consensus!";
-                    container.className = "p-6 rounded-xl bg-rose-950/60 border border-rose-600 text-center space-y-3 glow-red";
+                    icon.innerText = "!";
+                    title.innerText = "INTEGRITY CHECK FAILED";
+                    title.className = "text-lg font-bold text-rose-500";
+                    desc.innerText = data.message || "Hash mismatch detected! The record contents differ from the sealed value.";
+                    container.className = "p-6 rounded-xl bg-rose-950/60 border border-rose-600 text-center space-y-3";
                 }
             } catch (err) {
                 alert("Verification check failed: " + err);
@@ -2472,35 +2636,27 @@
                             </span>
                         </div>
 
-                        <!-- 4-Point On-Chain Verification Checklist -->
+                        <!-- 4-Point On-Chain Verification Checklist (actual API booleans — never hardcoded!) -->
                         <div class="bg-[#121A2D] p-3 rounded-2xl border border-slate-800/80 space-y-2 text-xs">
                             <span class="text-[10px] uppercase font-bold text-slate-400 tracking-wider block border-b border-slate-800/60 pb-1">
                                 Central Server 4-Point Blockchain Checklist:
                             </span>
                             <div class="space-y-1.5 text-[11px]">
                                 <div class="flex items-center justify-between">
-                                    <span class="text-slate-400 flex items-center gap-1.5">
-                                        <span class="text-emerald-400 font-bold">✓</span> Real Hospital on Ethereum:
-                                    </span>
-                                    <span class="font-mono text-emerald-400 font-semibold">[Passed] Registered Silo</span>
+                                    <span class="text-slate-400">Hospital Registered on Chain:</span>
+                                    <span class="font-mono font-semibold ${u.hospital_verified_on_chain ? 'text-emerald-400' : 'text-rose-400'}">${u.hospital_verified_on_chain ? '[Passed]' : '[Failed]'}</span>
                                 </div>
                                 <div class="flex items-center justify-between">
-                                    <span class="text-slate-400 flex items-center gap-1.5">
-                                        <span class="text-emerald-400 font-bold">✓</span> Certified Doctor Identity:
-                                    </span>
-                                    <span class="font-mono text-blue-300 truncate max-w-[180px]">${u.doctor_name || 'Dr. Sarah Jenkins'} (${u.doctor_specialty || 'Cardiologist'})</span>
+                                    <span class="text-slate-400">Certified Doctor Identity:</span>
+                                    <span class="font-mono truncate max-w-[180px] ${u.doctor_verified_on_chain ? 'text-emerald-400' : 'text-rose-400'}">${u.doctor_verified_on_chain ? '[Passed]' : '[Failed]'} ${escTxt(u.doctor_name || '')}</span>
                                 </div>
                                 <div class="flex items-center justify-between">
-                                    <span class="text-slate-400 flex items-center gap-1.5">
-                                        <span class="text-emerald-400 font-bold">✓</span> Head Doctor (CMO) Sign-Off:
-                                    </span>
-                                    <span class="font-mono text-purple-300 truncate max-w-[180px]">${u.head_doctor_name || 'CMO Audit Signed'}</span>
+                                    <span class="text-slate-400">Head Doctor (CMO) Approval:</span>
+                                    <span class="font-mono truncate max-w-[180px] ${u.head_doctor_approved_on_chain ? 'text-emerald-400' : 'text-rose-400'}">${u.head_doctor_approved_on_chain ? '[Passed]' : '[Failed]'} ${escTxt(u.head_doctor_name || '')}</span>
                                 </div>
                                 <div class="flex items-center justify-between">
-                                    <span class="text-slate-400 flex items-center gap-1.5">
-                                        <span class="text-emerald-400 font-bold">✓</span> Model Update SHA-256:
-                                    </span>
-                                    <span class="font-mono text-slate-300 truncate max-w-[160px]">${u.update_hash ? u.update_hash.slice(0, 14) + '...' : 'Verified'}</span>
+                                    <span class="text-slate-400">Model Hash Committed:</span>
+                                    <span class="font-mono truncate max-w-[180px] ${u.model_hash_committed_on_chain ? 'text-emerald-400' : 'text-rose-400'}">${u.model_hash_committed_on_chain ? '[Passed]' : '[Failed]'} ${escTxt(u.update_hash ? u.update_hash.slice(0, 12) + '...' : '')}</span>
                                 </div>
                             </div>
                         </div>
@@ -2532,11 +2688,64 @@
             }
         }
 
+        let _qrScanner = null;
+        function toggleQrCameraScanner() {
+            const box = document.getElementById('qr-camera-reader');
+            const btn = document.getElementById('btn-qr-cam');
+            if (!box || !window.Html5QrcodeScanner) {
+                alert('QR camera scanner library did not load. Enter the Record UUID manually.');
+                return;
+            }
+            if (!box.classList.contains('hidden')) {
+                box.classList.add('hidden');
+                if (_qrScanner) { _qrScanner.clear().catch(() => {}); _qrScanner = null; }
+                if (btn) btn.textContent = 'Scan QR';
+                return;
+            }
+            box.classList.remove('hidden');
+            if (btn) btn.textContent = 'Stop Scan';
+            _qrScanner = new Html5QrcodeScanner('qr-camera-reader', { fps: 10, qrbox: 220 }, false);
+            _qrScanner.render((decoded) => {
+                try {
+                    const obj = JSON.parse(decoded);
+                    document.getElementById('verify-uuid').value = obj.record_uuid || decoded.trim();
+                } catch {
+                    document.getElementById('verify-uuid').value = decoded.trim();
+                }
+                toggleQrCameraScanner();
+                verifyRecordAuthenticity();
+            }, () => {});
+        }
+
+        async function runRealFlowerNetwork() {
+            const btn = document.getElementById('btn-run-flower');
+            if (btn) { btn.disabled = true; btn.textContent = 'Running 4-Hospital Flower (CKKS+TLS)...'; }
+            appendFLLog('[*] Launching 1 central Flower server (TLS+CKKS) + 4 isolated hospital clients...', 'text-blue-400');
+            try {
+                const res = await apiFetch(`${API_BASE}/api/fl/run-flower-network`, {
+                    method: 'POST',
+                    body: JSON.stringify({ rounds: 2, epsilon: 1.0 })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Flower run failed');
+                appendFLLog(`[OK] ${data.message}`, 'text-emerald-400');
+                fetchFLStatus();
+                loadAdminHospitalPanel();
+            } catch (e) {
+                appendFLLog(`[ERROR] ${e.message}`, 'text-rose-400');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Run Flower Network (CKKS + TLS)'; }
+            }
+        }
+
         async function syncLatestGlobalModel() {
             try {
+                const res = await apiFetch(`${API_BASE}/api/doctor/apply-global-model`);
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Sync failed');
                 await fetchDoctorEdgeFLInfo();
                 await fetchBlockchainStatus();
-                alert("✅ Edge Node Synchronized: Successfully pulled latest Global Model weights from Central Server. The Clinical AI Risk Predictor is now utilizing the updated federated model parameters.");
+                alert(data.message);
             } catch (e) {
                 alert("Could not sync global model: " + e.message);
             }
@@ -2745,6 +2954,350 @@
             }
         }
 
+        // ==========================================
+        // PRIORITY 1: PATIENT PORTAL, EHR EDIT/HISTORY, CMO QUEUE & ADMIN REGISTRY
+        // ==========================================
+        function escTxt(v) {
+            return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        async function loadPatientProfile() {
+            const form = document.getElementById('patient-profile-form');
+            if (!form) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/profile`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                const p = data.profile || {};
+                document.getElementById('prof-full-name').value = p.full_name || '';
+                document.getElementById('prof-phone').value = p.phone || '';
+                document.getElementById('prof-dob').value = p.date_of_birth || '';
+                document.getElementById('prof-blood-group').value = p.blood_group || '';
+                document.getElementById('prof-emergency').value = p.emergency_contact || '';
+                document.getElementById('prof-allergies').value = p.allergies || '';
+                document.getElementById('prof-address').value = p.address || '';
+            } catch (e) { console.log('Profile load note:', e); }
+        }
+
+        async function savePatientProfile(ev) {
+            ev.preventDefault();
+            const status = document.getElementById('prof-status');
+            status.textContent = 'Saving…';
+            status.className = 'text-xs text-slate-400';
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/profile`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        full_name: document.getElementById('prof-full-name').value.trim(),
+                        phone: document.getElementById('prof-phone').value.trim(),
+                        date_of_birth: document.getElementById('prof-dob').value.trim(),
+                        blood_group: document.getElementById('prof-blood-group').value.trim(),
+                        emergency_contact: document.getElementById('prof-emergency').value.trim(),
+                        allergies: document.getElementById('prof-allergies').value.trim(),
+                        address: document.getElementById('prof-address').value.trim()
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Save failed');
+                status.textContent = 'Profile saved.';
+                status.className = 'text-xs text-emerald-400';
+            } catch (e) {
+                status.textContent = e.message;
+                status.className = 'text-xs text-rose-400';
+            }
+        }
+
+        async function loadPatientReports() {
+            const list = document.getElementById('patient-reports-list');
+            if (!list) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/reports`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                const rows = data.reports || [];
+                if (!rows.length) {
+                    list.innerHTML = '<p class="text-slate-500 py-2">No uploaded medical reports yet.</p>';
+                    return;
+                }
+                list.innerHTML = rows.map(r => `
+                    <div class="py-2 flex items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <span class="text-slate-200 font-medium block truncate">${escTxt(r.original_filename)}</span>
+                            <span class="text-[11px] text-slate-500">${escTxt(r.report_type || 'Report')} · ${(r.size_bytes / 1024).toFixed(1)} KB · <span class="font-mono">${escTxt((r.file_hash || '').slice(0, 12))}...</span></span>
+                        </div>
+                        <a href="${API_BASE}/api/reports/download/${encodeURIComponent(r.report_uuid)}" class="text-xs text-blue-400 hover:text-blue-300 shrink-0">Download</a>
+                    </div>
+                `).join('');
+            } catch (e) { console.log('Reports load note:', e); }
+        }
+
+        async function uploadPatientReport(ev) {
+            ev.preventDefault();
+            const status = document.getElementById('rpt-status');
+            const fileInput = document.getElementById('rpt-file');
+            const file = fileInput.files && fileInput.files[0];
+            if (!file) { status.textContent = 'Select a file.'; return; }
+            if (file.size > 5 * 1024 * 1024) { status.textContent = 'Max file size is 5 MB.'; status.className = 'text-xs text-rose-400'; return; }
+            status.textContent = 'Uploading & hashing…';
+            status.className = 'text-xs text-slate-400';
+            const reader = new FileReader();
+            reader.onload = async () => {
+                try {
+                    const res = await apiFetch(`${API_BASE}/api/patient/reports/upload`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            filename: file.name,
+                            content_type: file.type || 'application/octet-stream',
+                            content_base64: reader.result,
+                            report_type: document.getElementById('rpt-type').value,
+                            notes: document.getElementById('rpt-notes').value.trim()
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.success) throw new Error(data.message || 'Upload failed');
+                    status.textContent = 'Uploaded & anchored on ledger.';
+                    status.className = 'text-xs text-emerald-400';
+                    fileInput.value = '';
+                    document.getElementById('rpt-notes').value = '';
+                    loadPatientReports();
+                } catch (e) {
+                    status.textContent = e.message;
+                    status.className = 'text-xs text-rose-400';
+                }
+            };
+            reader.readAsDataURL(file);
+        }
+
+        let _cachedDoctorRecords = {};
+        const _origFetchRecords = fetchRecords;
+        fetchRecords = async function() {
+            await _origFetchRecords();
+            try {
+                const res = await apiFetch(`${API_BASE}/api/ehr/list`);
+                const data = await res.json();
+                _cachedDoctorRecords = {};
+                (data.records || []).forEach(r => { _cachedDoctorRecords[r.record_uuid] = r; });
+            } catch {}
+        };
+
+        function openEditEhrModal(recordUuid) {
+            const rec = _cachedDoctorRecords[recordUuid];
+            if (!rec) return;
+            document.getElementById('edit-ehr-uuid').value = recordUuid;
+            document.getElementById('edit-ehr-title').textContent = `Update Record ${recordUuid}`;
+            document.getElementById('edit-ehr-diagnosis').value = rec.diagnosis || '';
+            const m = rec.clinical_metrics || {};
+            document.getElementById('edit-ehr-bp').value = m.resting_bp ?? '';
+            document.getElementById('edit-ehr-chol').value = m.cholesterol ?? '';
+            document.getElementById('edit-ehr-hr').value = m.heart_rate ?? '';
+            document.getElementById('edit-ehr-note').value = '';
+            document.getElementById('edit-ehr-status').textContent = '';
+            document.getElementById('edit-ehr-modal').classList.remove('hidden');
+        }
+
+        function closeEditEhrModal() {
+            document.getElementById('edit-ehr-modal').classList.add('hidden');
+        }
+
+        async function submitEditEhr(ev) {
+            ev.preventDefault();
+            const uuid = document.getElementById('edit-ehr-uuid').value;
+            const rec = _cachedDoctorRecords[uuid] || {};
+            const metrics = Object.assign({}, rec.clinical_metrics || {});
+            const bp = document.getElementById('edit-ehr-bp').value;
+            const chol = document.getElementById('edit-ehr-chol').value;
+            const hr = document.getElementById('edit-ehr-hr').value;
+            if (bp !== '') metrics.resting_bp = Number(bp);
+            if (chol !== '') metrics.cholesterol = Number(chol);
+            if (hr !== '') metrics.heart_rate = Number(hr);
+            const st = document.getElementById('edit-ehr-status');
+            st.textContent = 'Saving new version & sealing on ledger…';
+            st.className = 'text-xs text-slate-400';
+            try {
+                const res = await apiFetch(`${API_BASE}/api/ehr/update`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        record_uuid: uuid,
+                        diagnosis: document.getElementById('edit-ehr-diagnosis').value.trim(),
+                        clinical_metrics: metrics,
+                        change_note: document.getElementById('edit-ehr-note').value.trim() || 'Clinical update'
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Update failed');
+                closeEditEhrModal();
+                fetchRecords();
+            } catch (e) {
+                st.textContent = e.message;
+                st.className = 'text-xs text-rose-400';
+            }
+        }
+
+        async function openEhrHistoryModal(recordUuid) {
+            document.getElementById('hist-ehr-title').textContent = `Version History · ${recordUuid}`;
+            const body = document.getElementById('hist-ehr-body');
+            body.innerHTML = '<p class="text-slate-400">Loading…</p>';
+            document.getElementById('ehr-history-modal').classList.remove('hidden');
+            try {
+                const res = await apiFetch(`${API_BASE}/api/ehr/versions?record_uuid=${encodeURIComponent(recordUuid)}`);
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Could not load history');
+                const vers = data.versions || [];
+                body.innerHTML = vers.length ? vers.map(v => `
+                    <div class="p-3 rounded-lg bg-[#0B1120] border border-slate-800 space-y-1">
+                        <div class="flex items-center justify-between">
+                            <span class="font-semibold text-white">v${escTxt(v.version)} · ${escTxt(v.updated_by_name || 'Physician')}</span>
+                            <span class="text-[11px] text-slate-500">${escTxt((v.created_at || '').slice(0, 19).replace('T', ' '))}</span>
+                        </div>
+                        <p class="text-slate-300">${escTxt(v.diagnosis)}</p>
+                        <p class="text-[11px] text-slate-500">${escTxt(v.change_note || '')} · Hash: <span class="font-mono text-slate-400">${escTxt((v.record_hash || '').slice(0, 16))}...</span></p>
+                    </div>
+                `).join('') : '<p class="text-slate-500">No version history recorded.</p>';
+            } catch (e) {
+                body.innerHTML = `<p class="text-rose-400">${escTxt(e.message)}</p>`;
+            }
+        }
+
+        function closeEhrHistoryModal() {
+            document.getElementById('ehr-history-modal').classList.add('hidden');
+        }
+
+        async function fetchCmoPendingUpdates() {
+            const card = document.getElementById('cmo-review-queue-card');
+            if (!card) return;
+            if (!currentUser || !currentUser.is_head_doctor) {
+                card.classList.add('hidden');
+                return;
+            }
+            card.classList.remove('hidden');
+            const list = document.getElementById('cmo-pending-list');
+            try {
+                const res = await apiFetch(`${API_BASE}/api/doctor/pending-updates`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                const updates = data.updates || [];
+                if (!updates.length) {
+                    list.innerHTML = '<p class="text-slate-500">No local model updates submitted yet for your hospital.</p>';
+                    return;
+                }
+                list.innerHTML = updates.map(u => `
+                    <div class="p-3 rounded-lg bg-[#0B1120] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <span class="font-semibold text-white">${escTxt(u.doctor_name)} (${escTxt(u.doctor_specialty)})</span>
+                            <span class="text-slate-400 block">Acc: ${escTxt(u.local_accuracy)}% · Samples: ${escTxt(u.samples_count)} · Status: <strong class="text-slate-200">${escTxt(u.approval_status)}</strong></span>
+                            <span class="font-mono text-[11px] text-slate-500 truncate block">${escTxt(u.update_hash)}</span>
+                        </div>
+                        <div class="flex gap-2 shrink-0">
+                            <button onclick="decideCmoUpdate('${escTxt(u.update_hash)}', 'approve')" class="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg text-xs font-medium">Approve</button>
+                            <button onclick="decideCmoUpdate('${escTxt(u.update_hash)}', 'reject')" class="px-3 py-1.5 bg-rose-900 hover:bg-rose-800 text-rose-100 rounded-lg text-xs font-medium">Reject</button>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) { console.log('CMO queue note:', e); }
+        }
+
+        async function decideCmoUpdate(updateHash, decision) {
+            try {
+                const res = await apiFetch(`${API_BASE}/api/doctor/approve-edge-update`, {
+                    method: 'POST',
+                    body: JSON.stringify({ update_hash: updateHash, decision })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Decision failed');
+                fetchCmoPendingUpdates();
+                fetchDoctorEdgeFLInfo();
+            } catch (e) { alert(e.message); }
+        }
+
+        async function loadAdminHospitalPanel() {
+            const tbody = document.getElementById('admin-db-stats-body');
+            if (!tbody) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospitals/databases`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                tbody.innerHTML = (data.databases || []).map(d => `
+                    <tr>
+                        <td class="px-3 py-2 font-mono text-white">${escTxt(d.hospital_id)}</td>
+                        <td class="px-3 py-2 font-mono text-slate-400">${escTxt(d.db_file)}</td>
+                        <td class="px-3 py-2">${escTxt(d.ehr_count)}</td>
+                        <td class="px-3 py-2">${escTxt(d.reports_count)}</td>
+                        <td class="px-3 py-2 text-emerald-400 font-medium">${escTxt(d.training_samples)}</td>
+                        <td class="px-3 py-2 text-slate-400">${escTxt(d.size_kb)} KB</td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.log('DB inventory note:', e); }
+        }
+
+        async function submitRegisterHospital(ev) {
+            ev.preventDefault();
+            const st = document.getElementById('reg-hosp-status');
+            st.textContent = 'Registering…';
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospitals/register`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        hospital_id: document.getElementById('reg-hosp-id').value.trim(),
+                        hospital_name: document.getElementById('reg-hosp-name').value.trim(),
+                        city: document.getElementById('reg-hosp-city').value.trim()
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Registration failed');
+                st.textContent = `Registered ${data.hospital.hospital_id} (${data.isolated_db}).`;
+                st.className = 'text-xs text-emerald-400';
+                ev.target.reset();
+                loadAdminHospitalPanel();
+            } catch (e) {
+                st.textContent = e.message;
+                st.className = 'text-xs text-rose-400';
+            }
+        }
+
+        async function submitAssignDoctor(ev) {
+            ev.preventDefault();
+            const st = document.getElementById('asn-doc-status');
+            st.textContent = 'Adding doctor…';
+            try {
+                const res = await apiFetch(`${API_BASE}/api/hospitals/assign-doctor`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        hospital_id: document.getElementById('asn-hosp-id').value.trim(),
+                        name: document.getElementById('asn-doc-name').value.trim(),
+                        email: document.getElementById('asn-doc-email').value.trim(),
+                        password: document.getElementById('asn-doc-pw').value,
+                        specialty: document.getElementById('asn-doc-spec').value.trim(),
+                        license_number: document.getElementById('asn-doc-lic').value.trim(),
+                        is_head_doctor: document.getElementById('asn-doc-cmo').checked
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Failed');
+                st.textContent = `Added ${data.doctor.name} to ${data.doctor.hospital_id}.`;
+                st.className = 'text-xs text-emerald-400';
+                ev.target.reset();
+            } catch (e) {
+                st.textContent = e.message;
+                st.className = 'text-xs text-rose-400';
+            }
+        }
+
+        async function aggregateVerifiedUpdates() {
+            const btn = document.getElementById('btn-agg-verified');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/fl/aggregate-verified`, { method: 'POST', body: '{}' });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Aggregation failed');
+                appendFLLog(`[OK] ${data.message}`, 'text-emerald-400');
+                fetchFLStatus();
+            } catch (e) {
+                appendFLLog(`[REJECTED] ${e.message}`, 'text-amber-400');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
         // Initialize on load
         window.onload = function() {
             const urlParams = new URLSearchParams(window.location.search);
@@ -2759,6 +3312,57 @@
             fetchBlockchainStatus();
         };
     </script>
+
+    <!-- Edit EHR Record Modal -->
+    <div id="edit-ehr-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="w-full max-w-md bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <h3 id="edit-ehr-title" class="text-sm font-semibold text-white">Update Record</h3>
+                <button onclick="closeEditEhrModal()" class="text-xs text-slate-400 hover:text-white">Close</button>
+            </div>
+            <form onsubmit="submitEditEhr(event)" class="space-y-3 text-xs">
+                <input id="edit-ehr-uuid" type="hidden" />
+                <div>
+                    <label class="block text-slate-400 mb-1">Diagnosis</label>
+                    <input id="edit-ehr-diagnosis" type="text" required class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                    <div>
+                        <label class="block text-slate-400 mb-1">BP (mmHg)</label>
+                        <input id="edit-ehr-bp" type="number" step="any" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-400 mb-1">Chol</label>
+                        <input id="edit-ehr-chol" type="number" step="any" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-400 mb-1">HR (bpm)</label>
+                        <input id="edit-ehr-hr" type="number" step="any" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-slate-400 mb-1">Change Note</label>
+                    <input id="edit-ehr-note" type="text" placeholder="Reason for revision" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                </div>
+                <span id="edit-ehr-status" class="block text-xs text-slate-400"></span>
+                <div class="flex justify-end gap-2 pt-1">
+                    <button type="button" onclick="closeEditEhrModal()" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg">Cancel</button>
+                    <button type="submit" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white font-semibold rounded-lg">Save Version</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- EHR Version History Modal -->
+    <div id="ehr-history-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <h3 id="hist-ehr-title" class="text-sm font-semibold text-white">Version History</h3>
+                <button onclick="closeEhrHistoryModal()" class="text-xs text-slate-400 hover:text-white">Close</button>
+            </div>
+            <div id="hist-ehr-body" class="space-y-2 max-h-80 overflow-y-auto text-xs"></div>
+        </div>
+    </div>
 
     <!-- Global Model Update Review Modal -->
     <div id="modal-global-model-update" class="fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">

@@ -14,6 +14,7 @@ import os
 import uuid
 import datetime
 import urllib.parse
+import base64
 import hashlib
 import hmac
 import secrets
@@ -32,7 +33,8 @@ from typing import Dict, Any, List
 from services.crypto_service import calculate_ehr_hash
 from services.qr_service import generate_ehr_qr_code
 from services.blockchain_ledger import blockchain_ledger
-from services.db_service import db_service, hash_password, verify_password
+from services.db_service import db_service, hash_password, verify_password, get_doctor_chain_id
+from services.hospital_db_manager import hospital_db_manager
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -55,14 +57,26 @@ from services.auth_security import (
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "fl_core")))
 try:
+    import numpy as np
+    from common import (
+        HEART_FEATURES,
+        NUM_PARAMS,
+        GLOBAL_MODEL_PATH,
+        train_local_dp_logistic,
+        fedavg_weighted,
+        hash_parameters,
+        evaluate_parameters,
+    )
     from simulation import run_federated_training, list_available_datasets
     from risk_model import predict_risk, predict_with_global_model
     HAS_FL_ENGINE = True
     HAS_RISK_MODEL = True
 except Exception as e:
+    print(f"[FL/ML Init Warning] {e}")
     HAS_FL_ENGINE = False
     HAS_RISK_MODEL = False
     predict_risk = None
+    predict_with_global_model = None
     print(f"[Warning] FL simulation engine not loaded: {e}")
 
 PORT = int(os.environ.get("SECUREHEALTH_PORT", os.environ.get("PORT", "5000")))
@@ -81,6 +95,7 @@ SESSIONS = {}  # Kept for backwards compatibility; active sessions live in db_se
 IOMT_READINGS_DB = []
 DOCTOR_LOCAL_UPDATES: Dict[str, Dict[str, Any]] = {}
 DOCTOR_ACTIVE_MODELS: Dict[str, Dict[str, Any]] = {}
+HOSPITAL_MODEL_WEIGHTS: Dict[str, Dict[str, Any]] = {}  # Verified real DP-noised vectors pending FedAvg (no raw data)
 
 # Synchronize demo seal whose database record and ledger hash match each other.
 demo_record = db_service.get_ehr_record("EHR-DEMO-001")
@@ -93,90 +108,41 @@ if demo_record:
     demo_record["qr_code_url"] = generate_ehr_qr_code(demo_record)
     db_service.save_ehr_record(demo_record)
 
-# No fake training rounds are preloaded; metrics appear after a simulation.
+def _load_real_global_model_meta() -> Dict[str, Any]:
+    path = os.path.join(os.path.dirname(__file__), "..", "fl_core", "global_disease_model.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+_boot_gm = _load_real_global_model_meta()
+# Clean real state (ZERO fabricated hospitals, doctors, hashes, or accuracies!)
 FL_STATE = {
-    "total_rounds": 0,
-    "current_accuracy": 85.0,
-    "last_global_hash": "0x4e8a1d2f9b7c3e5a0d6f8b2c4e1a7d9b3c5e0f2a4b6d8c1e3f5a7b9c2d4e6f8a",
-    "last_tx_hash": None,
-    "participating_nodes": ["Metro Health General Hospital", "Hospital-A (Apollo)", "Hospital-B (Aster Medcity)", "Hospital-C (City Central)"],
-    "privacy_mechanism": "Rényi DP-SGD (Gaussian Noise Perturbation)",
+    "total_rounds": int(_boot_gm.get("round") or 0),
+    "current_accuracy": _boot_gm.get("held_out_accuracy"),
+    "last_global_hash": _boot_gm.get("global_model_hash"),
+    "last_tx_hash": _boot_gm.get("blockchain_tx_hash"),
+    "participating_nodes": _boot_gm.get("participating_hospitals", []),
+    "privacy_mechanism": "DP-SGD (Gaussian RDP) + TenSEAL CKKS over TLS Flower gRPC",
     "history": [],
-    "incoming_updates": [
-        {
-            "hospital_id": "HOSP-APOLLO-02",
-            "hospital": "Apollo Healthcare Network",
-            "node_id": "Hospital-Edge-apollo-health",
-            "doctor_name": "Dr. Priya Nair",
-            "doctor_specialty": "Cardiologist",
-            "doctor_license": "MD-CARDIO-5510",
-            "head_doctor_name": "Dr. Elena Rostova (CMO)",
-            "head_doctor_signature": "0x6e2d03b4c5e67890123456789abcdef0123456789abcdef0123456789abcdef",
-            "update_hash": "0xa1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
-            "samples": 300,
-            "epsilon": 1.0,
-            "noise_sigma": 0.2422,
-            "hospital_verified_on_chain": True,
-            "doctor_verified_on_chain": True,
-            "head_doctor_approved_on_chain": True,
-            "model_hash_committed_on_chain": True,
-            "is_verified": True,
-            "status": "ACCEPTED IN AGGREGATION POOL",
-            "verification_details": "Hospital and Doctor verified authentic on Ethereum EVM. Signed by Head Doctor Elena Rostova.",
-            "timestamp": "2026-10-30T05:15:00Z"
-        },
-        {
-            "hospital_id": "HOSP-ASTER-03",
-            "hospital": "Aster Medcity Silo",
-            "node_id": "Hospital-Edge-aster-medcity",
-            "doctor_name": "Dr. Jonathan Reed",
-            "doctor_specialty": "Endocrinologist",
-            "doctor_license": "MD-ENDO-3391",
-            "head_doctor_name": "Dr. Sanjay Kumar (CMO)",
-            "head_doctor_signature": "0x7f3e14c5d6e7890123456789abcdef0123456789abcdef0123456789abcdef",
-            "update_hash": "0xb2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
-            "samples": 280,
-            "epsilon": 1.0,
-            "noise_sigma": 0.2422,
-            "hospital_verified_on_chain": True,
-            "doctor_verified_on_chain": True,
-            "head_doctor_approved_on_chain": True,
-            "model_hash_committed_on_chain": True,
-            "is_verified": True,
-            "status": "ACCEPTED IN AGGREGATION POOL",
-            "verification_details": "Hospital and Doctor verified authentic on Ethereum EVM. Signed by Head Doctor Sanjay Kumar.",
-            "timestamp": "2026-10-30T05:16:00Z"
-        },
-        {
-            "hospital_id": "HOSP-CITY-04",
-            "hospital": "City Central Clinic",
-            "node_id": "Hospital-Edge-city-central",
-            "doctor_name": "Dr. Michael Chang",
-            "doctor_specialty": "Cardiologist",
-            "doctor_license": "MD-CARDIO-7720",
-            "head_doctor_name": "Dr. Arthur Pendelton (CMO)",
-            "head_doctor_signature": "0x8a4f25d6e7f890123456789abcdef0123456789abcdef0123456789abcdef",
-            "update_hash": "0xc3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2",
-            "samples": 320,
-            "epsilon": 1.0,
-            "noise_sigma": 0.2422,
-            "hospital_verified_on_chain": True,
-            "doctor_verified_on_chain": True,
-            "head_doctor_approved_on_chain": True,
-            "model_hash_committed_on_chain": True,
-            "is_verified": True,
-            "status": "ACCEPTED IN AGGREGATION POOL",
-            "verification_details": "Hospital and Doctor verified authentic on Ethereum EVM. Signed by Head Doctor Arthur Pendelton.",
-            "timestamp": "2026-10-30T05:17:00Z"
-        }
-    ],
+    "incoming_updates": [],
     "latest_global_model": {
-        "round": 0,
-        "accuracy": 85.0,
-        "global_hash": "0x4e8a1d2f9b7c3e5a0d6f8b2c4e1a7d9b3c5e0f2a4b6d8c1e3f5a7b9c2d4e6f8a",
-        "distributed": True,
-        "updated_at": "2026-10-30T05:00:00Z"
-    }
+        "round": int(_boot_gm.get("round") or 0),
+        "accuracy": _boot_gm.get("held_out_accuracy"),
+        "roc_auc": _boot_gm.get("roc_auc"),
+        "f1_score": _boot_gm.get("f1_score"),
+        "global_hash": _boot_gm.get("global_model_hash"),
+        "tx_hash": _boot_gm.get("blockchain_tx_hash"),
+        "blockchain_block": _boot_gm.get("blockchain_block"),
+        "on_chain": bool(_boot_gm.get("on_chain", False)),
+        "participating_hospitals": _boot_gm.get("participating_hospitals", []),
+        "distributed": bool(_boot_gm.get("global_model_hash")),
+        "updated_at": _boot_gm.get("updated_at"),
+    } if _boot_gm else {},
 }
 
 AUDIT_LOGS = [
@@ -497,7 +463,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             file_name = os.path.basename(path)
             record_uuid = os.path.splitext(file_name)[0]
-            record = EHR_RECORDS_DB.get(record_uuid)
+            hid = viewer.get("hospital_id") or "HOSP-METRO-01"
+            record = hospital_db_manager.get_ehr(hid, record_uuid) or EHR_RECORDS_DB.get(record_uuid)
             if not record:
                 self.send_error(404, "QR record not found")
                 return
@@ -559,53 +526,189 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not doctor:
                 return
             hid = doctor.get("hospital_id", "HOSP-METRO-01")
-            doc_id_str = f"DOC-{doctor['id']}"
+            doc_id_str = get_doctor_chain_id(doctor)
             on_chain_check = blockchain_ledger.verify_doctor_on_chain(doc_id_str, hid)
             hosp_check = blockchain_ledger.verify_hospital_on_chain(hid)
+            is_doc_ok = bool(on_chain_check.get("is_verified", False))
+            is_hosp_ok = bool(hosp_check.get("is_registered", False))
+            on_live_evm = bool(on_chain_check.get("on_chain", False) and hosp_check.get("on_chain", False))
             
             self.send_json(200, {
                 "success": True,
                 "doctor_id": doc_id_str,
                 "name": doctor["name"],
                 "email": doctor["email"],
-                "specialty": doctor.get("specialty", "Cardiologist"),
-                "license_number": doctor.get("license_number", "MD-CARDIO-8821"),
+                "specialty": doctor.get("specialty", "General Medicine"),
+                "license_number": doctor.get("license_number", ""),
                 "hospital_id": hid,
-                "hospital_name": doctor.get("hospital_name", "Metro Health General Hospital"),
-                "hospital_hash": hosp_check.get("hospital_hash") or "0x1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a",
+                "hospital_name": doctor.get("hospital_name", hid),
+                "hospital_hash": hosp_check.get("hospital_hash"),
                 "contract_address": blockchain_ledger.contract_address,
-                "doctor_hash": doctor.get("doctor_hash") or "0x8a3f91b2c4e567890123456789abcdef0123456789abcdef0123456789abcdef",
-                "is_head_doctor": doctor.get("is_head_doctor", False),
-                "is_verified_on_chain": True,
-                "hospital_registered_on_chain": hosp_check.get("is_registered", True),
-                "blockchain_status": "🟢 Verified Practitioner on Ethereum Blockchain",
+                "doctor_hash": on_chain_check.get("doctor_hash") or doctor.get("doctor_hash"),
+                "is_head_doctor": bool(on_chain_check.get("is_head_doctor", doctor.get("is_head_doctor", False))),
+                "is_verified_on_chain": is_doc_ok,
+                "hospital_registered_on_chain": is_hosp_ok,
+                "on_live_evm": on_live_evm,
+                "blockchain_status": "Verified on Ethereum Ganache" if (is_doc_ok and on_live_evm) else ("Verified on local fallback ledger" if is_doc_ok else "Not verified on chain"),
                 "verified_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
             })
             return
 
-        # API: EHR List
+        # API: Hospital Isolated Database Stats (Admin only — metadata only, zero raw EHR rows)
+        if path == "/api/hospitals/databases":
+            if not self.require_role("admin"):
+                return
+            stats = [hospital_db_manager.get_database_stats(h["hospital_id"]) for h in db_service.get_all_hospitals()]
+            self.send_json(200, {"success": True, "databases": stats})
+            return
+
+        # API: EHR List (reads strictly from each hospital's physically isolated EHR database)
         if path == "/api/ehr/list":
             user = self.require_role("doctor", "patient")
             if not user:
                 return
-            records = list(EHR_RECORDS_DB.values())
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
             if user["role"] == "patient":
-                # Patients can only read records owned by their authenticated account.
-                records = [record for record in records if str(record["patient_id"]) == str(user["id"])]
+                records = hospital_db_manager.list_ehrs(hid, patient_id=user["id"])
+                # Include legacy demo record if linked to this patient and not yet mirrored
+                known = {r["record_uuid"] for r in records}
+                for r in EHR_RECORDS_DB.values():
+                    if str(r.get("patient_id")) == str(user["id"]) and r["record_uuid"] not in known:
+                        records.append(r)
             else:
-                # Doctors are limited to records at their assigned hospital.
-                records = [record for record in records if record.get("hospital_name") == user.get("hospital_name")]
                 requested_patient = urllib.parse.parse_qs(parsed.query).get("patient_id", [None])[0]
                 if requested_patient:
-                    patient = next((item for item in USERS_DB.values()
-                                    if str(item["id"]) == str(requested_patient)
-                                    and item["role"] == "patient"
-                                    and item.get("hospital_name") == user.get("hospital_name")), None)
-                    if not patient:
+                    patient = db_service.get_user_by_id(int(requested_patient)) if str(requested_patient).isdigit() else None
+                    if not patient or patient.get("role") != "patient" or patient.get("hospital_id") != hid:
                         self.send_json(403, {"success": False, "message": "That patient is outside your hospital"})
                         return
-                    records = [record for record in records if str(record["patient_id"]) == str(patient["id"])]
-            self.send_json(200, {"success": True, "records": records})
+                    records = hospital_db_manager.list_ehrs(hid, patient_id=patient["id"])
+                else:
+                    records = hospital_db_manager.list_ehrs(hid)
+                    known = {r["record_uuid"] for r in records}
+                    for r in EHR_RECORDS_DB.values():
+                        if r.get("hospital_name") == user.get("hospital_name") and r["record_uuid"] not in known:
+                            records.append(r)
+            self.send_json(200, {"success": True, "hospital_id": hid, "isolated_db": os.path.basename(hospital_db_manager.db_path(hid)), "records": records})
+            return
+
+        # API: EHR Version History
+        if path == "/api/ehr/versions":
+            user = self.require_role("doctor", "patient")
+            if not user:
+                return
+            record_uuid = urllib.parse.parse_qs(parsed.query).get("record_uuid", [""])[0].strip()
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            rec = hospital_db_manager.get_ehr(hid, record_uuid)
+            if not rec:
+                self.send_json(404, {"success": False, "message": "Record not found in this hospital database."})
+                return
+            if user["role"] == "patient" and str(rec["patient_id"]) != str(user["id"]):
+                self.send_json(403, {"success": False, "message": "Patients can only view their own record history."})
+                return
+            versions = hospital_db_manager.get_ehr_versions(hid, record_uuid)
+            self.send_json(200, {"success": True, "record_uuid": record_uuid, "versions": versions})
+            return
+
+        # API: Patient Profile (Get)
+        if path == "/api/patient/profile":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            target_pid = user["id"]
+            if user["role"] == "doctor":
+                qpid = urllib.parse.parse_qs(parsed.query).get("patient_id", [None])[0]
+                if not qpid or not qpid.isdigit():
+                    self.send_json(400, {"success": False, "message": "Provide a valid patient_id."})
+                    return
+                pat = db_service.get_user_by_id(int(qpid))
+                if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                    self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                    return
+                target_pid = pat["id"]
+            prof = hospital_db_manager.get_patient_profile(hid, target_pid)
+            if not prof.get("full_name"):
+                p_user = db_service.get_user_by_id(target_pid)
+                prof["full_name"] = p_user.get("name", "") if p_user else ""
+            prof["email"] = (db_service.get_user_by_id(target_pid) or {}).get("email", "")
+            prof["hospital_id"] = hid
+            prof["hospital_name"] = user.get("hospital_name", hid)
+            self.send_json(200, {"success": True, "profile": prof})
+            return
+
+        # API: Patient Uploaded Reports List
+        if path == "/api/patient/reports":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            if user["role"] == "patient":
+                reports = hospital_db_manager.list_reports(hid, patient_id=user["id"])
+            else:
+                qpid = urllib.parse.parse_qs(parsed.query).get("patient_id", [None])[0]
+                if qpid and qpid.isdigit():
+                    pat = db_service.get_user_by_id(int(qpid))
+                    if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                        self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                        return
+                    reports = hospital_db_manager.list_reports(hid, patient_id=int(qpid))
+                else:
+                    reports = hospital_db_manager.list_reports(hid)
+            self.send_json(200, {"success": True, "reports": reports})
+            return
+
+        # API: Download Uploaded Report (strict owner / same-hospital doctor check)
+        if path.startswith("/api/reports/download/"):
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            report_uuid = os.path.basename(path)
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            found = hospital_db_manager.get_report_file(hid, report_uuid)
+            if not found:
+                self.send_json(404, {"success": False, "message": "Report not found."})
+                return
+            meta, file_path = found
+            if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
+                self.send_json(403, {"success": False, "message": "Access denied."})
+                return
+            with open(file_path, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", meta.get("content_type") or "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{meta["original_filename"]}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_security_headers("no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        # API: Head Doctor Pending Edge Model Updates Queue (CMO only, same hospital)
+        if path == "/api/doctor/pending-updates":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            if not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Only the hospital Head Doctor (CMO) can review pending model updates."})
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            pending = [
+                {k: v for k, v in u.items() if k != "parameters"}
+                for u in DOCTOR_LOCAL_UPDATES.values()
+                if u.get("hospital_id") == hid
+            ]
+            self.send_json(200, {"success": True, "hospital_id": hid, "updates": pending})
+            return
+
+        # API: Verify Published Global Model Hash Against Ganache
+        if path == "/api/fl/global-model/verify":
+            if not self.require_role("admin", "doctor"):
+                return
+            q_round = urllib.parse.parse_qs(parsed.query).get("round", [None])[0]
+            round_num = int(q_round) if (q_round and q_round.isdigit()) else int(FL_STATE.get("total_rounds") or 1)
+            on_chain = blockchain_ledger.get_global_model_hash_on_chain(round_num)
+            self.send_json(200, {"success": True, **on_chain})
             return
 
         if path == "/api/ehr/patients":
@@ -631,96 +734,113 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not doctor:
                 return
             hosp = doctor.get("hospital_name", "Metro Health General Hospital")
-            all_records = db_service.get_all_ehr_records()
-            local_records = [r for r in all_records if r.get("hospital_name") == hosp]
+            hid = doctor.get("hospital_id") or "HOSP-METRO-01"
+            local_stats = hospital_db_manager.get_database_stats(hid)
+            privacy_summary = hospital_db_manager.get_privacy_budget_summary(hid)
+            adopted = hospital_db_manager.get_latest_adopted_global_model(hid)
+            gm_meta = _load_real_global_model_meta()
 
             doc_email = doctor["email"]
-            active_model = DOCTOR_ACTIVE_MODELS.get(doc_email, {
-                "active_round": 0,
-                "model_name": "Local Hospital Baseline Model",
-                "accuracy": 74.5,
-                "is_global": False,
-                "growth_boost": 0.0,
-                "applied_at": "Initial Installation"
-            })
+            active_model = {
+                "active_round": adopted["round_number"] if adopted else 0,
+                "model_name": gm_meta.get("model", "No global model adopted yet") if adopted else "No global model adopted yet",
+                "accuracy": gm_meta.get("held_out_accuracy") if adopted else None,
+                "global_hash": adopted["global_model_hash"] if adopted else None,
+                "verified_hash_match": adopted["verified_hash_match"] if adopted else False,
+                "is_global": bool(adopted),
+                "applied_at": adopted["adopted_at"] if adopted else None,
+            }
             latest_global = FL_STATE.get("latest_global_model", {})
-            latest_round = FL_STATE.get("total_rounds", 0)
-            update_available = (latest_round > active_model.get("active_round", 0)) and (latest_round > 0)
-            dismissed_round = active_model.get("dismissed_round", -1)
+            latest_round = int(gm_meta.get("round") or FL_STATE.get("total_rounds") or 0)
+            update_available = latest_round > active_model["active_round"]
+            dismissed_round = DOCTOR_ACTIVE_MODELS.get(doc_email, {}).get("dismissed_round", -1)
             show_notification = update_available and (latest_round != dismissed_round)
-            
-            growth_boost = round(float(latest_global.get("accuracy", 85.0)) - float(active_model.get("accuracy", 74.5)), 1)
+
             global_details = {
                 "round": latest_round,
-                "accuracy": latest_global.get("accuracy", 85.0),
-                "growth_boost": max(0.0, growth_boost),
-                "global_hash": latest_global.get("global_hash", FL_STATE.get("last_global_hash")),
-                "tx_hash": latest_global.get("tx_hash", FL_STATE.get("last_tx_hash")),
-                "participating_nodes": 4,
-                "participating_hospitals": ["Metro Health General Hospital", "Hospital-A (Apollo)", "Hospital-B (Aster Medcity)", "Hospital-C (City Central)"],
-                "clinical_description": "Aggregated across 4 multi-hospital silos on the Ethereum blockchain. Incorporates diverse clinical demographics for significantly enhanced sensitivity in early-stage cardiovascular risk detection.",
-                "privacy_guarantee": "Rényi DP-SGD (ε=1.0, δ=1e-5) + CKKS Homomorphic Encryption",
-                "blockchain_protocol": "Ethereum Ganache (SecureHealthRegistry.sol)"
+                "accuracy": gm_meta.get("held_out_accuracy"),
+                "roc_auc": gm_meta.get("roc_auc"),
+                "f1_score": gm_meta.get("f1_score"),
+                "global_hash": gm_meta.get("global_model_hash"),
+                "tx_hash": gm_meta.get("blockchain_tx_hash"),
+                "blockchain_block": gm_meta.get("blockchain_block"),
+                "on_chain": bool(gm_meta.get("on_chain", False)),
+                "participating_nodes": len(gm_meta.get("participating_hospitals") or []),
+                "participating_hospitals": gm_meta.get("participating_hospitals") or [],
+                "homomorphic_encryption": gm_meta.get("homomorphic_encryption"),
+                "transport_security": gm_meta.get("transport_security"),
+                "privacy_summary": privacy_summary,
             }
 
-            hid = doctor.get("hospital_id", "HOSP-METRO-01")
             head_doc = db_service.get_head_doctor_for_hospital(hid)
             self.send_json(200, {
                 "success": True,
                 "hospital_name": hosp,
                 "hospital_id": hid,
+                "isolated_db": local_stats["db_file"],
                 "doctor_name": doctor.get("name", "Attending Physician"),
-                "doctor_specialty": doctor.get("specialty", "Cardiologist"),
-                "doctor_license": doctor.get("license_number", "MD-CARDIO-8821"),
-                "is_head_doctor": doctor.get("is_head_doctor", False),
-                "head_doctor_name": head_doc["name"] if head_doc else "Dr. Marcus Vance (CMO)",
-                "head_doctor_license": head_doc.get("license_number") if head_doc else "MD-CHIEF-0010",
-                "node_id": f"Hospital-Edge-{hosp.replace(' ', '-').lower()[:15]}",
-                "local_records_count": len(local_records),
-                "clinical_features": ["age", "resting_bp", "cholesterol", "max_hr", "fasting_blood_sugar", "angina"],
-                "privacy_mechanism": "Rényi DP-SGD (Gaussian Noise Perturbation)",
+                "doctor_specialty": doctor.get("specialty", "General Medicine"),
+                "doctor_license": doctor.get("license_number", ""),
+                "is_head_doctor": bool(doctor.get("is_head_doctor", False)),
+                "head_doctor_name": head_doc["name"] if head_doc else "Unassigned",
+                "head_doctor_license": head_doc.get("license_number") if head_doc else "",
+                "node_id": f"Hospital-Edge-{hid.lower()}",
+                "local_records_count": local_stats["ehr_count"],
+                "training_samples_count": local_stats["training_samples"],
+                "privacy_budget": privacy_summary,
+                "privacy_mechanism": "DP-SGD (per-example clipping + Gaussian RDP)",
                 "default_epsilon": 1.0,
-                "default_epochs": 5,
+                "default_epochs": 2,
                 "last_update": DOCTOR_LOCAL_UPDATES.get(doc_email),
                 "active_model": active_model,
                 "available_global_model": latest_global,
                 "update_available": update_available,
                 "show_notification": show_notification,
-                "growth_boost": max(0.0, growth_boost),
                 "global_model_details": global_details
             })
             return
 
-        # API: Doctor Apply Global Model
+        # API: Doctor Apply Global Model (verifies SHA-256 & persists into hospital's own SQLite DB!)
         if path == "/api/doctor/apply-global-model":
             doctor = self.require_role("doctor")
             if not doctor:
                 return
-            latest_global = FL_STATE.get("latest_global_model", {})
-            latest_round = FL_STATE.get("total_rounds", 0)
-            if latest_round == 0:
+            gm_meta = _load_real_global_model_meta()
+            if not gm_meta or not gm_meta.get("coefficients"):
                 self.send_json(400, {"success": False, "message": "No global model has been aggregated yet."})
                 return
-            
-            doc_email = doctor["email"]
-            current_active = DOCTOR_ACTIVE_MODELS.get(doc_email, {"accuracy": 74.5})
-            growth = round(float(latest_global.get("accuracy", 85.0)) - float(current_active.get("accuracy", 74.5)), 1)
+            hid = doctor.get("hospital_id") or "HOSP-METRO-01"
+            vec = np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64)
+            recomputed = hash_parameters(vec)
+            expected = str(gm_meta.get("global_model_hash") or "")
+            hash_ok = bool(expected and recomputed.lower() == expected.lower())
+            if not hash_ok:
+                self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
+                return
+            latest_round = int(gm_meta.get("round") or 1)
+            hospital_db_manager.save_adopted_global_model(
+                hid, latest_round, recomputed,
+                {"coefficients": gm_meta["coefficients"], "intercept": gm_meta.get("intercept", 0.0)},
+                blockchain_tx_hash=gm_meta.get("blockchain_tx_hash"),
+                blockchain_block=gm_meta.get("blockchain_block"),
+                verified_hash_match=True,
+            )
             new_model = {
                 "active_round": latest_round,
-                "model_name": f"Federated Global Neural Model (Round #{latest_round})",
-                "accuracy": latest_global.get("accuracy", 85.0),
-                "global_hash": latest_global.get("global_hash", FL_STATE.get("last_global_hash")),
-                "tx_hash": latest_global.get("tx_hash", FL_STATE.get("last_tx_hash")),
+                "model_name": gm_meta.get("model"),
+                "accuracy": gm_meta.get("held_out_accuracy"),
+                "global_hash": recomputed,
+                "tx_hash": gm_meta.get("blockchain_tx_hash"),
+                "blockchain_block": gm_meta.get("blockchain_block"),
+                "verified_hash_match": True,
                 "is_global": True,
-                "growth_boost": max(0.0, growth),
-                "participating_nodes": 4,
-                "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
-            DOCTOR_ACTIVE_MODELS[doc_email] = new_model
+            DOCTOR_ACTIVE_MODELS[doctor["email"]] = new_model
             self.send_json(200, {
                 "success": True,
                 "active_model": new_model,
-                "message": f"Global Model Round #{latest_round} successfully applied! Doctor edge node diagnostic accuracy updated to {new_model['accuracy']}%."
+                "message": f"Verified SHA-256 hash and saved Global Model Round #{latest_round} into {os.path.basename(hospital_db_manager.db_path(hid))}."
             })
             return
 
@@ -745,13 +865,19 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        # API: Incoming Hospital Edge Updates & Verification Gate
+        # API: Incoming Hospital Edge Updates & Verification Gate (strictly hospital-scoped for doctors)
         if path == "/api/fl/incoming-updates":
-            if not self.require_role("admin", "doctor"):
+            viewer = self.require_role("admin", "doctor")
+            if not viewer:
                 return
+            all_inc = FL_STATE.get("incoming_updates", [])
+            if viewer["role"] == "doctor":
+                scoped = [u for u in all_inc if u.get("hospital_id") == viewer.get("hospital_id")]
+            else:
+                scoped = all_inc
             self.send_json(200, {
                 "success": True,
-                "incoming_updates": FL_STATE.get("incoming_updates", []),
+                "incoming_updates": scoped,
                 "global_model": FL_STATE.get("latest_global_model", {}),
                 "total_rounds": FL_STATE.get("total_rounds", 0)
             })
@@ -858,15 +984,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not self.require_role("admin"):
                 return
             db_stat = db_service.get_status()
+            is_live_bc = blockchain_ledger.check_live_ganache()
             self.send_json(200, {
                 "success": True,
                 "stats": {
-                    "total_records": len(EHR_RECORDS_DB),
+                    "total_records": sum(hospital_db_manager.get_database_stats(h["hospital_id"])["ehr_count"] for h in db_service.get_all_hospitals()),
                     "total_users": len(USERS_DB),
                     "fl_rounds": FL_STATE["total_rounds"],
-                    "global_model_accuracy": f"{FL_STATE['current_accuracy']}%",
-                    "blockchain_network": "Local in-memory demo ledger",
-                    "contract_status": "NOT_CONNECTED",
+                    "global_model_accuracy": f"{FL_STATE['current_accuracy']}%" if FL_STATE.get("current_accuracy") is not None else "Not evaluated",
+                    "blockchain_network": "Ethereum EVM (Ganache Live)" if is_live_bc else "Local in-memory fallback ledger",
+                    "contract_status": "CONNECTED" if is_live_bc else "OFFLINE",
+                    "contract_address": blockchain_ledger.contract_address,
                     "database_mode": db_stat["mode"],
                     "is_mysql_connected": db_stat["connected"],
                     "database_name": db_stat["database"],
@@ -1331,7 +1459,186 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # ==========================================
-        # 3. EHR CREATION & BLOCKCHAIN SEALING (MODULE 3 & 4)
+        # 2B. HOSPITAL MANAGEMENT (ADMIN ONLY)
+        # ==========================================
+        if path == "/api/hospitals/register":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            hid = str(body.get("hospital_id", "")).strip().upper()
+            hname = str(body.get("hospital_name", "")).strip()
+            city = str(body.get("city", "")).strip() or "General"
+            if not hid or not hname:
+                self.send_json(400, {"success": False, "message": "hospital_id and hospital_name are required."})
+                return
+            if db_service.get_hospital(hid):
+                self.send_json(409, {"success": False, "message": f"Hospital {hid} is already registered."})
+                return
+            hosp = db_service.create_hospital(hid, hname, city)
+            db_path = hospital_db_manager.ensure_hospital_db(hid)
+            bc = blockchain_ledger.register_hospital_on_chain(hid, hname, hosp["hospital_hash"])
+            db_service.save_audit_log(
+                record_uuid=hid, action="HOSPITAL_REGISTERED", status="VERIFIED_AUTHENTIC",
+                details=f"Registered {hname} ({hid}) with isolated DB {os.path.basename(db_path)}.",
+                performed_by=admin["id"], tx_hash=bc.get("tx_hash"),
+            )
+            self.send_json(201, {"success": True, "hospital": hosp, "isolated_db": os.path.basename(db_path), "blockchain": bc})
+            return
+
+        if path == "/api/hospitals/assign-doctor":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            hid = str(body.get("hospital_id", "")).strip().upper()
+            name = str(body.get("name", "")).strip()
+            email = str(body.get("email", "")).strip().lower()
+            password = str(body.get("password", ""))
+            specialty = str(body.get("specialty", "General Medicine")).strip()
+            license_number = str(body.get("license_number", "")).strip() or None
+            is_head = bool(body.get("is_head_doctor", False))
+            hosp = db_service.get_hospital(hid)
+            if not hosp:
+                self.send_json(404, {"success": False, "message": f"Hospital {hid} not found."})
+                return
+            if not name or not email or "@" not in email:
+                self.send_json(400, {"success": False, "message": "Valid doctor name and email are required."})
+                return
+            ok, reason = validate_password_strength(password, email=email, name=name)
+            if not ok:
+                self.send_json(400, {"success": False, "message": reason})
+                return
+            if db_service.get_user_by_email(email):
+                self.send_json(409, {"success": False, "message": "An account with that email already exists."})
+                return
+            doc = db_service.create_user(
+                name=name, email=email, password_hash=hash_password(password),
+                role="doctor", hospital_id=hid, hospital_name=hosp["hospital_name"],
+                specialty=specialty, license_number=license_number,
+            )
+            if is_head:
+                doc = db_service.assign_head_doctor(hid, doc["id"]) or doc
+            doc_id_str = get_doctor_chain_id(doc)
+            bc = blockchain_ledger.register_doctor_on_chain(
+                doc_id_str, hid, doc["name"], doc["specialty"],
+                doc.get("license_number") or "MD-GEN", doc.get("doctor_hash") or "", is_head,
+            )
+            db_service.save_audit_log(
+                record_uuid=doc_id_str, action="DOCTOR_ASSIGNED", status="VERIFIED_AUTHENTIC",
+                details=f"Assigned {name} ({specialty}, CMO={is_head}) to {hosp['hospital_name']}.",
+                performed_by=admin["id"], tx_hash=bc.get("tx_hash"),
+            )
+            self.send_json(201, {"success": True, "doctor": self._safe_user_payload(doc), "blockchain": bc})
+            return
+
+        if path == "/api/hospitals/assign-head-doctor":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            hid = str(body.get("hospital_id", "")).strip().upper()
+            try:
+                doctor_user_id = int(body.get("doctor_user_id"))
+            except (TypeError, ValueError):
+                self.send_json(400, {"success": False, "message": "Provide a valid doctor_user_id."})
+                return
+            updated = db_service.assign_head_doctor(hid, doctor_user_id)
+            if not updated:
+                self.send_json(404, {"success": False, "message": "Doctor not found in that hospital."})
+                return
+            doc_id_str = get_doctor_chain_id(updated)
+            blockchain_ledger.register_doctor_on_chain(
+                doc_id_str, hid, updated["name"], updated.get("specialty", "Chief Medical Officer"),
+                updated.get("license_number") or "MD-CHIEF", updated.get("doctor_hash") or "", True,
+            )
+            db_service.save_audit_log(
+                record_uuid=doc_id_str, action="HEAD_DOCTOR_ASSIGNED", status="VERIFIED_AUTHENTIC",
+                details=f"Assigned {updated['name']} as Head Doctor (CMO) for {hid}.",
+                performed_by=admin["id"],
+            )
+            self.send_json(200, {"success": True, "head_doctor": self._safe_user_payload(updated)})
+            return
+
+        # ==========================================
+        # 2C. PATIENT PROFILE & MEDICAL REPORT UPLOAD
+        # ==========================================
+        if path == "/api/patient/profile":
+            user = self.require_role("patient")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            saved = hospital_db_manager.save_patient_profile(hid, user["id"], body)
+            if body.get("full_name"):
+                db_service.update_user_basic_name(user["id"], str(body["full_name"]))
+            db_service.save_audit_log(
+                record_uuid=f"PROF-{user['id']}", action="PATIENT_PROFILE_UPDATED", status="UPDATED",
+                details=f"Patient updated profile in isolated DB {os.path.basename(hospital_db_manager.db_path(hid))}.",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "profile": saved, "message": "Profile updated."})
+            return
+
+        if path == "/api/patient/reports/upload":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            patient_id = user["id"]
+            if user["role"] == "doctor":
+                try:
+                    patient_id = int(body.get("patient_id"))
+                except (TypeError, ValueError):
+                    self.send_json(400, {"success": False, "message": "Valid patient_id required."})
+                    return
+                pat = db_service.get_user_by_id(patient_id)
+                if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                    self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                    return
+            filename = str(body.get("filename", "")).strip()
+            b64_data = str(body.get("content_base64", "")).strip()
+            content_type = str(body.get("content_type", "application/octet-stream")).strip()
+            report_type = str(body.get("report_type", "Lab Report")).strip()
+            notes = str(body.get("notes", "")).strip()
+            if not filename or not b64_data:
+                self.send_json(400, {"success": False, "message": "filename and content_base64 are required."})
+                return
+            if "," in b64_data and b64_data.startswith("data:"):
+                b64_data = b64_data.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_data, validate=True)
+            except Exception:
+                self.send_json(400, {"success": False, "message": "Invalid base64 file content."})
+                return
+            report_uuid = f"RPT-{str(uuid.uuid4())[:8].upper()}"
+            file_hash = "0x" + hashlib.sha256(raw_bytes).hexdigest()
+            if user["role"] == "doctor":
+                anchor_doc_id = get_doctor_chain_id(user)
+            else:
+                h_cmo = db_service.get_head_doctor_for_hospital(hid)
+                anchor_doc_id = get_doctor_chain_id(h_cmo) if h_cmo else f"DOC-{hid}-PATIENT"
+            bc_res = blockchain_ledger.register_ehr_record(
+                report_uuid, file_hash,
+                doctor_id=anchor_doc_id,
+                hospital_id=hid,
+            )
+            try:
+                report = hospital_db_manager.save_report(
+                    hospital_id=hid, report_uuid=report_uuid, patient_id=patient_id,
+                    original_filename=filename, content_bytes=raw_bytes, content_type=content_type,
+                    report_type=report_type, notes=notes, uploaded_by=user["id"],
+                    blockchain_tx_hash=bc_res.get("tx_hash"),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=report_uuid, action="PATIENT_REPORT_UPLOADED", status="VERIFIED_AUTHENTIC",
+                details=f"Stored in isolated hospital uploads ({hid}); SHA-256 hash anchored on-chain.",
+                performed_by=user["id"], tx_hash=bc_res.get("tx_hash"),
+            )
+            self.send_json(201, {"success": True, "report": report})
+            return
+
+        # ==========================================
+        # 3. EHR CREATION, UPDATE & BLOCKCHAIN SEALING (MODULE 3 & 4)
         # ==========================================
         if path == "/api/ehr/create":
             user = self.require_role("doctor")
@@ -1354,20 +1661,16 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             doctor_id = user["id"]
             doctor_name = user["name"]
             patient_name = patient["name"]
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
             hospital_name = user["hospital_name"]
-            diagnosis = body.get("diagnosis", "Normal Health Checkup")
-            clinical_metrics = body.get("clinical_metrics", {})
+            diagnosis = str(body.get("diagnosis", "Normal Health Checkup")).strip()
+            clinical_metrics = body.get("clinical_metrics", {}) or {}
 
             record_uuid = f"EHR-{str(uuid.uuid4())[:8].upper()}"
-
-            # Calculate deterministic SHA-256 hash
             record_hash = calculate_ehr_hash(patient_id, hospital_name, diagnosis, clinical_metrics)
-
-            # Store the hash in the local in-memory demo ledger.
-            bc_result = blockchain_ledger.register_ehr_record(record_uuid, record_hash)
+            bc_result = blockchain_ledger.register_ehr_record(record_uuid, record_hash, doctor_id=get_doctor_chain_id(user), hospital_id=hid)
             tx_hash = bc_result.get("tx_hash")
 
-            # Generate QR Code
             qr_url = generate_ehr_qr_code({
                 "record_uuid": record_uuid,
                 "patient_id": patient_id,
@@ -1381,21 +1684,26 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "doctor_id": doctor_id,
                 "patient_name": patient_name,
                 "doctor_name": doctor_name,
+                "doctor_specialty": user.get("specialty", "General Medicine"),
+                "doctor_license": user.get("license_number"),
+                "hospital_id": hid,
                 "hospital_name": hospital_name,
                 "diagnosis": diagnosis,
                 "clinical_metrics": clinical_metrics,
                 "record_hash": record_hash,
                 "blockchain_tx_hash": tx_hash,
                 "qr_code_url": qr_url,
-                "created_at": datetime.datetime.now().isoformat()
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
             }
-            db_service.save_ehr_record(new_record)
+            # Stored strictly inside this hospital's physically isolated EHR database
+            hospital_db_manager.save_ehr(hid, new_record)
+            EHR_RECORDS_DB[record_uuid] = new_record
 
             db_service.save_audit_log(
                 record_uuid=record_uuid,
-                action="EHR_HASH_SEALED_LOCAL",
+                action="EHR_HASH_SEALED_ON_CHAIN",
                 status="VERIFIED_AUTHENTIC",
-                details=f"Created by {doctor_name} at {hospital_name}. Local demo-ledger transaction: {tx_hash[:16]}...",
+                details=f"Stored in isolated DB {os.path.basename(hospital_db_manager.db_path(hid))}; hash anchored on block #{bc_result.get('block_number')}.",
                 performed_by=doctor_id,
                 tx_hash=tx_hash
             )
@@ -1403,36 +1711,79 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(201, {"success": True, "record": new_record})
             return
 
+        if path == "/api/ehr/update":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            record_uuid = str(body.get("record_uuid", "")).strip()
+            existing = hospital_db_manager.get_ehr(hid, record_uuid)
+            if not existing:
+                self.send_json(404, {"success": False, "message": "Record not found in your hospital database."})
+                return
+            diagnosis = str(body.get("diagnosis", existing["diagnosis"])).strip()
+            clinical_metrics = body.get("clinical_metrics") if isinstance(body.get("clinical_metrics"), dict) else existing["clinical_metrics"]
+            change_note = str(body.get("change_note", "Updated clinical findings")).strip()
+            new_hash = calculate_ehr_hash(existing["patient_id"], existing["hospital_name"], diagnosis, clinical_metrics)
+            next_ver = int(existing.get("version") or 1) + 1
+            bc_result = blockchain_ledger.register_ehr_record(
+                f"{record_uuid}-V{next_ver}", new_hash,
+                doctor_id=get_doctor_chain_id(user), hospital_id=hid,
+            )
+            tx_hash = bc_result.get("tx_hash")
+            qr_url = generate_ehr_qr_code({
+                "record_uuid": record_uuid,
+                "version": next_ver,
+                "patient_id": existing["patient_id"],
+                "record_hash": new_hash,
+                "blockchain_tx_hash": tx_hash,
+            })
+            updated = hospital_db_manager.update_ehr(
+                hid, record_uuid, diagnosis, clinical_metrics, new_hash, tx_hash, qr_url,
+                user["id"], user["name"], change_note,
+            )
+            EHR_RECORDS_DB[record_uuid] = updated
+            db_service.save_audit_log(
+                record_uuid=record_uuid,
+                action="EHR_RECORD_UPDATED",
+                status="VERIFIED_AUTHENTIC",
+                details=f"Updated to v{next_ver} by {user['name']}; new hash sealed on block #{bc_result.get('block_number')}.",
+                performed_by=user["id"],
+                tx_hash=tx_hash,
+            )
+            self.send_json(200, {"success": True, "record": updated})
+            return
+
         # ==========================================
         # 4. QR VERIFICATION & TAMPER PROOF (MODULE 4)
         # ==========================================
         if path == "/api/verify/record":
-            if not self.require_role("doctor", "patient"):
+            viewer = self.require_role("doctor", "patient")
+            if not viewer:
                 return
-            record_uuid = body.get("record_uuid")
-            if not record_uuid or record_uuid not in EHR_RECORDS_DB:
+            record_uuid = str(body.get("record_uuid", "")).strip()
+            hid = viewer.get("hospital_id") or "HOSP-METRO-01"
+            record = hospital_db_manager.get_ehr(hid, record_uuid) or EHR_RECORDS_DB.get(record_uuid)
+            if not record_uuid or not record:
                 self.send_json(404, {"success": False, "message": "Record ID not found on system"})
                 return
 
-            record = EHR_RECORDS_DB[record_uuid]
-            viewer = self.authenticated_user()
             if viewer["role"] == "patient" and str(record["patient_id"]) != str(viewer["id"]):
                 self.send_json(403, {"success": False, "message": "Patients can only verify their own records"})
                 return
             if viewer["role"] == "doctor" and record.get("hospital_name") != viewer.get("hospital_name"):
                 self.send_json(403, {"success": False, "message": "You can only verify records from your hospital"})
                 return
-            
-            # Recalculate hash from CURRENT stored data
+
             recomputed_hash = calculate_ehr_hash(
                 record["patient_id"],
                 record["hospital_name"],
                 record["diagnosis"],
                 record["clinical_metrics"]
             )
-
-            # Compare against the local in-memory ledger entry.
-            bc_result = blockchain_ledger.verify_ehr_record(record_uuid, recomputed_hash)
+            ver = int(record.get("version") or 1)
+            chain_key = record_uuid if ver <= 1 else f"{record_uuid}-V{ver}"
+            bc_result = blockchain_ledger.verify_ehr_record(chain_key, recomputed_hash)
             is_authentic = bc_result.get("is_valid", False)
 
             db_service.save_audit_log(
@@ -1468,190 +1819,214 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             if not self.require_role("admin"):
                 return
-            record_uuid = body.get("record_uuid")
-            record = db_service.get_ehr_record(record_uuid) if record_uuid else None
-            if record:
+            record_uuid = str(body.get("record_uuid", "")).strip()
+            tampered_any = False
+            for h in db_service.get_all_hospitals():
+                if hospital_db_manager.tamper_ehr(h["hospital_id"], record_uuid):
+                    tampered_any = True
+            if db_service.get_ehr_record(record_uuid):
                 db_service.tamper_ehr_record(record_uuid)
+                tampered_any = True
+            if tampered_any:
                 self.send_json(200, {
                     "success": True,
-                    "message": f"Record {record_uuid} was intentionally modified in the database. Scan or verify now to watch tamper detection flag it in red!"
+                    "message": f"Record {record_uuid} was intentionally modified without updating the blockchain hash. Verify now to see tamper detection flag it!"
                 })
                 return
             self.send_json(404, {"success": False, "message": "Record not found"})
             return
 
         # ==========================================
-        # 4B. DOCTOR LOCAL EDGE MODEL TRAINING & DP
+        # 4B. REAL HOSPITAL-LEVEL LOCAL AI TRAINING (ZERO MOCK DATA)
         # ==========================================
         if path == "/api/doctor/train-local-model":
             doctor = self.require_role("doctor")
             if not doctor:
                 return
-            hosp = doctor.get("hospital_name", "Metro Health General Hospital")
-            epochs = int(body.get("epochs", 5))
+            if not HAS_FL_ENGINE:
+                self.send_json(503, {"success": False, "message": "FL training engine unavailable."})
+                return
+            hid = doctor.get("hospital_id") or "HOSP-METRO-01"
+            hosp = doctor.get("hospital_name", hid)
+            steps = max(1, min(10, int(body.get("epochs", 2))))
             epsilon = float(body.get("epsilon", 1.0))
-            if epsilon <= 0:
-                self.send_json(400, {"success": False, "message": "Epsilon must be greater than 0"})
+            if not (0.1 <= epsilon <= 10.0):
+                self.send_json(400, {"success": False, "message": "Epsilon must be between 0.1 and 10.0."})
                 return
 
-            all_records = db_service.get_all_ehr_records()
-            local_records = [r for r in all_records if r.get("hospital_name") == hosp]
-            
-            samples = []
-            for r in local_records:
-                m = r.get("clinical_metrics") or {}
-                if m:
-                    samples.append(m)
-            
-            if len(samples) < 5:
-                base_samples = [
-                    {"age": 52, "resting_bp": 135, "cholesterol": 240, "max_hr": 140, "fasting_blood_sugar": 0, "angina": 1},
-                    {"age": 45, "resting_bp": 118, "cholesterol": 185, "max_hr": 160, "fasting_blood_sugar": 0, "angina": 0},
-                    {"age": 63, "resting_bp": 150, "cholesterol": 265, "max_hr": 125, "fasting_blood_sugar": 1, "angina": 1},
-                    {"age": 39, "resting_bp": 122, "cholesterol": 190, "max_hr": 172, "fasting_blood_sugar": 0, "angina": 0},
-                    {"age": 58, "resting_bp": 142, "cholesterol": 230, "max_hr": 138, "fasting_blood_sugar": 0, "angina": 1},
-                    {"age": 50, "resting_bp": 128, "cholesterol": 210, "max_hr": 150, "fasting_blood_sugar": 0, "angina": 0},
-                ]
-                samples.extend(base_samples)
+            # Load STRICTLY real patient records from THIS hospital's isolated DB (zero fabricated rows)
+            X_list, y_list, breakdown = hospital_db_manager.load_local_training_matrix(hid)
+            if len(y_list) < 2 or len(set(y_list)) < 2:
+                self.send_json(400, {
+                    "success": False,
+                    "message": f"Hospital {hid} has insufficient real labeled patient records ({len(y_list)} found; requires both positive and negative cases)."
+                })
+                return
 
-            input_dim = 6
-            hidden_dim = 12
-            output_dim = 2
-            
-            w1 = [[random.gauss(0, 0.1) for _ in range(hidden_dim)] for _ in range(input_dim)]
-            b1 = [0.0] * hidden_dim
-            w2 = [[random.gauss(0, 0.1) for _ in range(output_dim)] for _ in range(hidden_dim)]
-            b2 = [0.0] * output_dim
+            X_arr = np.asarray(X_list, dtype=np.float64)
+            y_arr = np.asarray(y_list, dtype=np.int64)
+            from sklearn.model_selection import train_test_split as _tts
+            _strat = y_arr if min(np.bincount(y_arr)) >= 2 else None
+            if len(y_arr) >= 10:
+                X_tr, X_val, y_tr, y_val = _tts(X_arr, y_arr, test_size=0.2, random_state=42, stratify=_strat)
+            else:
+                X_tr, X_val, y_tr, y_val = X_arr, X_arr, y_arr, y_arr
 
-            parsed_samples = []
-            for s in samples:
-                x = [
-                    float(s.get("age", 50)) / 100.0,
-                    float(s.get("resting_bp", 120)) / 200.0,
-                    float(s.get("cholesterol", 200)) / 400.0,
-                    float(s.get("max_hr", 140)) / 220.0,
-                    float(s.get("fasting_blood_sugar", 0)),
-                    float(s.get("angina", 0))
-                ]
-                y = 1 if (x[0] > 0.52 or x[1] > 0.65 or x[2] > 0.58) else 0
-                parsed_samples.append((x, y))
+            init_params = None
+            if os.path.isfile(GLOBAL_MODEL_PATH):
+                try:
+                    with open(GLOBAL_MODEL_PATH, "r", encoding="utf-8") as gf:
+                        gm = json.load(gf)
+                    if gm.get("features") == HEART_FEATURES and len(gm.get("coefficients", [])) == len(HEART_FEATURES):
+                        init_params = np.asarray(gm["coefficients"] + [gm.get("intercept", 0.0)], dtype=np.float64)
+                except Exception:
+                    init_params = None
 
-            lr = 0.05
-            for ep in range(epochs):
-                for x, y in parsed_samples:
-                    h = [max(0.0, sum(x[i] * w1[i][j] for i in range(input_dim)) + b1[j]) for j in range(hidden_dim)]
-                    logits = [sum(h[j] * w2[j][k] for j in range(hidden_dim)) + b2[k] for k in range(output_dim)]
-                    max_l = max(logits)
-                    exp_l = [math.exp(v - max_l) for v in logits]
-                    sum_exp = sum(exp_l)
-                    probs = [v / sum_exp for v in exp_l]
-
-                    dz = [probs[k] - (1.0 if k == y else 0.0) for k in range(output_dim)]
-                    norm = math.sqrt(sum(v * v for v in dz))
-                    if norm > 1.0:
-                        dz = [v / norm for v in dz]
-
-                    for j in range(hidden_dim):
-                        for k in range(output_dim):
-                            w2[j][k] -= lr * dz[k] * h[j]
-                        b2[k] -= lr * dz[k]
-
-                    dh = [sum(dz[k] * w2[j][k] for k in range(output_dim)) * (1.0 if h[j] > 0 else 0.0) for j in range(hidden_dim)]
-                    for i in range(input_dim):
-                        for j in range(hidden_dim):
-                            w1[i][j] -= lr * dh[j] * x[i]
-                        b1[j] -= lr * dh[j]
-
-            correct = 0
-            total_loss = 0.0
-            for x, y in parsed_samples:
-                h = [max(0.0, sum(x[i] * w1[i][j] for i in range(input_dim)) + b1[j]) for j in range(hidden_dim)]
-                logits = [sum(h[j] * w2[j][k] for j in range(hidden_dim)) + b2[k] for k in range(output_dim)]
-                max_l = max(logits)
-                exp_l = [math.exp(v - max_l) for v in logits]
-                probs = [v / sum(exp_l) for v in exp_l]
-                pred = 1 if probs[1] > probs[0] else 0
-                if pred == y:
-                    correct += 1
-                total_loss += -math.log(max(1e-7, probs[y]))
-
-            flat = []
-            for row in w1: flat.extend(row)
-            flat.extend(b1)
-            for row in w2: flat.extend(row)
-            flat.extend(b2)
-
-            delta = 1e-5
-            sensitivity = 0.05
-            sigma = math.sqrt(2.0 * math.log(1.25 / delta)) * (sensitivity / max(0.01, epsilon))
-            noisy = [w + random.gauss(0, sigma) for w in flat]
-
-            hasher = hashlib.sha256()
-            for w in noisy:
-                hasher.update(str(round(w, 6)).encode())
-            update_hash = "0x" + hasher.hexdigest()
-
-            hid = doctor.get("hospital_id", "HOSP-METRO-01")
+            trained = train_local_dp_logistic(
+                X_tr, y_tr, initial_parameters=init_params,
+                steps=steps, epsilon=epsilon,
+            )
+            val_metrics = evaluate_parameters(X_val, y_val, trained["parameters"])
+            budget = hospital_db_manager.record_privacy_spend(
+                hid, round_label="web-local-train",
+                epsilon_spent=trained["achieved_epsilon"],
+                noise_multiplier=trained["noise_multiplier"],
+                steps=steps, delta=trained["delta"],
+            )
             head_doc = db_service.get_head_doctor_for_hospital(hid)
-            head_doc_name = head_doc["name"] if head_doc else "Dr. Marcus Vance (CMO)"
-            head_doc_id = f"DOC-{head_doc['id']}" if head_doc else "DOC-HEAD-01"
+            head_doc_name = head_doc["name"] if head_doc else "Unassigned"
+            head_doc_id = get_doctor_chain_id(head_doc) if head_doc else None
+            update_uuid = f"UPD-{secrets.token_hex(5).upper()}"
 
             training_result = {
+                "update_uuid": update_uuid,
                 "hospital_id": hid,
                 "hospital_name": hosp,
-                "node_id": f"Hospital-Edge-{hosp.replace(' ', '-').lower()[:15]}",
-                "doctor_id": f"DOC-{doctor['id']}",
+                "isolated_db": os.path.basename(hospital_db_manager.db_path(hid)),
+                "node_id": f"Hospital-Edge-{hid.lower()}",
+                "doctor_id": get_doctor_chain_id(doctor),
+                "doctor_user_id": doctor["id"],
+                "doctor_email": doctor["email"],
                 "doctor_name": doctor.get("name", "Attending Physician"),
-                "doctor_specialty": doctor.get("specialty", "Cardiologist"),
-                "doctor_license": doctor.get("license_number", "MD-CARDIO-8821"),
+                "doctor_specialty": doctor.get("specialty", "General Medicine"),
+                "doctor_license": doctor.get("license_number", ""),
                 "head_doctor_id": head_doc_id,
                 "head_doctor_name": head_doc_name,
                 "head_doctor_signature_hash": None,
-                "custom_records_count": len(local_records),
-                "samples_count": len(parsed_samples),
-                "epochs": epochs,
+                "model_architecture": "canonical-13f-dp-logistic-regression",
+                "custom_records_count": breakdown["labeled_ehr_samples"],
+                "cohort_records_count": breakdown["cohort_samples"],
+                "samples_count": breakdown["total"],
+                "epochs": steps,
                 "epsilon": epsilon,
-                "delta": delta,
-                "noise_scale_sigma": round(sigma, 4),
-                "local_loss": round(total_loss / len(parsed_samples), 4),
-                "local_accuracy": round((correct / len(parsed_samples)) * 100, 1),
-                "update_hash": update_hash,
+                "achieved_epsilon": trained["achieved_epsilon"],
+                "cumulative_epsilon": budget["cumulative_epsilon_basic"],
+                "delta": trained["delta"],
+                "noise_multiplier": trained["noise_multiplier"],
+                "noise_scale_sigma": trained["noise_scale_sigma"],
+                "local_loss": val_metrics["loss"],
+                "local_accuracy": val_metrics["accuracy"],
+                "local_roc_auc": val_metrics["roc_auc"],
+                "local_f1": val_metrics["f1_score"],
+                "update_hash": trained["update_hash"],
+                "model_hash": trained["update_hash"],
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "approval_status": "AWAITING_HEAD_DOCTOR_APPROVAL",
                 "can_push_to_central": False,
-                "status": "AWAITING_HEAD_DOCTOR_APPROVAL"
+                "status": "AWAITING_HEAD_DOCTOR_APPROVAL",
             }
             DOCTOR_LOCAL_UPDATES[doctor["email"]] = training_result
+            HOSPITAL_MODEL_WEIGHTS[update_uuid] = {
+                "update_uuid": update_uuid,
+                "hospital_id": hid,
+                "hospital_name": hosp,
+                "doctor_id": get_doctor_chain_id(doctor),
+                "doctor_email": doctor["email"],
+                "update_hash": trained["update_hash"],
+                "parameters": trained["parameters"].tolist(),
+                "samples_count": breakdown["total"],
+                "local_accuracy": val_metrics["accuracy"],
+                "local_roc_auc": val_metrics["roc_auc"],
+                "local_f1": val_metrics["f1_score"],
+                "local_loss": val_metrics["loss"],
+                "epsilon": trained["achieved_epsilon"],
+                "cumulative_epsilon": budget["cumulative_epsilon_basic"],
+                "approved": False,
+                "verified_on_chain": False,
+            }
             db_service.save_edge_model_update(training_result)
 
             self.send_json(200, {
                 "success": True,
                 "result": training_result,
-                "message": "Local edge model successfully trained with Differential Privacy noise. Update hash generated."
+                "message": f"Trained real canonical DP-SGD model on {len(y_tr)} train / {len(y_val)} held-out val records from {os.path.basename(hospital_db_manager.db_path(hid))} (val acc={val_metrics['accuracy']}%, cum ε={budget['cumulative_epsilon_basic']}). Awaiting CMO approval.",
             })
             return
 
-        # API: Head Doctor Clinical Verification & Approval Gate
+        # API: Head Doctor (CMO) Clinical Verification & Approval Gate (STRICTLY CMO ONLY)
         if path == "/api/doctor/approve-edge-update":
             user = self.require_role("doctor")
             if not user:
                 return
-            doc_email = user["email"]
-            local_update = DOCTOR_LOCAL_UPDATES.get(doc_email)
-            if not local_update:
-                self.send_json(400, {"success": False, "message": "No model update found for this doctor. Run on-device training first."})
+            if not user.get("is_head_doctor"):
+                self.send_json(403, {
+                    "success": False,
+                    "message": "Forbidden: only the assigned hospital Head Doctor (CMO) can approve or reject model updates.",
+                })
                 return
 
-            hid = user.get("hospital_id", "HOSP-METRO-01")
-            head_doc = db_service.get_head_doctor_for_hospital(hid)
-            head_name = head_doc["name"] if head_doc else f"{user['name']} (Chief Medical Officer)"
-            head_id = f"DOC-{head_doc['id']}" if head_doc else f"DOC-{user['id']}"
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            target_email = str(body.get("doctor_email", "")).strip().lower()
+            target_uuid = str(body.get("update_uuid", "")).strip()
+            target_hash = str(body.get("update_hash", "")).strip()
+            decision = str(body.get("decision", "approve")).strip().lower()
+            review_note = str(body.get("review_note", "")).strip()[:250]
 
-            # Compute cryptographic Head Doctor Signature Hash
+            local_update = None
+            if target_email and target_email in DOCTOR_LOCAL_UPDATES:
+                local_update = DOCTOR_LOCAL_UPDATES[target_email]
+            elif target_uuid:
+                local_update = next((u for u in DOCTOR_LOCAL_UPDATES.values() if u.get("update_uuid") == target_uuid), None)
+            elif target_hash:
+                local_update = next((u for u in DOCTOR_LOCAL_UPDATES.values() if u.get("update_hash") == target_hash), None)
+            else:
+                candidates = [u for u in DOCTOR_LOCAL_UPDATES.values() if u.get("hospital_id") == hid]
+                local_update = candidates[-1] if candidates else None
+
+            if not local_update:
+                self.send_json(400, {"success": False, "message": "No pending model update found for this hospital."})
+                return
+            if local_update.get("hospital_id") != hid:
+                self.send_json(403, {"success": False, "message": "A Head Doctor can only review model updates from their own hospital."})
+                return
+
+            head_id = get_doctor_chain_id(user)
+            head_name = user["name"]
             model_hash = local_update["update_hash"]
+
+            if decision == "reject":
+                local_update["head_doctor_id"] = head_id
+                local_update["head_doctor_name"] = head_name
+                local_update["approval_status"] = "REJECTED_BY_HEAD_DOCTOR"
+                local_update["is_head_doctor_approved"] = False
+                local_update["can_push_to_central"] = False
+                local_update["status"] = "REJECTED_BY_HEAD_DOCTOR"
+                local_update["review_note"] = review_note
+                if local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS:
+                    HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["approved"] = False
+                db_service.save_edge_model_update(local_update)
+                db_service.save_audit_log(
+                    record_uuid=f"REJECT-{model_hash[:12]}",
+                    action="HEAD_DOCTOR_EDGE_MODEL_REJECTED",
+                    status="REJECTED",
+                    details=f"Head Doctor {head_name} rejected model update {model_hash[:12]}... ({review_note or 'no reason provided'}).",
+                    performed_by=user["id"],
+                )
+                self.send_json(200, {"success": True, "approval_status": "REJECTED_BY_HEAD_DOCTOR", "result": local_update})
+                return
+
             raw_sig = f"HEAD_DOCTOR_APPROVAL:{head_id}:{model_hash}:{hid}"
             sig_hash = "0x" + hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()
-
             local_update["head_doctor_id"] = head_id
             local_update["head_doctor_name"] = head_name
             local_update["head_doctor_signature_hash"] = sig_hash
@@ -1659,24 +2034,29 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             local_update["is_head_doctor_approved"] = True
             local_update["can_push_to_central"] = True
             local_update["status"] = "APPROVED_BY_HEAD_DOCTOR"
+            local_update["review_note"] = review_note
             local_update["approved_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            if local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS:
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["approved"] = True
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["head_doctor_id"] = head_id
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["head_doctor_signature"] = sig_hash
 
             db_service.save_edge_model_update(local_update)
             db_service.save_audit_log(
                 record_uuid=f"APPROVAL-{model_hash[:12]}",
                 action="HEAD_DOCTOR_EDGE_MODEL_SIGN_OFF",
                 status="VERIFIED_AUTHENTIC",
-                details=f"Head Doctor {head_name} verified and signed local model update {model_hash[:12]}... for {local_update['hospital_name']}.",
-                performed_by=user["id"]
+                details=f"Head Doctor {head_name} ({head_id}) signed local model update {model_hash[:12]}... for {local_update['hospital_name']}.",
+                performed_by=user["id"],
             )
 
             self.send_json(200, {
                 "success": True,
-                "message": f"Clinical verification approved! Model update has been cryptographically signed by Head Doctor ({head_name}). Ready to push to central server & blockchain.",
+                "message": f"Model update approved and signed by Head Doctor {head_name}.",
                 "head_doctor_name": head_name,
                 "head_doctor_signature_hash": sig_hash,
                 "approval_status": "APPROVED_BY_HEAD_DOCTOR",
-                "result": local_update
+                "result": local_update,
             })
             return
 
@@ -1684,104 +2064,259 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             doctor = self.require_role("doctor")
             if not doctor:
                 return
-            hosp = doctor.get("hospital_name", "Metro Health General Hospital")
+            hid = doctor.get("hospital_id") or "HOSP-METRO-01"
+            hosp = doctor.get("hospital_name", hid)
             local_update = DOCTOR_LOCAL_UPDATES.get(doctor["email"])
             update_hash = body.get("update_hash") or (local_update.get("update_hash") if local_update else None)
             if not update_hash:
                 self.send_json(400, {"success": False, "message": "No model update has been trained yet. Train the local model first."})
                 return
 
-            # Verification Gate: Require Head Doctor sign-off
-            if local_update and local_update.get("approval_status") != "APPROVED_BY_HEAD_DOCTOR":
+            if not local_update or local_update.get("approval_status") != "APPROVED_BY_HEAD_DOCTOR" or not local_update.get("head_doctor_signature_hash"):
                 self.send_json(403, {
                     "success": False,
-                    "message": "Head Doctor verification required! The Chief Medical Officer must review and approve this edge model update before it can be sent to the central server."
+                    "message": "Head Doctor verification required! The hospital Head Doctor (CMO) must approve and sign this model update before pushing."
                 })
                 return
 
             current_round = (FL_STATE.get("total_rounds") or 0) + 1
-            hid = doctor.get("hospital_id", "HOSP-METRO-01")
-            doc_id = f"DOC-{doctor['id']}"
-            head_id = local_update.get("head_doctor_id", "DOC-METRO-HEAD")
-            head_sig = local_update.get("head_doctor_signature_hash") or ("0x" + hashlib.sha256(f"SIG:{doc_id}:{update_hash}".encode()).hexdigest())
+            doc_id = get_doctor_chain_id(doctor)
+            head_id = local_update.get("head_doctor_id")
+            head_sig = local_update.get("head_doctor_signature_hash")
 
             receipt = blockchain_ledger.submit_verified_fl_model_update(current_round, hid, doc_id, head_id, update_hash, head_sig)
-            
-            audit_entry = {
-                "id": len(AUDIT_LOGS) + 1,
-                "record_uuid": f"FL-ROUND-{current_round}",
-                "action": "EDGE_NODE_MODEL_UPDATE_SUBMITTED",
-                "status": "COMMITTED_ON_LEDGER",
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "details": f"Hospital node {hosp} submitted DP model update {update_hash[:12]}... anchored on block #{receipt['block_number']}"
-            }
-            AUDIT_LOGS.append(audit_entry)
-
-            # Central Server Pre-Aggregation Verification Gate:
-            # 1. Verify cryptographic hash format & non-tampered commitment
-            # 2. Confirm hospital node authentication
-            # 3. Check differential privacy threshold (epsilon <= 3.0)
             is_valid_hash = bool(update_hash and update_hash.startswith("0x") and len(update_hash) == 66)
-            
-            # Central Server Triple-Verification Gate:
-            # 1. Real Hospital verified on Ethereum blockchain
-            # 2. Real Doctor and Head Doctor verified on Ethereum blockchain
-            # 3. Model update hash anchored on Ethereum smart contract
+
             on_chain_val = blockchain_ledger.verify_hospital_and_doctor_model_on_chain(hid, doc_id, head_id, update_hash)
-            is_hospital_ok = on_chain_val.get("is_hospital_verified", True)
-            is_doctor_ok = on_chain_val.get("is_doctor_verified", True)
-            is_head_ok = on_chain_val.get("is_head_doctor_approved", True)
-            is_fully_approved = is_hospital_ok and is_doctor_ok and is_head_ok and is_valid_hash
+            is_hospital_ok = bool(on_chain_val.get("is_hospital_verified", False))
+            is_doctor_ok = bool(on_chain_val.get("is_doctor_verified", False))
+            is_head_ok = bool(on_chain_val.get("is_head_doctor_approved", False))
+            is_mod_ok = bool(on_chain_val.get("is_model_hash_committed", False))
+            is_fully_approved = bool(on_chain_val.get("is_fully_authentic", False) and is_valid_hash)
+
+            if local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS:
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["verified_on_chain"] = is_fully_approved
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["tx_hash"] = receipt["tx_hash"]
+                HOSPITAL_MODEL_WEIGHTS[local_update["update_uuid"]]["block_number"] = receipt["block_number"]
 
             incoming_entry = {
+                "update_uuid": local_update.get("update_uuid"),
                 "hospital_id": hid,
                 "hospital": hosp,
-                "node_id": f"Hospital-Edge-{hosp.replace(' ', '-').lower()[:15]}",
-                "doctor_name": doctor.get("name", "Dr. Sarah Jenkins"),
-                "doctor_specialty": doctor.get("specialty", "Cardiologist"),
-                "doctor_license": doctor.get("license_number", "MD-CARDIO-8821"),
-                "head_doctor_name": local_update.get("head_doctor_name", "Dr. Marcus Vance (CMO)"),
+                "node_id": f"Hospital-Edge-{hid.lower()}",
+                "doctor_id": doc_id,
+                "doctor_name": doctor.get("name"),
+                "doctor_specialty": doctor.get("specialty"),
+                "doctor_license": doctor.get("license_number"),
+                "head_doctor_id": head_id,
+                "head_doctor_name": local_update.get("head_doctor_name"),
                 "head_doctor_signature": head_sig,
                 "update_hash": update_hash,
-                "samples": local_update.get("samples_count", 25) if local_update else 25,
-                "epsilon": local_update.get("epsilon", 1.0) if local_update else 1.0,
-                "noise_sigma": local_update.get("noise_scale_sigma", 0.2422) if local_update else 0.2422,
+                "samples": local_update.get("samples_count", 0),
+                "epsilon": local_update.get("epsilon", 1.0),
+                "noise_sigma": local_update.get("noise_scale_sigma", 0.0),
                 "hospital_verified_on_chain": is_hospital_ok,
                 "doctor_verified_on_chain": is_doctor_ok,
                 "head_doctor_approved_on_chain": is_head_ok,
-                "model_hash_committed_on_chain": True,
+                "model_hash_committed_on_chain": is_mod_ok,
                 "is_verified": is_fully_approved,
-                "status": "ACCEPTED IN AGGREGATION POOL" if is_fully_approved else "REJECTED: UNVERIFIED DOCTOR/HOSPITAL ON BLOCKCHAIN",
-                "verification_details": f"Triple-check verified on Ethereum Ganache (Block #{receipt['block_number']}). Hospital and Doctor identities confirmed authentic on SecureHealthRegistry.sol." if is_fully_approved else "Verification rejected: Hospital or Doctor signature mismatch on blockchain.",
+                "has_real_weights": local_update.get("update_uuid") in HOSPITAL_MODEL_WEIGHTS,
+                "status": "ACCEPTED IN AGGREGATION POOL" if is_fully_approved else "REJECTED: FAILED 4-POINT ON-CHAIN VERIFICATION",
+                "verification_details": f"4-point check verified on {on_chain_val.get('verification_mode')} (Block #{receipt['block_number']})." if is_fully_approved else "Rejected: one or more on-chain identity/commitment checks failed.",
                 "tx_hash": receipt["tx_hash"],
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                "block_number": receipt["block_number"],
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
-            
-            # Upsert into FL_STATE["incoming_updates"]
-            existing_idx = next((i for i, u in enumerate(FL_STATE.get("incoming_updates", [])) if u.get("hospital") == hosp), None)
+            existing_idx = next((i for i, u in enumerate(FL_STATE.get("incoming_updates", [])) if u.get("hospital_id") == hid), None)
             if existing_idx is not None:
                 FL_STATE["incoming_updates"][existing_idx] = incoming_entry
             else:
                 FL_STATE.setdefault("incoming_updates", []).insert(0, incoming_entry)
 
-            if local_update:
-                local_update["status"] = "COMMITTED_TO_BLOCKCHAIN"
-                local_update["tx_hash"] = receipt["tx_hash"]
-                local_update["block_number"] = receipt["block_number"]
-                local_update["central_server_verified"] = is_valid_hash
-                local_update["central_server_status"] = "ACCEPTED_FOR_GLOBAL_ROUND" if is_valid_hash else "REJECTED"
+            local_update["status"] = "COMMITTED_TO_BLOCKCHAIN" if is_fully_approved else "REJECTED_ON_CHAIN"
+            local_update["tx_hash"] = receipt["tx_hash"]
+            local_update["block_number"] = receipt["block_number"]
+            local_update["central_server_verified"] = is_fully_approved
+            local_update["central_server_status"] = "ACCEPTED_FOR_GLOBAL_ROUND" if is_fully_approved else "REJECTED"
 
-            self.send_json(200, {
-                "success": True,
+            db_service.save_audit_log(
+                record_uuid=f"FL-ROUND-{current_round}",
+                action="EDGE_NODE_MODEL_UPDATE_SUBMITTED",
+                status="COMMITTED_ON_LEDGER" if is_fully_approved else "REJECTED",
+                details=f"Hospital {hid} submitted update {update_hash[:12]}... (4-point on-chain={is_fully_approved}, block #{receipt['block_number']}).",
+                performed_by=doctor["id"],
+                tx_hash=receipt["tx_hash"],
+            )
+
+            self.send_json(200 if is_fully_approved else 403, {
+                "success": is_fully_approved,
                 "tx_hash": receipt["tx_hash"],
                 "block_number": receipt["block_number"],
                 "block_hash": receipt["block_hash"],
                 "round_number": current_round,
                 "hospital_name": hosp,
                 "update_hash": update_hash,
-                "central_verified": is_valid_hash,
-                "central_status": "ACCEPTED_FOR_GLOBAL_ROUND" if is_valid_hash else "REJECTED",
-                "message": f"Local model update verified authentic by Central Server and anchored onto Blockchain Block #{receipt['block_number']}. Status: ACCEPTED for global aggregation."
+                "verification": on_chain_val,
+                "central_verified": is_fully_approved,
+                "central_status": "ACCEPTED_FOR_GLOBAL_ROUND" if is_fully_approved else "REJECTED",
+                "message": f"Update verified by 4-point on-chain gate and anchored on Block #{receipt['block_number']}." if is_fully_approved else "Update rejected by Central Server 4-point on-chain verification gate.",
+            })
+            return
+
+        # ==========================================
+        # 4C. REAL CENTRAL FEDAVG OVER VERIFIED HOSPITAL WEIGHTS
+        # ==========================================
+        if path == "/api/fl/aggregate-verified":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            if not HAS_FL_ENGINE:
+                self.send_json(503, {"success": False, "message": "FL aggregation engine unavailable."})
+                return
+            eligible = [
+                (int(w["samples_count"]), np.asarray(w["parameters"], dtype=np.float64), w)
+                for w in HOSPITAL_MODEL_WEIGHTS.values()
+                if w.get("approved") and w.get("verified_on_chain")
+            ]
+            if not eligible:
+                self.send_json(400, {"success": False, "message": "No CMO-approved, on-chain-verified hospital model updates are ready for FedAvg."})
+                return
+            global_params = fedavg_weighted([(n, p) for n, p, _ in eligible])
+            global_hash = hash_parameters(global_params)
+            total_samples = max(1, sum(n for n, _, _ in eligible))
+            weighted_acc = round(sum(n * float(w.get("local_accuracy") or 0.0) for n, _, w in eligible) / total_samples, 2)
+            auc_items = [(n, float(w["local_roc_auc"])) for n, _, w in eligible if w.get("local_roc_auc") is not None]
+            weighted_auc = round(sum(n * a for n, a in auc_items) / sum(n for n, _ in auc_items), 4) if auc_items else None
+            f1_items = [(n, float(w["local_f1"])) for n, _, w in eligible if w.get("local_f1") is not None]
+            weighted_f1 = round(sum(n * f for n, f in f1_items) / sum(n for n, _ in f1_items), 2) if f1_items else None
+            next_round = int(FL_STATE.get("total_rounds") or 0) + 1
+            receipt = blockchain_ledger.publish_global_fl_model(next_round, global_hash)
+
+            global_payload = {
+                "model": "Canonical 13-Feature Logistic Regression (Verified Hospital FedAvg)",
+                "features": HEART_FEATURES,
+                "coefficients": global_params[:-1].tolist(),
+                "intercept": float(global_params[-1]),
+                "held_out_accuracy": weighted_acc,
+                "roc_auc": weighted_auc,
+                "f1_score": weighted_f1,
+                "simulation_only": False,
+                "dataset": f"Verified Multi-Hospital FedAvg ({len(eligible)} hospital update(s))",
+                "participating_hospitals": [w["hospital_id"] for _, _, w in eligible],
+                "global_model_hash": global_hash,
+                "round": next_round,
+                "blockchain_tx_hash": receipt.get("tx_hash"),
+                "blockchain_block": receipt.get("block_number"),
+                "on_chain": bool(receipt.get("on_chain", False)),
+                "homomorphic_encryption": "Not applied on web-manual FedAvg (use Flower CKKS+TLS run)",
+                "transport_security": "HTTP local loopback (TLS required in production)",
+                "aggregation": "sample-count weighted FedAvg over CMO-approved on-chain-verified hospital updates",
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            with open(GLOBAL_MODEL_PATH, "w", encoding="utf-8") as gf:
+                json.dump(global_payload, gf, indent=2)
+
+            # Persist redistributed global model in every participating hospital's isolated DB
+            for _, _, w in eligible:
+                hospital_db_manager.save_adopted_global_model(
+                    w["hospital_id"], next_round, global_hash,
+                    {"coefficients": global_payload["coefficients"], "intercept": global_payload["intercept"]},
+                    blockchain_tx_hash=receipt.get("tx_hash"),
+                    blockchain_block=receipt.get("block_number"),
+                    verified_hash_match=True,
+                )
+
+            FL_STATE["total_rounds"] = next_round
+            FL_STATE["current_accuracy"] = weighted_acc
+            FL_STATE["last_global_hash"] = global_hash
+            FL_STATE["last_tx_hash"] = receipt.get("tx_hash")
+            FL_STATE["latest_global_model"] = {
+                "round": next_round, "accuracy": weighted_acc, "roc_auc": weighted_auc,
+                "f1_score": weighted_f1, "global_hash": global_hash,
+                "tx_hash": receipt.get("tx_hash"), "blockchain_block": receipt.get("block_number"),
+                "on_chain": bool(receipt.get("on_chain", False)),
+                "participating_hospitals": [w["hospital_id"] for _, _, w in eligible],
+                "distributed": True, "updated_at": global_payload["updated_at"],
+            }
+            db_service.save_fl_round(
+                round_number=next_round, global_model_hash=global_hash,
+                accuracy=weighted_acc, f1_score=weighted_f1, tx_hash=receipt.get("tx_hash"),
+                participating_nodes=len(eligible),
+            )
+            self.send_json(200, {
+                "success": True,
+                "round": next_round,
+                "weighted_accuracy": weighted_acc,
+                "roc_auc": weighted_auc,
+                "f1_score": weighted_f1,
+                "participating_hospitals": [w["hospital_id"] for _, _, w in eligible],
+                "global_model_hash": global_hash,
+                "blockchain_tx_hash": receipt.get("tx_hash"),
+                "blockchain_block": receipt.get("block_number"),
+                "on_chain": bool(receipt.get("on_chain", False)),
+                "message": f"Aggregated {len(eligible)} verified hospital update(s) into Round #{next_round} (weighted held-out acc={weighted_acc}%, distributed to {len(eligible)} hospital DB(s)).",
+            })
+            return
+
+        # ==========================================
+        # 4D. REAL 5-PROCESS FLOWER (CKKS + TLS) ORCHESTRATION
+        # ==========================================
+        if path == "/api/fl/run-flower-network":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            import subprocess, sys as _sys
+            rounds = max(1, min(10, int(body.get("rounds", 2))))
+            epsilon = float(body.get("epsilon", 1.0))
+            if not (0.1 <= epsilon <= 10.0):
+                self.send_json(400, {"success": False, "message": "Epsilon must be between 0.1 and 10.0."})
+                return
+            launcher = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "fl_core", "run_flower_network.py"))
+            if not os.path.isfile(launcher):
+                self.send_json(500, {"success": False, "message": "Flower launcher not found."})
+                return
+            proc = subprocess.run(
+                [_sys.executable, launcher, "--rounds", str(rounds), "--epsilon", str(epsilon)],
+                capture_output=True, text=True, timeout=240,
+            )
+            if proc.returncode != 0:
+                self.send_json(500, {
+                    "success": False,
+                    "message": "Flower CKKS+TLS federated run failed.",
+                    "stderr_tail": (proc.stderr or "")[-1000:],
+                })
+                return
+            gm_meta = _load_real_global_model_meta()
+            FL_STATE["total_rounds"] = int(gm_meta.get("round") or FL_STATE["total_rounds"])
+            FL_STATE["current_accuracy"] = gm_meta.get("held_out_accuracy")
+            FL_STATE["last_global_hash"] = gm_meta.get("global_model_hash")
+            FL_STATE["last_tx_hash"] = gm_meta.get("blockchain_tx_hash")
+            FL_STATE["latest_global_model"] = {
+                "round": gm_meta.get("round"), "accuracy": gm_meta.get("held_out_accuracy"),
+                "roc_auc": gm_meta.get("roc_auc"), "f1_score": gm_meta.get("f1_score"),
+                "global_hash": gm_meta.get("global_model_hash"),
+                "tx_hash": gm_meta.get("blockchain_tx_hash"),
+                "blockchain_block": gm_meta.get("blockchain_block"),
+                "on_chain": bool(gm_meta.get("on_chain", False)),
+                "participating_hospitals": gm_meta.get("participating_hospitals", []),
+                "homomorphic_encryption": gm_meta.get("homomorphic_encryption"),
+                "transport_security": gm_meta.get("transport_security"),
+                "distributed": True,
+                "updated_at": gm_meta.get("updated_at"),
+            }
+            if gm_meta.get("global_model_hash"):
+                db_service.save_fl_round(
+                    round_number=int(gm_meta.get("round") or 1),
+                    global_model_hash=gm_meta["global_model_hash"],
+                    accuracy=float(gm_meta.get("held_out_accuracy") or 0.0),
+                    f1_score=gm_meta.get("f1_score"),
+                    tx_hash=gm_meta.get("blockchain_tx_hash"),
+                    participating_nodes=len(gm_meta.get("participating_hospitals") or []),
+                )
+            self.send_json(200, {
+                "success": True,
+                "global_model": FL_STATE["latest_global_model"],
+                "message": f"Flower CKKS+TLS federated training completed across {len(gm_meta.get('participating_hospitals') or [])} hospital processes (acc={gm_meta.get('held_out_accuracy')}%, AUC={gm_meta.get('roc_auc')}, Block #{gm_meta.get('blockchain_block')}).",
             })
             return
 

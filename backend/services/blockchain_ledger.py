@@ -107,8 +107,9 @@ class BlockchainLedger:
         self.pending_transactions: List[Transaction] = []
         self._init_genesis_block()
         
-        # Attempt connecting to live Ganache
-        self._init_live_web3()
+        # Attempt connecting to live Ganache; if offline, still seed local identity cache
+        if not self._init_live_web3():
+            self._seed_local_identity_cache()
 
     def _init_genesis_block(self):
         genesis_tx = Transaction(
@@ -244,7 +245,8 @@ class BlockchainLedger:
                 # Ensure hospital is registered first
                 is_h_reg, _, _, _ = self.contract.functions.isHospitalRegistered(hospital_id).call()
                 if not is_h_reg:
-                    self.register_hospital_on_chain(hospital_id, hospital_id, doctor_hash)
+                    fallback_h_hash = "0x" + hashlib.sha256(f"HOSPITAL:{hospital_id}:{hospital_id}:auto".encode("utf-8")).hexdigest()
+                    self.register_hospital_on_chain(hospital_id, hospital_id, fallback_h_hash)
 
                 is_doc_reg, _, _, _, _, _ = self.contract.functions.isDoctorVerified(doctor_id, hospital_id).call()
                 if not is_doc_reg:
@@ -313,28 +315,112 @@ class BlockchainLedger:
             }
         return {"is_verified": False, "on_chain": False}
 
+    def _seed_local_identity_cache(self):
+        """Populates local identity caches with real deterministic SHA-256 hashes (no RPC calls)."""
+        def _h_hash(hid: str, hname: str, node_id: str) -> str:
+            return "0x" + hashlib.sha256(f"HOSPITAL:{hid}:{hname}:{node_id}".encode("utf-8")).hexdigest()
+
+        def _d_hash(did: str, hid: str, lic: str, spec: str) -> str:
+            return "0x" + hashlib.sha256(f"DOCTOR:{did}:{hid}:{lic}:{spec}".encode("utf-8")).hexdigest()
+
+        for hid, hname, hhash in [
+            ("HOSP-METRO-01", "Metro Health General Hospital", _h_hash("HOSP-METRO-01", "Metro Health General Hospital", "Hospital-Edge-metro-health")),
+            ("HOSP-APOLLO-02", "Apollo Healthcare Network", _h_hash("HOSP-APOLLO-02", "Apollo Healthcare Network", "Hospital-Edge-apollo-health")),
+            ("HOSP-ASTER-03", "Aster Medcity Silo", _h_hash("HOSP-ASTER-03", "Aster Medcity Silo", "Hospital-Edge-aster-medcity")),
+            ("HOSP-CITY-04", "City Central Clinic", _h_hash("HOSP-CITY-04", "City Central Clinic", "Hospital-Edge-city-central")),
+        ]:
+            self.registered_hospitals[hid] = {
+                "hospital_id": hid,
+                "hospital_name": hname,
+                "hospital_hash": hhash,
+                "is_registered": True,
+            }
+
+        h_sarah = _d_hash("DOC-METRO-01", "HOSP-METRO-01", "MD-CARDIO-8821", "Cardiologist")
+        h_alex = _d_hash("DOC-METRO-02", "HOSP-METRO-01", "MD-INT-4412", "General Physician")
+        h_marcus = _d_hash("DOC-METRO-HEAD", "HOSP-METRO-01", "MD-CHIEF-0010", "Chief Medical Officer")
+        h_priya = _d_hash("DOC-APOLLO-01", "HOSP-APOLLO-02", "MD-CARDIO-5510", "Cardiologist")
+        h_elena = _d_hash("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "MD-CHIEF-0020", "Chief Medical Officer")
+        h_lukas = _d_hash("DOC-ASTER-01", "HOSP-ASTER-03", "MD-CARDIO-7710", "Cardiologist")
+        h_hannah = _d_hash("DOC-ASTER-HEAD", "HOSP-ASTER-03", "MD-CHIEF-0030", "Chief Medical Officer")
+        h_david = _d_hash("DOC-CITY-01", "HOSP-CITY-04", "MD-CARDIO-6610", "Cardiologist")
+        h_maya = _d_hash("DOC-CITY-HEAD", "HOSP-CITY-04", "MD-CHIEF-0040", "Chief Medical Officer")
+        for did, hid, dname, spec, lic, dhash, is_head in [
+            ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+            ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+            ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+            ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+            ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+            ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+            ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+            ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+            ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+            ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+            ("DOC-ASTER-01", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+            ("DOC-8", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+            ("DOC-ASTER-HEAD", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+            ("DOC-9", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+            ("DOC-CITY-01", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+            ("DOC-10", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+            ("DOC-CITY-HEAD", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
+            ("DOC-11", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
+        ]:
+            self.registered_doctors[did] = {
+                "doctor_id": did,
+                "hospital_id": hid,
+                "doctor_name": dname,
+                "specialty": spec,
+                "license_number": lic,
+                "doctor_hash": dhash,
+                "is_head_doctor": is_head,
+                "is_verified": True,
+            }
+
     def bootstrap_on_chain_identities(self):
-        """Ensures all standard hospitals and doctors exist on Ethereum Ganache."""
+        """Ensures all standard hospitals and doctors exist on Ethereum Ganache with real SHA-256 hashes."""
+        def _h_hash(hid: str, hname: str, node_id: str) -> str:
+            return "0x" + hashlib.sha256(f"HOSPITAL:{hid}:{hname}:{node_id}".encode("utf-8")).hexdigest()
+
+        def _d_hash(did: str, hid: str, lic: str, spec: str) -> str:
+            return "0x" + hashlib.sha256(f"DOCTOR:{did}:{hid}:{lic}:{spec}".encode("utf-8")).hexdigest()
+
         hospitals_to_seed = [
-            ("HOSP-METRO-01", "Metro Health General Hospital", "0x0111111111111111111111111111111111111111111111111111111111111111"),
-            ("HOSP-APOLLO-02", "Apollo Healthcare Network", "0x0222222222222222222222222222222222222222222222222222222222222222"),
-            ("HOSP-ASTER-03", "Aster Medcity Silo", "0x0333333333333333333333333333333333333333333333333333333333333333"),
-            ("HOSP-CITY-04", "City Central Clinic", "0x0444444444444444444444444444444444444444444444444444444444444444")
+            ("HOSP-METRO-01", "Metro Health General Hospital", _h_hash("HOSP-METRO-01", "Metro Health General Hospital", "Hospital-Edge-metro-health")),
+            ("HOSP-APOLLO-02", "Apollo Healthcare Network", _h_hash("HOSP-APOLLO-02", "Apollo Healthcare Network", "Hospital-Edge-apollo-health")),
+            ("HOSP-ASTER-03", "Aster Medcity Silo", _h_hash("HOSP-ASTER-03", "Aster Medcity Silo", "Hospital-Edge-aster-medcity")),
+            ("HOSP-CITY-04", "City Central Clinic", _h_hash("HOSP-CITY-04", "City Central Clinic", "Hospital-Edge-city-central")),
         ]
         for hid, hname, hhash in hospitals_to_seed:
             self.register_hospital_on_chain(hid, hname, hhash)
 
+        h_sarah = _d_hash("DOC-METRO-01", "HOSP-METRO-01", "MD-CARDIO-8821", "Cardiologist")
+        h_alex = _d_hash("DOC-METRO-02", "HOSP-METRO-01", "MD-INT-4412", "General Physician")
+        h_marcus = _d_hash("DOC-METRO-HEAD", "HOSP-METRO-01", "MD-CHIEF-0010", "Chief Medical Officer")
+        h_priya = _d_hash("DOC-APOLLO-01", "HOSP-APOLLO-02", "MD-CARDIO-5510", "Cardiologist")
+        h_elena = _d_hash("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "MD-CHIEF-0020", "Chief Medical Officer")
+        h_lukas = _d_hash("DOC-ASTER-01", "HOSP-ASTER-03", "MD-CARDIO-7710", "Cardiologist")
+        h_hannah = _d_hash("DOC-ASTER-HEAD", "HOSP-ASTER-03", "MD-CHIEF-0030", "Chief Medical Officer")
+        h_david = _d_hash("DOC-CITY-01", "HOSP-CITY-04", "MD-CARDIO-6610", "Cardiologist")
+        h_maya = _d_hash("DOC-CITY-HEAD", "HOSP-CITY-04", "MD-CHIEF-0040", "Chief Medical Officer")
         doctors_to_seed = [
-            ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", "0x8a3f91b2c4e567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", "0x8a3f91b2c4e567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", "0x7b2e81a1c3d4567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", "0x7b2e81a1c3d4567890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", "0x9c4e02b3d5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-            ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", "0x9c4e02b3d5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-            ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", "0x5d1c92a2b4e67890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", "0x5d1c92a2b4e67890123456789abcdef0123456789abcdef0123456789abcdef", False),
-            ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", "0x6e2d03b4c5e67890123456789abcdef0123456789abcdef0123456789abcdef", True),
-            ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", "0x6e2d03b4c5e67890123456789abcdef0123456789abcdef0123456789abcdef", True)
+            ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+            ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
+            ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+            ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
+            ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+            ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
+            ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+            ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
+            ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+            ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
+            ("DOC-ASTER-01", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+            ("DOC-8", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
+            ("DOC-ASTER-HEAD", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+            ("DOC-9", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
+            ("DOC-CITY-01", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+            ("DOC-10", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
+            ("DOC-CITY-HEAD", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
+            ("DOC-11", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
         ]
         for doc in doctors_to_seed:
             self.register_doctor_on_chain(doc[0], doc[1], doc[2], doc[3], doc[4], doc[5], doc[6])
@@ -565,20 +651,33 @@ class BlockchainLedger:
             "on_chain": False
         }
 
-    def submit_fl_model_update(self, round_num: int, model_hash: str, hospital_name: str) -> Dict[str, Any]:
-        hid = "HOSP-METRO-01"
-        if "Apollo" in hospital_name: hid = "HOSP-APOLLO-02"
-        elif "Aster" in hospital_name: hid = "HOSP-ASTER-03"
-        elif "City" in hospital_name: hid = "HOSP-CITY-04"
-        doc_id = "DOC-METRO-01"
-        head_id = "DOC-METRO-HEAD"
-        head_sig = "0x" + hashlib.sha256(f"SIG:{hid}:{model_hash}".encode()).hexdigest()
+    def submit_fl_model_update(self, round_num: int, model_hash: str, hospital_name: str,
+                               doctor_id: str = None, head_doctor_id: str = None) -> Dict[str, Any]:
+        hid = None
+        default_doc = default_head = None
+        if "Metro" in hospital_name or "Cleveland" in hospital_name or "HOSP-METRO-01" in hospital_name:
+            hid, default_doc, default_head = "HOSP-METRO-01", "DOC-METRO-01", "DOC-METRO-HEAD"
+        elif "Apollo" in hospital_name or "Hungarian" in hospital_name or "HOSP-APOLLO-02" in hospital_name:
+            hid, default_doc, default_head = "HOSP-APOLLO-02", "DOC-APOLLO-01", "DOC-APOLLO-HEAD"
+        elif "Aster" in hospital_name or "Zurich" in hospital_name or "HOSP-ASTER-03" in hospital_name:
+            hid, default_doc, default_head = "HOSP-ASTER-03", "DOC-ASTER-01", "DOC-ASTER-HEAD"
+        elif "City" in hospital_name or "VA" in hospital_name or "HOSP-CITY-04" in hospital_name:
+            hid, default_doc, default_head = "HOSP-CITY-04", "DOC-CITY-01", "DOC-CITY-HEAD"
+        if not hid:
+            raise ValueError(f"Unrecognized hospital for model submission: {hospital_name}")
+        doc_id = doctor_id or default_doc
+        head_id = head_doctor_id or default_head
+        head_sig = "0x" + hashlib.sha256(f"HEAD_DOCTOR_APPROVAL:{head_id}:{model_hash}:{hid}".encode()).hexdigest()
         return self.submit_verified_fl_model_update(round_num, hid, doc_id, head_id, model_hash, head_sig)
 
     def verify_hospital_and_doctor_model_on_chain(self, hospital_id: str, doctor_id: str,
                                                   head_doctor_id: str, model_hash: str) -> Dict[str, Any]:
         """
-        Triple-check verification gate executed by Central Server before admitting an update into FedAvg.
+        4-Point verification gate executed by Central Server before admitting an update into FedAvg:
+        1. Hospital registered on Ethereum
+        2. Attending doctor verified & belongs to that hospital
+        3. Head Doctor (CMO) verified, flagged isHeadDoctor, & belongs to that hospital
+        4. Exact model update hash committed on-chain
         """
         is_live = self.check_live_ganache()
         b32_model = to_bytes32(model_hash)
@@ -588,39 +687,67 @@ class BlockchainLedger:
                 is_h_val, is_d_val, is_head_val, is_mod_val = self.contract.functions.verifyHospitalAndDoctorModel(
                     hospital_id, doctor_id, head_doctor_id, b32_model
                 ).call()
+                is_authentic = bool(is_h_val and is_d_val and is_head_val and is_mod_val)
                 return {
-                    "is_hospital_verified": is_h_val,
-                    "is_doctor_verified": is_d_val,
-                    "is_head_doctor_approved": is_head_val,
-                    "is_model_hash_committed": is_mod_val,
-                    "is_fully_authentic": (is_h_val and is_d_val and is_head_val),
+                    "is_hospital_verified": bool(is_h_val),
+                    "is_doctor_verified": bool(is_d_val),
+                    "is_head_doctor_approved": bool(is_head_val),
+                    "is_model_hash_committed": bool(is_mod_val),
+                    "is_fully_authentic": is_authentic,
                     "verification_mode": "Ethereum Smart Contract (Live EVM)",
                     "contract_address": self.contract_address
                 }
             except Exception as e:
                 print(f"[Blockchain Error] verifyHospitalAndDoctorModel on-chain note: {e}")
 
-        # Fallback check
+        # Fallback check (enforces exact hospital, doctor, CMO, and model hash binding + zero-hash rejection)
         h_val = hospital_id in self.registered_hospitals
-        d_val = doctor_id in self.registered_doctors
-        head_val = head_doctor_id in self.registered_doctors and self.registered_doctors[head_doctor_id].get("is_head_doctor", False)
-        
-        # Check model updates cache
-        mod_val = False
-        for r_updates in self.fl_round_updates.values():
-            for u in r_updates:
-                if u.get("model_hash") == model_hash:
-                    mod_val = True
-                    break
+        doc_rec = self.registered_doctors.get(doctor_id)
+        head_rec = self.registered_doctors.get(head_doctor_id)
+        d_val = bool(doc_rec and doc_rec.get("hospital_id") == hospital_id)
+        head_val = bool(head_rec and head_rec.get("is_head_doctor", False) and head_rec.get("hospital_id") == hospital_id)
+
+        clean_target = (model_hash or "").replace("0x", "").lower()
+        is_nonzero_sha = len(clean_target) == 64 and clean_target != "0" * 64
+        mod_val = is_nonzero_sha and any(
+            (u.get("model_hash") or "").replace("0x", "").lower() == clean_target
+            and u.get("hospital_id") == hospital_id
+            and u.get("doctor_id") == doctor_id
+            and u.get("head_doctor_id") == head_doctor_id
+            for r_updates in self.fl_round_updates.values()
+            for u in r_updates
+        )
 
         return {
             "is_hospital_verified": h_val,
             "is_doctor_verified": d_val,
             "is_head_doctor_approved": head_val,
             "is_model_hash_committed": mod_val,
-            "is_fully_authentic": (h_val and d_val and head_val),
+            "is_fully_authentic": bool(h_val and d_val and head_val and mod_val),
             "verification_mode": "Local Resilient Verification Engine",
             "contract_address": self.contract_address
+        }
+
+    def get_global_model_hash_on_chain(self, round_num: int) -> Dict[str, Any]:
+        is_live = self.check_live_ganache()
+        if is_live and self.contract:
+            try:
+                raw = self.contract.functions.globalModelHashes(int(round_num)).call()
+                hex_val = "0x" + raw.hex()
+                exists = any(b != 0 for b in raw)
+                return {"round": round_num, "exists": exists, "global_model_hash": hex_val if exists else None, "on_chain": True}
+            except Exception as e:
+                print(f"[Blockchain] get_global_model_hash note: {e}")
+        cached = self.global_models.get(round_num)
+        if isinstance(cached, dict):
+            cached_hash = cached.get("global_hash") or cached.get("global_model_hash")
+        else:
+            cached_hash = cached
+        return {
+            "round": round_num,
+            "exists": bool(cached_hash),
+            "global_model_hash": cached_hash or None,
+            "on_chain": False,
         }
 
     def publish_global_fl_model(self, round_num: int, global_hash: str) -> Dict[str, Any]:
@@ -671,16 +798,6 @@ class BlockchainLedger:
             "block_hash": mined_block.hash,
             "on_chain": False
         }
-
-    def submit_fl_model_update(self, round_num: int, model_hash: str, hospital_name: str) -> Dict[str, Any]:
-        hid = "HOSP-METRO-01"
-        if "Apollo" in hospital_name: hid = "HOSP-APOLLO-02"
-        elif "Aster" in hospital_name: hid = "HOSP-ASTER-03"
-        elif "City" in hospital_name: hid = "HOSP-CITY-04"
-        doc_id = "DOC-METRO-01"
-        head_id = "DOC-METRO-HEAD"
-        head_sig = "0x" + hashlib.sha256(f"SIG:{hid}:{model_hash}".encode()).hexdigest()
-        return self.submit_verified_fl_model_update(round_num, hid, doc_id, head_id, model_hash, head_sig)
 
     def get_blocks(self) -> List[Dict[str, Any]]:
         if self.check_live_ganache() and self.w3:

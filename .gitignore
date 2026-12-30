@@ -49,3 +49,10 @@ $RECYCLE.BIN/
 # Logs
 *.log
 fl_core/global_disease_model.json
+
+# Isolated hospital runtime databases & uploaded reports (must stay private/local)
+backend/data/hospitals/
+backend/static/qrcodes/EHR-*.svg
+
+# Local TLS certificates & CKKS secret/public key contexts (never commit private keys!)
+fl_core/certs/

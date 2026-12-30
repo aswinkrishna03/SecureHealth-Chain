@@ -243,21 +243,45 @@ def predict_with_global_model(
     level = "High Risk" if risk_pct >= 65 else "Moderate Risk" if risk_pct >= 40 else "Low Risk"
     pa = global_model.get("privacy_accounting") or {}
 
+    # Recompute SHA-256 integrity hash over loaded weights to verify file wasn't tampered on disk
+    import hashlib as _hashlib
+    _vec = np.asarray(list(coeffs) + [intercept], dtype=np.float64)
+    recomputed_model_hash = "0x" + _hashlib.sha256(_vec.tobytes()).hexdigest()
+    recorded_model_hash = global_model.get("global_model_hash")
+    hash_verified = bool(recorded_model_hash and recomputed_model_hash.lower() == str(recorded_model_hash).lower())
+
+    held_out_acc = global_model.get("held_out_accuracy")
+    roc_auc = global_model.get("roc_auc")
+    f1_val = global_model.get("f1_score")
+    eps_val = pa.get("achieved_epsilon_bound", pa.get("target_epsilon"))
+
     return {
         "risk_probability": risk_pct,
         "risk_level": level,
-        "model": "Federated Global Model (CKKS + DP-SGD FedAvg)",
+        "model": global_model.get("model", "Federated Global Model"),
         "model_source": "global_disease_model.json",
-        "dataset": global_model.get("dataset", "UCI 4-Hospital Heart Disease Cohort"),
-        "held_out_accuracy": round(float(global_model.get("held_out_accuracy", 74.7)), 1),
-        "cv_accuracy": 74.7,
-        "cv_roc_auc": 0.847,
-        "privacy_epsilon": round(float(pa.get("achieved_epsilon_bound", 1.0)), 2),
+        "model_round": global_model.get("round"),
+        "dataset": global_model.get("dataset", "Federated Hospital Cohort"),
+        "participating_hospitals": global_model.get("participating_hospitals", []),
+        "held_out_accuracy": round(float(held_out_acc), 2) if held_out_acc is not None else None,
+        "cv_accuracy": round(float(held_out_acc), 2) if held_out_acc is not None else None,
+        "roc_auc": round(float(roc_auc), 4) if roc_auc is not None else None,
+        "cv_roc_auc": round(float(roc_auc), 4) if roc_auc is not None else None,
+        "f1_score": round(float(f1_val), 2) if f1_val is not None else None,
+        "global_model_hash": recorded_model_hash,
+        "recomputed_model_hash": recomputed_model_hash,
+        "model_hash_verified": hash_verified,
+        "blockchain_block": global_model.get("blockchain_block"),
+        "blockchain_tx_hash": global_model.get("blockchain_tx_hash"),
+        "on_chain": bool(global_model.get("on_chain", False)),
+        "homomorphic_encryption": global_model.get("homomorphic_encryption"),
+        "transport_security": global_model.get("transport_security"),
+        "privacy_epsilon": round(float(eps_val), 4) if eps_val is not None else None,
         "privacy_delta": pa.get("delta", 1e-5),
         "is_global_federated": True,
         "defaults_used": defaults_used,
         "top_factors": contributions[:5],
-        "warning": "Decision-support demonstration only; not clinically validated for standalone diagnosis.",
+        "warning": "Decision-support screening score only; not clinically validated for standalone diagnosis.",
         "recommendations": _build_clinical_notes(age_v, bp_v, chol_v, hr_v, fbs_v, angina_v, oldpeak_v, risk_pct, defaults_used),
     }
 
