@@ -461,6 +461,31 @@
                     <div id="patient-reports-list" class="divide-y divide-slate-800/80 border-t border-slate-800/90 pt-2 max-h-56 overflow-y-auto text-xs"></div>
                 </div>
             </div>
+
+            <!-- Patient Consent Management Card -->
+            <div class="bg-[#111827] border border-slate-800/90 rounded-xl p-5 space-y-3 text-xs">
+                <div class="border-b border-slate-800/90 pb-2.5 flex items-center justify-between">
+                    <div>
+                        <h3 class="text-sm font-semibold text-white">Privacy &amp; Consent Preferences</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">Your uploaded records stay strictly inside your hospital database regardless of these settings.</p>
+                    </div>
+                    <span id="consent-updated-at" class="text-[11px] text-slate-500"></span>
+                </div>
+                <div class="flex flex-col sm:flex-row sm:items-center gap-4">
+                    <label class="inline-flex items-center gap-2 text-slate-200">
+                        <input id="consent-research" type="checkbox" class="rounded border-slate-700 bg-[#0B1120]" />
+                        Allow hospital-local AI research training (raw records never leave hospital)
+                    </label>
+                    <label class="inline-flex items-center gap-2 text-slate-200">
+                        <input id="consent-sharing" type="checkbox" class="rounded border-slate-700 bg-[#0B1120]" />
+                        Allow authorized cross-department record review
+                    </label>
+                </div>
+                <div class="flex items-center justify-between pt-1">
+                    <span id="consent-status" class="text-xs text-slate-400"></span>
+                    <button type="button" onclick="savePatientConsent()" class="px-4 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Save Consent</button>
+                </div>
+            </div>
         </section>
 
         <!-- ========================================== -->
@@ -1030,10 +1055,7 @@
                             Aggregate Verified Updates
                         </button>
                         <button onclick="runRealFlowerNetwork()" id="btn-run-flower" class="px-5 py-2.5 bg-[#0381FE] hover:bg-blue-600 text-white font-bold rounded-lg text-sm transition shadow-lg">
-                            Run Flower Network (CKKS + TLS)
-                        </button>
-                        <button onclick="triggerFLRound()" id="btn-trigger-fl" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-medium rounded-lg text-xs transition">
-                            Single-Process Sim
+                            Run Flower Network (CKKS + TLS + ECDSA)
                         </button>
                     </div>
                 </div>
@@ -1810,7 +1832,7 @@
             if (tabId === 'tab-predict') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); }
-            if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); }
+            if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); fetchBlockchainStatus(); }
             if (tabId === 'tab-blockchain') { fetchBlocks(); fetchBlockchainStatus(); }
@@ -1977,7 +1999,7 @@
 
         function loadRoleDashboard(user) {
             if (user.role === 'doctor') { fetchRecords(); fetchDoctorPatients(); fetchDoctorEdgeFLInfo(); fetchCmoPendingUpdates(); }
-            if (user.role === 'patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); }
+            if (user.role === 'patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
             if (user.role === 'admin') { fetchFLStatus(); loadAdminHospitalPanel(); }
         }
 
@@ -2335,6 +2357,7 @@
                         <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
                             <button onclick="openEditEhrModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-200 px-2 py-1 rounded border border-slate-700">Edit</button>
                             <button onclick="openEhrHistoryModal('${r.record_uuid}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">History</button>
+                            <button onclick="openPatientDocsModal(${Number(r.patient_id)}, '${escTxt(r.patient_name || 'Patient')}')" class="text-xs bg-slate-900 hover:bg-slate-800 text-emerald-300 px-2 py-1 rounded border border-slate-700">Docs</button>
                             <button onclick="viewQRCode('${r.qr_code_url}', '${r.record_uuid}')" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-[#1E2C48]">QR</button>
                             <button onclick="verifyThisRecord('${r.record_uuid}')" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded border border-blue-800">Verify</button>
                         </td>
@@ -3023,12 +3046,131 @@
                     <div class="py-2 flex items-center justify-between gap-2">
                         <div class="min-w-0">
                             <span class="text-slate-200 font-medium block truncate">${escTxt(r.original_filename)}</span>
-                            <span class="text-[11px] text-slate-500">${escTxt(r.report_type || 'Report')} · ${(r.size_bytes / 1024).toFixed(1)} KB · <span class="font-mono">${escTxt((r.file_hash || '').slice(0, 12))}...</span></span>
+                            <span class="text-[11px] text-slate-500">${escTxt(r.report_type || 'Report')} · ${(r.size_bytes / 1024).toFixed(1)} KB · ${r.encrypted_at_rest ? '<span class="text-emerald-400">AES-256-GCM</span>' : 'Legacy'} · <span class="font-mono">${escTxt((r.file_hash || '').slice(0, 12))}...</span></span>
                         </div>
-                        <a href="${API_BASE}/api/reports/download/${encodeURIComponent(r.report_uuid)}" class="text-xs text-blue-400 hover:text-blue-300 shrink-0">Download</a>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <button type="button" onclick="verifyPatientReport('${escTxt(r.report_uuid)}')" class="text-[11px] text-emerald-400 hover:text-emerald-300">Verify</button>
+                            <a href="${API_BASE}/api/reports/download/${encodeURIComponent(r.report_uuid)}" class="text-[11px] text-blue-400 hover:text-blue-300">Download</a>
+                            <button type="button" onclick="deletePatientReport('${escTxt(r.report_uuid)}')" class="text-[11px] text-rose-400 hover:text-rose-300">Delete</button>
+                        </div>
                     </div>
                 `).join('');
             } catch (e) { console.log('Reports load note:', e); }
+        }
+
+        async function verifyPatientReport(reportUuid) {
+            const st = document.getElementById('rpt-status');
+            if (st) { st.textContent = 'Verifying SHA-256 & ledger…'; st.className = 'text-xs text-slate-400'; }
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/reports/verify`, {
+                    method: 'POST', body: JSON.stringify({ report_uuid: reportUuid })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Verify failed');
+                const msg = data.is_authentic ? `Verified authentic (${reportUuid}).` : `Integrity check failed (${reportUuid}).`;
+                if (st) { st.textContent = msg; st.className = data.is_authentic ? 'text-xs text-emerald-400' : 'text-xs text-rose-400'; }
+                else alert(msg);
+            } catch (e) { if (st) { st.textContent = e.message; st.className = 'text-xs text-rose-400'; } }
+        }
+
+        async function deletePatientReport(reportUuid) {
+            if (!confirm('Delete this uploaded report from hospital storage?')) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/reports/delete`, {
+                    method: 'POST', body: JSON.stringify({ report_uuid: reportUuid })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Delete failed');
+                loadPatientReports();
+            } catch (e) { alert(e.message); }
+        }
+
+        async function loadPatientConsent() {
+            const rBox = document.getElementById('consent-research');
+            if (!rBox) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/consent`);
+                const data = await res.json();
+                if (!res.ok || !data.success) return;
+                const c = data.consent || {};
+                rBox.checked = !!c.research_consent;
+                document.getElementById('consent-sharing').checked = !!c.record_sharing_consent;
+                document.getElementById('consent-updated-at').textContent = c.updated_at ? `Updated ${c.updated_at.slice(0, 19).replace('T', ' ')}` : 'Default: opt-out';
+            } catch {}
+        }
+
+        async function savePatientConsent() {
+            const st = document.getElementById('consent-status');
+            st.textContent = 'Saving…'; st.className = 'text-xs text-slate-400';
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/consent`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        research_consent: document.getElementById('consent-research').checked,
+                        record_sharing_consent: document.getElementById('consent-sharing').checked
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Save failed');
+                st.textContent = 'Consent preferences saved.'; st.className = 'text-xs text-emerald-400';
+                loadPatientConsent();
+            } catch (e) { st.textContent = e.message; st.className = 'text-xs text-rose-400'; }
+        }
+
+        let _activeDocsPatientId = null;
+        async function openPatientDocsModal(patientId, patientName) {
+            _activeDocsPatientId = patientId;
+            document.getElementById('pdocs-title').textContent = `Documents · ${patientName}`;
+            document.getElementById('pdocs-status').textContent = '';
+            document.getElementById('patient-docs-modal').classList.remove('hidden');
+            await refreshDoctorPatientDocs();
+        }
+        function closePatientDocsModal() { document.getElementById('patient-docs-modal').classList.add('hidden'); }
+        async function refreshDoctorPatientDocs() {
+            const list = document.getElementById('pdocs-list');
+            try {
+                const res = await apiFetch(`${API_BASE}/api/patient/reports?patient_id=${encodeURIComponent(_activeDocsPatientId)}`);
+                const data = await res.json();
+                const rows = data.reports || [];
+                list.innerHTML = rows.length ? rows.map(r => `
+                    <div class="py-2 flex items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <span class="text-white font-medium block truncate">${escTxt(r.original_filename)}</span>
+                            <span class="text-[11px] text-slate-500">${escTxt(r.report_type)} · ${(r.size_bytes / 1024).toFixed(1)} KB · ${r.encrypted_at_rest ? 'AES-256-GCM' : 'Legacy'}</span>
+                        </div>
+                        <a href="${API_BASE}/api/reports/download/${encodeURIComponent(r.report_uuid)}" class="text-xs text-blue-400 hover:text-blue-300 shrink-0">Download</a>
+                    </div>
+                `).join('') : '<p class="text-slate-500 py-2">No uploaded documents for this patient yet.</p>';
+            } catch { list.innerHTML = '<p class="text-rose-400">Could not load documents.</p>'; }
+        }
+        async function uploadDoctorPatientReport(ev) {
+            ev.preventDefault();
+            const st = document.getElementById('pdocs-status');
+            const f = document.getElementById('pdocs-file').files[0];
+            if (!f) { st.textContent = 'Select a file.'; return; }
+            st.textContent = 'Encrypting & uploading…'; st.className = 'text-xs text-slate-400';
+            const reader = new FileReader();
+            reader.onload = async () => {
+                try {
+                    const res = await apiFetch(`${API_BASE}/api/patient/reports/upload`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            patient_id: _activeDocsPatientId,
+                            filename: f.name,
+                            content_type: f.type || 'application/octet-stream',
+                            content_base64: reader.result,
+                            report_type: document.getElementById('pdocs-type').value,
+                            notes: document.getElementById('pdocs-notes').value.trim()
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.success) throw new Error(data.message || 'Upload failed');
+                    st.textContent = 'Uploaded & encrypted (AES-256-GCM).'; st.className = 'text-xs text-emerald-400';
+                    ev.target.reset();
+                    refreshDoctorPatientDocs();
+                } catch (e) { st.textContent = e.message; st.className = 'text-xs text-rose-400'; }
+            };
+            reader.readAsDataURL(f);
         }
 
         async function uploadPatientReport(ev) {
@@ -3312,6 +3454,34 @@
             fetchBlockchainStatus();
         };
     </script>
+
+    <!-- Doctor Patient Documents Modal (Upload & Review) -->
+    <div id="patient-docs-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <h3 id="pdocs-title" class="text-sm font-semibold text-white">Patient Documents</h3>
+                <button onclick="closePatientDocsModal()" class="text-xs text-slate-400 hover:text-white">Close</button>
+            </div>
+            <form onsubmit="uploadDoctorPatientReport(event)" class="space-y-2.5 text-xs">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <select id="pdocs-type" class="bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white">
+                        <option value="Lab Result">Lab Result</option>
+                        <option value="Examination Report">Examination Report</option>
+                        <option value="Prescription">Prescription</option>
+                        <option value="Imaging / Scan">Imaging / Scan</option>
+                        <option value="Discharge Summary">Discharge Summary</option>
+                    </select>
+                    <input id="pdocs-file" type="file" required accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" class="text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 text-xs" />
+                </div>
+                <input id="pdocs-notes" type="text" placeholder="Clinical notes (optional)" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white" />
+                <div class="flex items-center justify-between">
+                    <span id="pdocs-status" class="text-xs text-slate-400"></span>
+                    <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold">Upload Encrypted</button>
+                </div>
+            </form>
+            <div id="pdocs-list" class="divide-y divide-slate-800/80 border-t border-slate-800 pt-2 max-h-60 overflow-y-auto text-xs"></div>
+        </div>
+    </div>
 
     <!-- Edit EHR Record Modal -->
     <div id="edit-ehr-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">

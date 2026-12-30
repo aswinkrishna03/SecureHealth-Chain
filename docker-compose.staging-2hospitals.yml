@@ -1,0 +1,118 @@
+# SecureHealth Chain - Two-Hospital Independent Staging Topology
+# Hospital A (HOSP-METRO-01) and Hospital B (HOSP-APOLLO-02) each have:
+#   - Separate database & encrypted uploads volumes
+#   - Separate keystore volume (independent DEKs!)
+#   - Dedicated ClamAV malware scanner integration
+#   - Isolated hospital FL client network
+# NOTE: Running all services on one laptop is STILL a local simulation of isolation;
+# for genuine institutional staging, deploy Hospital A and Hospital B on separate machines/VPCs.
+
+services:
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    networks: [hospital_a_net, hospital_b_net]
+    healthcheck:
+      test: ["CMD", "clamdcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql_staging_data:/var/lib/mysql
+    networks: [central_net]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  central:
+    build: { context: ., dockerfile: Dockerfile }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SECUREHEALTH_ENV: staging
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      REQUIRE_CLAMAV: "1"
+      DISABLE_DEMO_SEED: "1"
+      KMS_MASTER_KEK: ${KMS_MASTER_KEK:?Set KMS_MASTER_KEK in .env}
+    depends_on:
+      mysql: { condition: service_healthy }
+      clamav: { condition: service_healthy }
+    volumes:
+      - fl_certs:/app/fl_core/certs:ro
+      - global_models:/app/fl_core/models
+      - central_keystore:/app/backend/data/keystore
+    networks: [central_net, fl_net]
+    read_only: false
+    security_opt: ["no-new-privileges:true"]
+
+  hospital-a:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      SECUREHEALTH_ENV: staging
+      HOSPITAL_ID: HOSP-METRO-01
+      FL_SERVER_ADDRESS: central:8085
+      CLAMAV_HOST: clamav
+      REQUIRE_CLAMAV: "1"
+      KMS_MASTER_KEK: ${HOSPITAL_A_KEK:?Set independent HOSPITAL_A_KEK in .env}
+    volumes:
+      - hosp_a_db:/app/backend/data/hospitals
+      - hosp_a_keystore:/app/backend/data/keystore
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [hospital_a_net, fl_net]
+    security_opt: ["no-new-privileges:true"]
+
+  hospital-b:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      SECUREHEALTH_ENV: staging
+      HOSPITAL_ID: HOSP-APOLLO-02
+      FL_SERVER_ADDRESS: central:8085
+      CLAMAV_HOST: clamav
+      REQUIRE_CLAMAV: "1"
+      KMS_MASTER_KEK: ${HOSPITAL_B_KEK:?Set independent HOSPITAL_B_KEK in .env}
+    volumes:
+      - hosp_b_db:/app/backend/data/hospitals
+      - hosp_b_keystore:/app/backend/data/keystore
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [hospital_b_net, fl_net]
+    security_opt: ["no-new-privileges:true"]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./deploy/nginx/securehealth.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_DIR:-./fl_core/certs}:/etc/letsencrypt/live/staging:ro
+    depends_on: [central]
+    networks: [central_net]
+
+volumes:
+  mysql_staging_data:
+  central_keystore:
+  fl_certs:
+  global_models:
+  hosp_a_db:
+  hosp_a_keystore:
+  hosp_b_db:
+  hosp_b_keystore:
+
+networks:
+  central_net:
+  fl_net:
+  hospital_a_net:
+  hospital_b_net:

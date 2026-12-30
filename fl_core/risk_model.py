@@ -253,20 +253,31 @@ def predict_with_global_model(
     held_out_acc = global_model.get("held_out_accuracy")
     roc_auc = global_model.get("roc_auc")
     f1_val = global_model.get("f1_score")
-    eps_val = pa.get("achieved_epsilon_bound", pa.get("target_epsilon"))
+    # Never relabel held-out accuracy as cross-validation accuracy!
+    cv_acc = global_model.get("cv_accuracy")
+    cv_auc = global_model.get("cv_roc_auc")
+    is_sim = bool(global_model.get("simulation_only", False))
+    target_eps = pa.get("target_epsilon")
+    achieved_eps = pa.get("achieved_epsilon_bound")
+
+    raw_label = global_model.get("model", "Federated Global Model")
+    if is_sim:
+        display_label = f"Single-Process Simulation Model (NOT Federated): {raw_label}"
+    else:
+        display_label = raw_label
 
     return {
         "risk_probability": risk_pct,
         "risk_level": level,
-        "model": global_model.get("model", "Federated Global Model"),
+        "model": display_label,
         "model_source": "global_disease_model.json",
         "model_round": global_model.get("round"),
         "dataset": global_model.get("dataset", "Federated Hospital Cohort"),
         "participating_hospitals": global_model.get("participating_hospitals", []),
         "held_out_accuracy": round(float(held_out_acc), 2) if held_out_acc is not None else None,
-        "cv_accuracy": round(float(held_out_acc), 2) if held_out_acc is not None else None,
+        "cv_accuracy": round(float(cv_acc), 2) if cv_acc is not None else None,
         "roc_auc": round(float(roc_auc), 4) if roc_auc is not None else None,
-        "cv_roc_auc": round(float(roc_auc), 4) if roc_auc is not None else None,
+        "cv_roc_auc": round(float(cv_auc), 4) if cv_auc is not None else None,
         "f1_score": round(float(f1_val), 2) if f1_val is not None else None,
         "global_model_hash": recorded_model_hash,
         "recomputed_model_hash": recomputed_model_hash,
@@ -276,9 +287,11 @@ def predict_with_global_model(
         "on_chain": bool(global_model.get("on_chain", False)),
         "homomorphic_encryption": global_model.get("homomorphic_encryption"),
         "transport_security": global_model.get("transport_security"),
-        "privacy_epsilon": round(float(eps_val), 4) if eps_val is not None else None,
+        "target_epsilon": round(float(target_eps), 4) if target_eps is not None else None,
+        "privacy_epsilon": round(float(achieved_eps), 4) if achieved_eps is not None else None,
         "privacy_delta": pa.get("delta", 1e-5),
-        "is_global_federated": True,
+        "simulation_only": is_sim,
+        "is_global_federated": (not is_sim),
         "defaults_used": defaults_used,
         "top_factors": contributions[:5],
         "warning": "Decision-support screening score only; not clinically validated for standalone diagnosis.",

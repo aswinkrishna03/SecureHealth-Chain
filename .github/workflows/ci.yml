@@ -1,0 +1,37 @@
+name: SecureHealth Chain CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Python syntax check
+        run: python -m py_compile backend/server.py backend/services/blockchain_ledger.py backend/services/db_service.py backend/services/hospital_db_manager.py backend/services/backup_service.py backend/services/qr_service.py fl_core/common.py fl_core/flower_client.py fl_core/flower_server.py fl_core/run_flower_network.py fl_core/risk_model.py backend/test_remediation_suite.py backend/test_product_platform.py
+
+      - name: Inline JS syntax check
+        run: |
+          python -c "import re,subprocess,tempfile,os; html=open('backend/static/index.html',encoding='utf-8').read(); [subprocess.run(['node','--check',p],check=True) for b in re.findall(r'<script(?![^>]*src=)[^>]*>(.*?)</script>',html,re.S) for p in [tempfile.mktemp(suffix='.js')] if (open(p,'w',encoding='utf-8').write(b) or True) and (lambda _:True)(p)]"
+
+      - name: Run remediation & negative security tests
+        run: python backend/test_remediation_suite.py
+
+      - name: Run product platform tests
+        run: python backend/test_product_platform.py

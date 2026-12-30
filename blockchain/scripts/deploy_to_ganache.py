@@ -84,8 +84,16 @@ def deploy():
     # Initialize Contract Instance
     contract = w3.eth.contract(address=contract_address, abi=abi)
 
-    # 1. Register Multi-Hospital Nodes on Blockchain (real deterministic SHA-256 hashes matching MySQL)
-    print(" [*] Minting Multi-Hospital Registrations on Ethereum...")
+    # 1. Register Multi-Hospital Nodes with UNIQUE Ethereum node addresses (never reusing deployer!)
+    _fl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "fl_core"))
+    if _fl_dir not in sys.path:
+        sys.path.insert(0, _fl_dir)
+    from common import get_public_hospital_identities
+    pub_ids = get_public_hospital_identities()
+    node_addrs = pub_ids["nodes"]
+    cmo_addrs = pub_ids["cmos"]
+
+    print(" [*] Minting Multi-Hospital Registrations on Ethereum (unique nodeAddress per hospital)...")
     hospitals = [
         ("HOSP-METRO-01", "Metro Health General Hospital", compute_hospital_hash("HOSP-METRO-01", "Metro Health General Hospital", "Hospital-Edge-metro-health")),
         ("HOSP-APOLLO-02", "Apollo Healthcare Network", compute_hospital_hash("HOSP-APOLLO-02", "Apollo Healthcare Network", "Hospital-Edge-apollo-health")),
@@ -93,12 +101,13 @@ def deploy():
         ("HOSP-CITY-04", "City Central Clinic", compute_hospital_hash("HOSP-CITY-04", "City Central Clinic", "Hospital-Edge-city-central")),
     ]
     for hid, hname, hhash in hospitals:
-        tx = contract.functions.registerHospital(hid, hname, to_b32(hhash)).transact({"from": deployer, "gas": 500000})
+        n_addr = Web3.to_checksum_address(node_addrs[hid])
+        tx = contract.functions.registerHospitalWithNode(hid, hname, to_b32(hhash), n_addr).transact({"from": deployer, "gas": 500000})
         w3.eth.wait_for_transaction_receipt(tx)
-        print(f"     -> Registered Hospital: {hname} ({hid}) Hash: {hhash[:16]}...")
+        print(f"     -> Registered Hospital: {hname} ({hid}) Node: {n_addr} Hash: {hhash[:16]}...")
 
-    # 2. Register Certified Doctors & Head Doctors on Blockchain (real SHA-256 hashes matching MySQL)
-    print(" [*] Minting Doctor Cryptographic Credentials on Ethereum...")
+    # 2. Register Certified Doctors & Head Doctors (unique ECDSA signerAddress per CMO!)
+    print(" [*] Minting Doctor Cryptographic Credentials on Ethereum (unique CMO signerAddress)...")
     h_sarah = compute_doctor_hash("DOC-METRO-01", "HOSP-METRO-01", "MD-CARDIO-8821", "Cardiologist")
     h_alex = compute_doctor_hash("DOC-METRO-02", "HOSP-METRO-01", "MD-INT-4412", "General Physician")
     h_marcus = compute_doctor_hash("DOC-METRO-HEAD", "HOSP-METRO-01", "MD-CHIEF-0010", "Chief Medical Officer")
@@ -108,42 +117,41 @@ def deploy():
     h_hannah = compute_doctor_hash("DOC-ASTER-HEAD", "HOSP-ASTER-03", "MD-CHIEF-0030", "Chief Medical Officer")
     h_david = compute_doctor_hash("DOC-CITY-01", "HOSP-CITY-04", "MD-CARDIO-6610", "Cardiologist")
     h_maya = compute_doctor_hash("DOC-CITY-HEAD", "HOSP-CITY-04", "MD-CHIEF-0040", "Chief Medical Officer")
+    ZERO_ADDR = "0x0000000000000000000000000000000000000000"
     doctors = [
-        ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
-        ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False),
-        ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
-        ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False),
-        ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
-        ("DOC-4", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True),
-        ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
-        ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False),
-        ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
-        ("DOC-6", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True),
-        ("DOC-ASTER-01", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
-        ("DOC-8", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False),
-        ("DOC-ASTER-HEAD", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
-        ("DOC-9", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True),
-        ("DOC-CITY-01", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
-        ("DOC-10", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False),
-        ("DOC-CITY-HEAD", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
-        ("DOC-11", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True),
+        ("DOC-METRO-01", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False, ZERO_ADDR),
+        ("DOC-2", "HOSP-METRO-01", "Dr. Sarah Jenkins", "Cardiologist", "MD-CARDIO-8821", h_sarah, False, ZERO_ADDR),
+        ("DOC-METRO-02", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False, ZERO_ADDR),
+        ("DOC-3", "HOSP-METRO-01", "Dr. Alex Morgan", "General Physician", "MD-INT-4412", h_alex, False, ZERO_ADDR),
+        ("DOC-METRO-HEAD", "HOSP-METRO-01", "Dr. Marcus Vance (CMO)", "Chief Medical Officer", "MD-CHIEF-0010", h_marcus, True, cmo_addrs["HOSP-METRO-01"]),
+        ("DOC-APOLLO-01", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False, ZERO_ADDR),
+        ("DOC-5", "HOSP-APOLLO-02", "Dr. Priya Nair", "Cardiologist", "MD-CARDIO-5510", h_priya, False, ZERO_ADDR),
+        ("DOC-APOLLO-HEAD", "HOSP-APOLLO-02", "Dr. Elena Rostova (CMO)", "Chief Medical Officer", "MD-CHIEF-0020", h_elena, True, cmo_addrs["HOSP-APOLLO-02"]),
+        ("DOC-ASTER-01", "HOSP-ASTER-03", "Dr. Lukas Weber", "Cardiologist", "MD-CARDIO-7710", h_lukas, False, ZERO_ADDR),
+        ("DOC-ASTER-HEAD", "HOSP-ASTER-03", "Dr. Hannah Keller (CMO)", "Chief Medical Officer", "MD-CHIEF-0030", h_hannah, True, cmo_addrs["HOSP-ASTER-03"]),
+        ("DOC-CITY-01", "HOSP-CITY-04", "Dr. David Chen", "Cardiologist", "MD-CARDIO-6610", h_david, False, ZERO_ADDR),
+        ("DOC-CITY-HEAD", "HOSP-CITY-04", "Dr. Maya Patel (CMO)", "Chief Medical Officer", "MD-CHIEF-0040", h_maya, True, cmo_addrs["HOSP-CITY-04"]),
     ]
     for doc in doctors:
-        tx = contract.functions.registerDoctor(
-            doc[0], doc[1], doc[2], doc[3], doc[4], to_b32(doc[5]), doc[6]
+        s_addr = Web3.to_checksum_address(doc[7])
+        tx = contract.functions.registerDoctorWithSigner(
+            doc[0], doc[1], doc[2], doc[3], doc[4], to_b32(doc[5]), doc[6], s_addr
         ).transact({"from": deployer, "gas": 500000})
         w3.eth.wait_for_transaction_receipt(tx)
-        role_label = "Head Doctor (CMO)" if doc[6] else f"Doctor ({doc[3]})"
+        role_label = f"Head Doctor (CMO, signer={s_addr[:10]}...)" if doc[6] else f"Doctor ({doc[3]})"
         print(f"     -> Registered {role_label}: {doc[2]} (License: {doc[4]}) on chain")
 
-    # Save to deployed_contract.json
+    # Save to deployed_contract.json (public addresses ONLY — never private keys!)
     output_path = os.path.join(build_dir, "deployed_contract.json")
     deployment_info = {
         "contractName": "SecureHealthRegistry",
         "contractAddress": contract_address,
+        "chainId": int(w3.eth.chain_id),
         "transactionHash": tx_hash.hex(),
         "blockNumber": tx_receipt.blockNumber,
         "deployer": deployer,
+        "hospitalNodes": node_addrs,
+        "cmoSigners": cmo_addrs,
         "rpcUrl": rpc_url,
         "abi": abi
     }

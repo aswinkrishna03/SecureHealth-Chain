@@ -9,6 +9,7 @@ Zero fabricated training data: uses strictly real hospital patient records.
 
 import csv
 import hashlib
+import json
 import os
 import random
 from typing import Any, Dict, List, Optional, Tuple
@@ -135,12 +136,25 @@ def load_real_cohort_for_hospital(hospital_id: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def epsilon_from_gaussian_rdp(noise_multiplier: float, steps: int, delta: float = DP_DELTA) -> float:
-    if noise_multiplier <= 0 or steps <= 0 or not 0 < delta < 1:
-        raise ValueError("Invalid Gaussian accountant parameters")
-    rdp = steps * RDP_ORDERS / (2.0 * noise_multiplier ** 2)
+def epsilon_from_rdp_vector(rdp_vec: np.ndarray, delta: float = DP_DELTA) -> float:
+    """Converts a summed RDP vector across RDP_ORDERS into (epsilon, delta)-DP."""
+    if not 0 < delta < 1:
+        raise ValueError("delta must be in (0, 1)")
+    rdp = np.asarray(rdp_vec, dtype=np.float64)
+    if rdp.shape != RDP_ORDERS.shape:
+        raise ValueError(f"RDP vector shape mismatch: expected {RDP_ORDERS.shape}, got {rdp.shape}")
     epsilon_values = rdp + np.log(1.0 / delta) / (RDP_ORDERS - 1.0)
     return float(np.min(epsilon_values))
+
+
+def compute_step_rdp_vector(noise_multiplier: float, steps: int) -> np.ndarray:
+    if noise_multiplier <= 0 or steps <= 0:
+        raise ValueError("Invalid RDP parameters")
+    return steps * RDP_ORDERS / (2.0 * noise_multiplier ** 2)
+
+
+def epsilon_from_gaussian_rdp(noise_multiplier: float, steps: int, delta: float = DP_DELTA) -> float:
+    return epsilon_from_rdp_vector(compute_step_rdp_vector(noise_multiplier, steps), delta)
 
 
 def calibrate_noise_multiplier(target_epsilon: float, steps: int, delta: float = DP_DELTA) -> float:
@@ -179,18 +193,100 @@ def evaluate_parameters(x: np.ndarray, y: np.ndarray, parameters: np.ndarray) ->
     coef, intercept = parameters[:-1], float(parameters[-1])
     probs = 1.0 / (1.0 + np.exp(-np.clip(x @ coef + intercept, -30, 30)))
     preds = (probs >= 0.5).astype(int)
+    y_int = np.asarray(y, dtype=int)
     eps = 1e-7
-    loss = float(log_loss(y, np.clip(probs, eps, 1 - eps), labels=[0, 1]))
-    auc = round(float(roc_auc_score(y, probs)), 4) if len(np.unique(y)) == 2 else None
+    loss = float(log_loss(y_int, np.clip(probs, eps, 1 - eps), labels=[0, 1]))
+    auc = round(float(roc_auc_score(y_int, probs)), 4) if len(np.unique(y_int)) == 2 else None
+    tp = int(np.sum((preds == 1) & (y_int == 1)))
+    tn = int(np.sum((preds == 0) & (y_int == 0)))
+    fp = int(np.sum((preds == 1) & (y_int == 0)))
+    fn = int(np.sum((preds == 0) & (y_int == 1)))
+    sensitivity = round(100.0 * tp / max(1, tp + fn), 2)
+    specificity = round(100.0 * tn / max(1, tn + fp), 2)
+    brier = round(float(np.mean((probs - y_int) ** 2)), 4)
     return {
         "loss": round(loss, 4),
-        "accuracy": round(float(accuracy_score(y, preds)) * 100, 2),
-        "precision": round(float(precision_score(y, preds, zero_division=0)) * 100, 2),
-        "recall": round(float(recall_score(y, preds, zero_division=0)) * 100, 2),
-        "f1_score": round(float(f1_score(y, preds, zero_division=0)) * 100, 2),
+        "accuracy": round(float(accuracy_score(y_int, preds)) * 100, 2),
+        "precision": round(float(precision_score(y_int, preds, zero_division=0)) * 100, 2),
+        "recall": sensitivity,
+        "sensitivity": sensitivity,
+        "specificity": specificity,
+        "f1_score": round(float(f1_score(y_int, preds, zero_division=0)) * 100, 2),
         "roc_auc": auc,
-        "samples": int(len(y)),
+        "brier_score": brier,
+        "confusion_matrix": {"tp": tp, "tn": tn, "fp": fp, "fn": fn},
+        "samples": int(len(y_int)),
     }
+
+
+def compute_subgroup_fairness(x: np.ndarray, y: np.ndarray, parameters: np.ndarray,
+                              group_feature_idx: int = 1, group_labels: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Computes subgroup accuracy, sensitivity, and specificity (default index 1 = sex)."""
+    labels = group_labels or {0: "group_0_female", 1: "group_1_male"}
+    groups = {}
+    for g_val, g_name in labels.items():
+        mask = np.isclose(x[:, group_feature_idx], float(g_val))
+        if int(np.sum(mask)) >= 5:
+            groups[g_name] = evaluate_parameters(x[mask], y[mask], parameters)
+    acc_vals = [g["accuracy"] for g in groups.values()]
+    gap = round(max(acc_vals) - min(acc_vals), 2) if len(acc_vals) >= 2 else None
+    return {"subgroups": groups, "accuracy_parity_gap_pct": gap}
+
+
+MODELS_ARCHIVE_DIR = os.path.join(os.path.dirname(__file__), "models")
+
+
+def archive_global_model(payload: Dict[str, Any], archive_dir: str = MODELS_ARCHIVE_DIR) -> str:
+    os.makedirs(archive_dir, exist_ok=True)
+    rnd = int(payload.get("round") or 0)
+    out_path = os.path.join(archive_dir, f"global_round_{rnd}.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    return out_path
+
+
+def list_archived_models(archive_dir: str = MODELS_ARCHIVE_DIR) -> List[Dict[str, Any]]:
+    if not os.path.isdir(archive_dir):
+        return []
+    out = []
+    for fn in sorted(os.listdir(archive_dir)):
+        if not (fn.startswith("global_round_") and fn.endswith(".json")):
+            continue
+        p = os.path.join(archive_dir, fn)
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                m = json.load(f)
+            out.append({
+                "file": fn,
+                "round": m.get("round"),
+                "held_out_accuracy": m.get("held_out_accuracy"),
+                "roc_auc": m.get("roc_auc"),
+                "f1_score": m.get("f1_score"),
+                "global_model_hash": m.get("global_model_hash"),
+                "blockchain_block": m.get("blockchain_block"),
+                "on_chain": bool(m.get("on_chain", False)),
+                "participating_hospitals": m.get("participating_hospitals", []),
+                "updated_at": m.get("updated_at"),
+            })
+        except Exception:
+            pass
+    return out
+
+
+def rollback_global_model(round_num: int, archive_dir: str = MODELS_ARCHIVE_DIR, target_path: str = GLOBAL_MODEL_PATH) -> Dict[str, Any]:
+    snap_path = os.path.join(archive_dir, f"global_round_{int(round_num)}.json")
+    if not os.path.isfile(snap_path):
+        raise FileNotFoundError(f"Archived global model for Round #{round_num} not found.")
+    with open(snap_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    vec = np.asarray(payload["coefficients"] + [payload.get("intercept", 0.0)], dtype=np.float64)
+    recomputed = hash_parameters(vec)
+    recorded = str(payload.get("global_model_hash") or "")
+    if not recorded or recomputed.lower() != recorded.lower():
+        raise ValueError("Archived model SHA-256 verification failed — rollback aborted.")
+    with open(target_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    return {"round": int(round_num), "global_model_hash": recomputed, "verified": True}
 
 
 def train_local_dp_logistic(
@@ -224,13 +320,17 @@ def train_local_dp_logistic(
 
     update_hash = hash_parameters(params)
     metrics = evaluate_parameters(x_train, y_train, params)
+    step_rdp = compute_step_rdp_vector(noise_multiplier, steps)
     return {
         "parameters": params,
         "update_hash": update_hash,
         "noise_multiplier": round(noise_multiplier, 4),
         "noise_scale_sigma": round(learning_rate * noise_multiplier * (2.0 * clip_norm / len(y_train)), 5),
+        "target_epsilon": float(epsilon),
         "epsilon": float(epsilon),
         "achieved_epsilon": round(achieved_epsilon, 4),
+        "step_achieved_epsilon": round(epsilon_from_rdp_vector(step_rdp, delta), 4),
+        "rdp_vector": step_rdp.tolist(),
         "delta": delta,
         "steps": steps,
         "metrics": metrics,
@@ -413,4 +513,139 @@ def ckks_homomorphic_fedavg(pub_ctx, secret_ctx, items: List[Tuple[int, bytes]])
     if decrypted.shape[0] < NUM_PARAMS:
         raise ValueError(f"Unexpected decrypted CKKS vector length: {decrypted.shape[0]}")
     return decrypted[:NUM_PARAMS]
+
+
+# ==========================================
+# PER-HOSPITAL UNIQUE ETHEREUM IDENTITIES & ECDSA SIGNING
+# ==========================================
+# Maps each hospital to distinct deterministic Ganache HD indices (deployer is ALWAYS index 0).
+# Private keys are NEVER printed/logged and are stored only in gitignored fl_core/certs/.
+HOSPITAL_NODE_HD_INDEX = {
+    "HOSP-METRO-01": 1,
+    "HOSP-APOLLO-02": 2,
+    "HOSP-ASTER-03": 3,
+    "HOSP-CITY-04": 4,
+}
+HOSPITAL_CMO_HD_INDEX = {
+    "HOSP-METRO-01": 5,
+    "HOSP-APOLLO-02": 6,
+    "HOSP-ASTER-03": 7,
+    "HOSP-CITY-04": 8,
+}
+DEFAULT_GANACHE_MNEMONIC = "myth like bonus scare over problem client lizard pioneer submit female collect"
+
+
+def ensure_hospital_eth_keys(certs_dir: str = CERTS_DIR) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """
+    Derives unique Ethereum keys for each hospital node (HD 1..4) and each CMO signer (HD 5..8)
+    matching `ganache --wallet.deterministic` (or GANACHE_MNEMONIC env var).
+    Writes ONLY inside gitignored fl_core/certs/hospital_eth_keys.json.
+    """
+    from eth_account import Account
+    Account.enable_unaudited_hdwallet_features()
+
+    os.makedirs(certs_dir, exist_ok=True)
+    key_file = os.path.join(certs_dir, "hospital_eth_keys.json")
+    mnemonic = os.environ.get("GANACHE_MNEMONIC", DEFAULT_GANACHE_MNEMONIC).strip()
+    if os.path.isfile(key_file) and os.path.getsize(key_file) > 0:
+        with open(key_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    nodes: Dict[str, Dict[str, str]] = {}
+    cmos: Dict[str, Dict[str, str]] = {}
+    for hid, idx in HOSPITAL_NODE_HD_INDEX.items():
+        acct = Account.from_mnemonic(mnemonic, account_path=f"m/44'/60'/0'/0/{idx}")
+        nodes[hid] = {"address": acct.address, "private_key": "0x" + acct.key.hex().replace("0x", "")}
+    for hid, idx in HOSPITAL_CMO_HD_INDEX.items():
+        acct = Account.from_mnemonic(mnemonic, account_path=f"m/44'/60'/0'/0/{idx}")
+        cmos[hid] = {"address": acct.address, "private_key": "0x" + acct.key.hex().replace("0x", "")}
+
+    data = {"nodes": nodes, "cmos": cmos}
+    with open(key_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return data
+
+
+def get_public_hospital_identities(certs_dir: str = CERTS_DIR) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """Returns ONLY public Ethereum addresses (safe to log or store in deployed_contract.json)."""
+    keys = ensure_hospital_eth_keys(certs_dir)
+    return {
+        "nodes": {hid: v["address"] for hid, v in keys["nodes"].items()},
+        "cmos": {hid: v["address"] for hid, v in keys["cmos"].items()},
+    }
+
+
+def _to_b32(hex_str: str) -> bytes:
+    clean = str(hex_str or "").replace("0x", "").strip()
+    return bytes.fromhex(clean.rjust(64, "0")[:64])
+
+
+def compute_cmo_approval_digest(chain_id: int, contract_address: str, round_num: int,
+                                hospital_id: str, doctor_id: str, head_doctor_id: str,
+                                model_hash: str) -> bytes:
+    """Matches SecureHealthRegistry.computeApprovalDigest(...) bit-for-bit."""
+    from web3 import Web3
+    return Web3.solidity_keccak(
+        ["uint256", "address", "uint256", "string", "string", "string", "bytes32"],
+        [int(chain_id), Web3.to_checksum_address(contract_address), int(round_num),
+         str(hospital_id), str(doctor_id), str(head_doctor_id), _to_b32(model_hash)],
+    )
+
+
+def sign_cmo_approval(cmo_private_key: str, chain_id: int, contract_address: str,
+                      round_num: int, hospital_id: str, doctor_id: str,
+                      head_doctor_id: str, model_hash: str) -> bytes:
+    """Produces a real 65-byte EIP-191 ECDSA signature verifiable by Solidity ecrecover."""
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    digest = compute_cmo_approval_digest(chain_id, contract_address, round_num, hospital_id, doctor_id, head_doctor_id, model_hash)
+    signed = Account.sign_message(encode_defunct(primitive=digest), private_key=cmo_private_key)
+    return bytes(signed.signature)
+
+
+def verify_cmo_approval(expected_cmo_address: str, signature: bytes, chain_id: int,
+                        contract_address: str, round_num: int, hospital_id: str,
+                        doctor_id: str, head_doctor_id: str, model_hash: str) -> bool:
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    if not expected_cmo_address or not signature or len(signature) != 65:
+        return False
+    try:
+        digest = compute_cmo_approval_digest(chain_id, contract_address, round_num, hospital_id, doctor_id, head_doctor_id, model_hash)
+        recovered = Account.recover_message(encode_defunct(primitive=digest), signature=signature)
+        return recovered.lower() == expected_cmo_address.lower()
+    except Exception:
+        return False
+
+
+def sign_client_challenge(node_private_key: str, nonce: str, round_num: int,
+                          hospital_id: str, doctor_id: str, ciphertext_hash: str) -> bytes:
+    """Hospital client authenticates itself on Flower gRPC by signing the server's fresh challenge nonce."""
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    from web3 import Web3
+    digest = Web3.solidity_keccak(
+        ["string", "uint256", "string", "string", "bytes32"],
+        [str(nonce), int(round_num), str(hospital_id), str(doctor_id), _to_b32(ciphertext_hash)],
+    )
+    return bytes(Account.sign_message(encode_defunct(primitive=digest), private_key=node_private_key).signature)
+
+
+def verify_client_challenge(expected_node_address: str, signature: bytes, nonce: str,
+                            round_num: int, hospital_id: str, doctor_id: str,
+                            ciphertext_hash: str) -> bool:
+    from eth_account import Account
+    from eth_account.messages import encode_defunct
+    from web3 import Web3
+    if not expected_node_address or not nonce or not signature or len(signature) != 65:
+        return False
+    try:
+        digest = Web3.solidity_keccak(
+            ["string", "uint256", "string", "string", "bytes32"],
+            [str(nonce), int(round_num), str(hospital_id), str(doctor_id), _to_b32(ciphertext_hash)],
+        )
+        recovered = Account.recover_message(encode_defunct(primitive=digest), signature=signature)
+        return recovered.lower() == expected_node_address.lower()
+    except Exception:
+        return False
 

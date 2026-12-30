@@ -565,8 +565,76 @@ class BlockchainLedger:
         }
 
     # ==========================================
-    # 4. MULTI-HOSPITAL & HEAD-DOCTOR MODEL COMMITMENT
+    # 4. MULTI-HOSPITAL & HEAD-DOCTOR MODEL COMMITMENT (ECDSA SIGNED!)
     # ==========================================
+    def get_hospital_node_address(self, hospital_id: str) -> Optional[str]:
+        if self.check_live_ganache() and self.contract:
+            try:
+                addr = self.contract.functions.getHospitalNodeAddress(hospital_id).call()
+                if addr and int(addr, 16) != 0:
+                    return addr
+            except Exception as e:
+                print(f"[Blockchain] getHospitalNodeAddress note: {e}")
+        return None
+
+    def get_doctor_signer_address(self, doctor_id: str) -> Optional[str]:
+        if self.check_live_ganache() and self.contract:
+            try:
+                addr = self.contract.functions.getDoctorSignerAddress(doctor_id).call()
+                if addr and int(addr, 16) != 0:
+                    return addr
+            except Exception as e:
+                print(f"[Blockchain] getDoctorSignerAddress note: {e}")
+        return None
+
+    def get_chain_id(self) -> int:
+        if self.check_live_ganache() and self.w3:
+            try:
+                return int(self.w3.eth.chain_id)
+            except Exception:
+                pass
+        return 1337
+
+    def submit_verified_fl_model_update_signed(
+        self, round_num: int, hospital_id: str, doctor_id: str, head_doctor_id: str,
+        model_hash: str, cmo_signature: bytes, hospital_node_address: str,
+    ) -> Dict[str, Any]:
+        """
+        Submits a model update strictly FROM the hospital's unique registered Ethereum nodeAddress
+        with a verifiable 65-byte CMO ECDSA signature checked on-chain by Solidity `ecrecover`.
+        NEVER silently falls back to fake success when Ganache is offline or rejects a transaction.
+        """
+        if not self.check_live_ganache() or not self.contract or not self.w3:
+            return {
+                "success": False,
+                "on_chain": False,
+                "tx_hash": None,
+                "block_number": None,
+                "error": "Live Ethereum Ganache RPC is offline; signed on-chain submission refused.",
+            }
+        try:
+            sender = Web3.to_checksum_address(hospital_node_address)
+            b32_model = to_bytes32(model_hash)
+            tx_call = self.contract.functions.submitVerifiedModelUpdateSigned(
+                int(round_num), hospital_id, doctor_id, head_doctor_id, b32_model, bytes(cmo_signature)
+            )
+            tx_hash = tx_call.transact({"from": sender, "gas": 2000000})
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+            tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
+            block_hex = "0x" + receipt.blockHash.hex().replace("0x", "")
+            if receipt.status != 1:
+                return {"success": False, "on_chain": True, "tx_hash": tx_hex, "block_number": receipt.blockNumber, "error": "Transaction reverted on-chain."}
+            return {
+                "success": True,
+                "on_chain": True,
+                "tx_hash": tx_hex,
+                "block_number": receipt.blockNumber,
+                "block_hash": block_hex,
+                "sender": sender,
+            }
+        except Exception as e:
+            return {"success": False, "on_chain": False, "tx_hash": None, "block_number": None, "error": str(e)}
+
     def submit_verified_fl_model_update(self, round_num: int, hospital_id: str,
                                         doctor_id: str, head_doctor_id: str,
                                         model_hash: str, head_doctor_sig_hash: str) -> Dict[str, Any]:

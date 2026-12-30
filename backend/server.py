@@ -35,6 +35,7 @@ from services.qr_service import generate_ehr_qr_code
 from services.blockchain_ledger import blockchain_ledger
 from services.db_service import db_service, hash_password, verify_password, get_doctor_chain_id
 from services.hospital_db_manager import hospital_db_manager
+from services.governance_service import governance_service
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -66,6 +67,9 @@ try:
         fedavg_weighted,
         hash_parameters,
         evaluate_parameters,
+        archive_global_model,
+        list_archived_models,
+        rollback_global_model,
     )
     from simulation import run_federated_training, list_available_datasets
     from risk_model import predict_risk, predict_with_global_model
@@ -432,6 +436,121 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        # API: Patient Consent History
+        if path == "/api/patient/consent/history":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            pid = user["id"]
+            if user["role"] == "doctor":
+                qpid = urllib.parse.parse_qs(parsed.query).get("patient_id", [None])[0]
+                if not qpid or not qpid.isdigit():
+                    self.send_json(400, {"success": False, "message": "Provide a valid patient_id."})
+                    return
+                pat = db_service.get_user_by_id(int(qpid))
+                if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                    self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                    return
+                pid = int(qpid)
+            self.send_json(200, {"success": True, "history": hospital_db_manager.get_patient_consent_history(hid, pid)})
+            return
+
+        # API: KMS Key Metadata (Admin / CMO only — NEVER returns key bytes!)
+        if path == "/api/kms/keys":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Admin or CMO access required."})
+                return
+            hid = urllib.parse.parse_qs(parsed.query).get("hospital_id", [user.get("hospital_id") or "HOSP-METRO-01"])[0]
+            if user["role"] == "doctor" and hid != user.get("hospital_id"):
+                self.send_json(403, {"success": False, "message": "CMO can only inspect keys for their own hospital."})
+                return
+            self.send_json(200, {"success": True, "hospital_id": hid, "keys": hospital_db_manager.key_manager.list_key_metadata(hid)})
+            return
+
+        # API: Dynamic Hospital Governance, Quorum & Tamper-Evident Audit Chain
+        if path == "/api/governance/hospitals":
+            if not self.require_role("admin", "doctor"):
+                return
+            st = urllib.parse.parse_qs(parsed.query).get("status", [None])[0]
+            self.send_json(200, {"success": True, "hospitals": governance_service.list_hospitals(status=st), "quorum": governance_service.get_quorum_policy()})
+            return
+
+        if path == "/api/governance/audit-chain/verify":
+            if not self.require_role("admin"):
+                return
+            self.send_json(200, {"success": True, **governance_service.verify_audit_chain()})
+            return
+
+        # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
+        if path == "/api/health":
+            self.send_json(200, {"status": "ok", "service": "securehealth-chain-central", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            return
+
+        if path == "/api/readiness":
+            db_ok = bool(db_service.get_status().get("connected"))
+            bc_ok = bool(blockchain_ledger.check_live_ganache())
+            gm = _load_real_global_model_meta()
+            gm_ok = False
+            if gm.get("coefficients") and gm.get("global_model_hash"):
+                try:
+                    rec_h = hash_parameters(np.asarray(gm["coefficients"] + [gm.get("intercept", 0.0)], dtype=np.float64))
+                    gm_ok = (rec_h.lower() == str(gm["global_model_hash"]).lower())
+                except Exception:
+                    gm_ok = False
+            tls_ok = all(os.path.isfile(os.path.join(os.path.dirname(__file__), "..", "fl_core", "certs", fn)) for fn in ("ca.crt", "server.crt", "server.key"))
+            self.send_json(200 if db_ok else 503, {
+                "ready": bool(db_ok),
+                "mysql_connected": db_ok,
+                "ganache_live": bc_ok,
+                "global_model_hash_valid": gm_ok,
+                "flower_tls_certs_present": tls_ok,
+                "demo_seed_active": os.environ.get("DISABLE_DEMO_SEED", "0") != "1",
+            })
+            return
+
+        # API: Patient Consent Management (Get)
+        if path == "/api/patient/consent":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            pid = user["id"]
+            if user["role"] == "doctor":
+                qpid = urllib.parse.parse_qs(parsed.query).get("patient_id", [None])[0]
+                if not qpid or not qpid.isdigit():
+                    self.send_json(400, {"success": False, "message": "Provide a valid patient_id."})
+                    return
+                pat = db_service.get_user_by_id(int(qpid))
+                if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                    self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                    return
+                pid = int(qpid)
+            self.send_json(200, {"success": True, "consent": hospital_db_manager.get_patient_consent(hid, pid)})
+            return
+
+        # API: CMO Review of Break-Glass Emergency Access Events (own hospital only)
+        if path == "/api/cmo/break-glass-events":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            if not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "CMO access required."})
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            self.send_json(200, {"success": True, "events": hospital_db_manager.list_break_glass_events(hid)})
+            return
+
+        # API: Archived Global Model Versions (Model Registry)
+        if path == "/api/fl/models":
+            if not self.require_role("admin", "doctor"):
+                return
+            self.send_json(200, {"success": True, "models": list_archived_models() if HAS_FL_ENGINE else []})
+            return
+
         if path == "/api/auth/me":
             user = self.authenticated_user()
             if not user:
@@ -658,23 +777,25 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, "reports": reports})
             return
 
-        # API: Download Uploaded Report (strict owner / same-hospital doctor check)
+        # API: Download Uploaded Report (decrypts AES-256-GCM strictly in memory; owner / same-hospital doctor check)
         if path.startswith("/api/reports/download/"):
             user = self.require_role("patient", "doctor")
             if not user:
                 return
             report_uuid = os.path.basename(path)
             hid = user.get("hospital_id") or "HOSP-METRO-01"
-            found = hospital_db_manager.get_report_file(hid, report_uuid)
+            try:
+                found = hospital_db_manager.get_report_bytes(hid, report_uuid)
+            except Exception as err:
+                self.send_json(500, {"success": False, "message": f"Report decryption/integrity error: {err}"})
+                return
             if not found:
                 self.send_json(404, {"success": False, "message": "Report not found."})
                 return
-            meta, file_path = found
+            meta, data = found
             if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Access denied."})
                 return
-            with open(file_path, "rb") as f:
-                data = f.read()
             self.send_response(200)
             self.send_header("Content-Type", meta.get("content_type") or "application/octet-stream")
             self.send_header("Content-Disposition", f'attachment; filename="{meta["original_filename"]}"')
@@ -1019,6 +1140,227 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         # ==========================================
         # 1. AUTHENTICATION & ACCOUNT SECURITY (MODULE 1)
         # ==========================================
+        # API: Dynamic Hospital Membership, Quorum, Appeals, Key Rotation & Candidate Acceptance
+        if path == "/api/governance/hospitals":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = governance_service.register_hospital(
+                    hospital_id=body.get("hospital_id", ""),
+                    hospital_name=body.get("hospital_name", ""),
+                    node_address=body.get("node_address"),
+                    cmo_address=body.get("cmo_address"),
+                    activate=bool(body.get("activate", False)),
+                    actor_id=str(admin["id"]),
+                )
+            except (ValueError, Exception) as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(201, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/governance/hospitals/status":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                hosp = governance_service.set_hospital_status(
+                    body.get("hospital_id", ""), body.get("status", ""),
+                    reason=str(body.get("reason", "")), actor_id=str(admin["id"]),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/governance/hospitals/appeal":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            try:
+                if body.get("resolve") and user["role"] == "admin":
+                    hosp = governance_service.resolve_appeal(
+                        body.get("hospital_id", ""), bool(body.get("reinstate", False)),
+                        str(body.get("note", "")), actor_id=str(user["id"]),
+                    )
+                else:
+                    if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                        self.send_json(403, {"success": False, "message": "Only CMO or admin can submit an appeal."})
+                        return
+                    hosp = governance_service.submit_appeal(
+                        body.get("hospital_id") or user.get("hospital_id", ""),
+                        str(body.get("note", "")), actor_id=str(user["id"]),
+                    )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "hospital": hosp})
+            return
+
+        if path == "/api/governance/quorum":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                pol = governance_service.set_quorum_policy(
+                    int(body.get("min_participants", 2)),
+                    float(body.get("min_ratio", 0.5)),
+                    int(body.get("max_participants", 100)),
+                    int(body.get("required_approvals_per_update", 2)),
+                    actor_id=str(admin["id"]),
+                )
+            except (TypeError, ValueError) as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(200, {"success": True, "quorum": pol})
+            return
+
+        if path == "/api/governance/validate-manifest":
+            if not self.require_role("admin", "doctor"):
+                return
+            res = governance_service.validate_and_record_update_manifest(
+                manifest=body.get("manifest") or {},
+                expected_round=int(body.get("expected_round", 1)),
+                expected_base_version=int(body.get("expected_base_version", 0)),
+                expected_base_hash=str(body.get("expected_base_hash", "")),
+                expected_schema_version=str(body.get("expected_schema_version", "13f-logreg-v1")),
+                expected_nonce=str(body.get("expected_nonce", "")),
+            )
+            self.send_json(200 if res["accepted"] else 400, {"success": res["accepted"], **res})
+            return
+
+        if path == "/api/governance/label-review":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            try:
+                rev = governance_service.submit_clinical_label_review(
+                    user.get("hospital_id") or "HOSP-METRO-01",
+                    str(body.get("record_uuid", "")),
+                    str(body.get("author_doctor_id", "")),
+                    get_doctor_chain_id(user),
+                    str(body.get("decision", "")),
+                    str(body.get("notes", "")),
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            self.send_json(201, {"success": True, "review": rev})
+            return
+
+        # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
+        if path == "/api/patient/consent":
+            user = self.require_role("patient")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            consent = hospital_db_manager.set_patient_consent(
+                hid, user["id"],
+                research_consent=bool(body.get("research_consent", False)),
+                record_sharing_consent=bool(body.get("record_sharing_consent", False)),
+                consent_version=str(body.get("consent_version", "1.0")),
+            )
+            db_service.save_audit_log(
+                record_uuid=f"CONSENT-{user['id']}",
+                action="PATIENT_CONSENT_UPDATED",
+                status="RECORDED",
+                details=f"research={consent['research_consent']}, sharing={consent['record_sharing_consent']} (v{consent['consent_version']}).",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "consent": consent})
+            return
+
+        # API: Controlled Break-Glass Emergency Access (mandatory justification + immutable audit)
+        if path == "/api/doctor/break-glass":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            try:
+                patient_id = int(body.get("patient_id"))
+            except (TypeError, ValueError):
+                self.send_json(400, {"success": False, "message": "Provide a valid patient_id."})
+                return
+            pat = db_service.get_user_by_id(patient_id)
+            if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                self.send_json(403, {"success": False, "message": "Break-glass access is restricted to patients in your hospital."})
+                return
+            event_uuid = f"BG-{secrets.token_hex(5).upper()}"
+            try:
+                evt = hospital_db_manager.log_break_glass_access(
+                    hid, event_uuid, user["id"], user["name"], patient_id,
+                    str(body.get("justification", "")), ttl_minutes=30,
+                )
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=event_uuid,
+                action="BREAK_GLASS_EMERGENCY_ACCESS",
+                status="ALERT_RECORDED",
+                details=f"Emergency access by {user['name']} to patient #{patient_id} ({hid}).",
+                performed_by=user["id"],
+            )
+            self.send_json(201, {"success": True, "event": evt})
+            return
+
+        # API: Global Model Rollback (Admin only, SHA-256 verified)
+        if path == "/api/fl/models/rollback":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            try:
+                rnd = int(body.get("round"))
+                restored = rollback_global_model(rnd)
+            except FileNotFoundError as err:
+                self.send_json(404, {"success": False, "message": str(err)})
+                return
+            except (TypeError, ValueError) as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            gm_meta = _load_real_global_model_meta()
+            FL_STATE["total_rounds"] = int(gm_meta.get("round") or rnd)
+            FL_STATE["current_accuracy"] = gm_meta.get("held_out_accuracy")
+            FL_STATE["last_global_hash"] = restored["global_model_hash"]
+            db_service.save_audit_log(
+                record_uuid=f"ROLLBACK-R{rnd}",
+                action="GLOBAL_MODEL_ROLLBACK",
+                status="VERIFIED_AUTHENTIC",
+                details=f"Rolled back global model to verified Round #{rnd} ({restored['global_model_hash'][:16]}...).",
+                performed_by=admin["id"],
+            )
+            self.send_json(200, {"success": True, **restored})
+            return
+
+        # API: AES-256-GCM Encrypted Hospital DB Backup (Admin only)
+        if path == "/api/backup/hospital":
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            from services.backup_service import create_encrypted_backup
+            hid = str(body.get("hospital_id", "")).strip().upper()
+            if not db_service.get_hospital(hid):
+                self.send_json(404, {"success": False, "message": f"Hospital {hid} not found."})
+                return
+            ts_tag = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            out_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "data", "backups", f"{hid}_{ts_tag}.shbak"))
+            try:
+                res = create_encrypted_backup(hospital_db_manager.db_path(hid), out_path)
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=f"BKP-{hid}",
+                action="ENCRYPTED_BACKUP_CREATED",
+                status="VERIFIED_AUTHENTIC",
+                details=f"AES-256-GCM backup created for {hid} ({res['encrypted_bytes']}B, sha256={res['backup_sha256'][:16]}...).",
+                performed_by=admin["id"],
+            )
+            self.send_json(201, {"success": True, "backup": res})
+            return
+
         if path == "/api/auth/login":
             ip = self.client_ip()
             email = body.get("email", "").strip().lower()
@@ -1576,6 +1918,149 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, "profile": saved, "message": "Profile updated."})
             return
 
+        # API: Verify Uploaded Report Integrity (AES-256-GCM decrypt + SHA-256 + on-chain check)
+        if path == "/api/patient/reports/verify":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            report_uuid = str(body.get("report_uuid", "")).strip()
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            try:
+                found = hospital_db_manager.get_report_bytes(hid, report_uuid)
+            except Exception as err:
+                self.send_json(200, {"success": True, "is_authentic": False, "status": "TAMPER_DETECTED", "message": f"Encryption integrity failed: {err}"})
+                return
+            if not found:
+                self.send_json(404, {"success": False, "message": "Report not found."})
+                return
+            meta, data = found
+            if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
+                self.send_json(403, {"success": False, "message": "Access denied."})
+                return
+            recomputed = "0x" + hashlib.sha256(data).hexdigest()
+            bc_res = blockchain_ledger.verify_ehr_record(report_uuid, recomputed)
+            hash_match = (recomputed.lower() == str(meta.get("file_hash") or "").lower())
+            is_ok = bool(hash_match and bc_res.get("is_valid", False))
+            self.send_json(200, {
+                "success": True,
+                "report_uuid": report_uuid,
+                "is_authentic": is_ok,
+                "stored_hash": meta.get("file_hash"),
+                "recomputed_hash": recomputed,
+                "on_chain_valid": bool(bc_res.get("is_valid", False)),
+                "verification_engine": bc_res.get("verification_engine"),
+                "status": "VERIFIED_AUTHENTIC" if is_ok else "TAMPER_DETECTED",
+            })
+            return
+
+        # API: Delete Uploaded Report (owner or same-hospital doctor; audit logged)
+        if path == "/api/patient/reports/delete":
+            user = self.require_role("patient", "doctor")
+            if not user:
+                return
+            report_uuid = str(body.get("report_uuid", "")).strip()
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            existing = hospital_db_manager.get_report_file(hid, report_uuid)
+            if not existing:
+                self.send_json(404, {"success": False, "message": "Report not found."})
+                return
+            meta, _ = existing
+            if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
+                self.send_json(403, {"success": False, "message": "Patients can only delete their own reports."})
+                return
+            try:
+                deleted = hospital_db_manager.delete_report(hid, report_uuid)
+            except PermissionError as err:
+                self.send_json(409, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=report_uuid,
+                action="PATIENT_REPORT_DELETED",
+                status="DELETED",
+                details=f"Deleted report '{meta.get('original_filename')}' from {hid} isolated storage.",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "deleted": bool(deleted), "report_uuid": report_uuid})
+            return
+
+        # API: Rotate Hospital DEK (Admin / CMO only — old documents keep decrypting!)
+        if path == "/api/kms/rotate-key":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Admin or CMO access required."})
+                return
+            hid = str(body.get("hospital_id") or user.get("hospital_id") or "HOSP-METRO-01").strip().upper()
+            if user["role"] == "doctor" and hid != user.get("hospital_id"):
+                self.send_json(403, {"success": False, "message": "CMO can only rotate keys for their own hospital."})
+                return
+            new_meta = hospital_db_manager.key_manager.rotate_hospital_dek(hid)
+            db_service.save_audit_log(
+                record_uuid=new_meta["key_id"],
+                action="HOSPITAL_DEK_ROTATED",
+                status="ROTATED",
+                details=f"Rotated envelope DEK for {hid} to version {new_meta['version']}.",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "key": new_meta})
+            return
+
+        # API: Legal Hold Toggle (Admin / CMO only)
+        if path == "/api/governance/legal-hold":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            if user["role"] == "doctor" and not user.get("is_head_doctor"):
+                self.send_json(403, {"success": False, "message": "Admin or CMO access required."})
+                return
+            hid = str(body.get("hospital_id") or user.get("hospital_id") or "HOSP-METRO-01").strip().upper()
+            if user["role"] == "doctor" and hid != user.get("hospital_id"):
+                self.send_json(403, {"success": False, "message": "Cannot manage legal holds for another hospital."})
+                return
+            target_uuid = str(body.get("target_uuid", "")).strip()
+            if not target_uuid:
+                self.send_json(400, {"success": False, "message": "target_uuid is required."})
+                return
+            res = hospital_db_manager.set_legal_hold(
+                hid, target_uuid, str(body.get("target_type", "report")),
+                bool(body.get("active", True)), str(body.get("reason", "Compliance hold")), user["id"],
+            )
+            db_service.save_audit_log(
+                record_uuid=target_uuid,
+                action="LEGAL_HOLD_UPDATED",
+                status="ACTIVE" if res["active"] else "RELEASED",
+                details=f"Legal hold {'placed' if res['active'] else 'released'} on {target_uuid} ({hid}).",
+                performed_by=user["id"],
+            )
+            self.send_json(200, {"success": True, "legal_hold": res})
+            return
+
+        # API: Patient Deletion Request (honors retention policy & legal holds)
+        if path == "/api/patient/deletion-request":
+            user = self.require_role("patient")
+            if not user:
+                return
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            target_uuid = str(body.get("target_uuid", "")).strip()
+            if not target_uuid:
+                self.send_json(400, {"success": False, "message": "target_uuid is required."})
+                return
+            req_id = f"DEL-{secrets.token_hex(5).upper()}"
+            req_obj = hospital_db_manager.create_deletion_request(
+                hid, req_id, user["id"], str(body.get("target_type", "report")),
+                target_uuid, str(body.get("reason", "")),
+            )
+            db_service.save_audit_log(
+                record_uuid=req_id,
+                action="PATIENT_DELETION_REQUESTED",
+                status=req_obj["status"],
+                details=f"Patient requested deletion of {target_uuid}: {req_obj['policy_note']}",
+                performed_by=user["id"],
+            )
+            self.send_json(201, {"success": True, "request": req_obj})
+            return
+
         if path == "/api/patient/reports/upload":
             user = self.require_role("patient", "doctor")
             if not user:
@@ -1889,9 +2374,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             val_metrics = evaluate_parameters(X_val, y_val, trained["parameters"])
             budget = hospital_db_manager.record_privacy_spend(
                 hid, round_label="web-local-train",
-                epsilon_spent=trained["achieved_epsilon"],
+                epsilon_spent=trained["step_achieved_epsilon"],
                 noise_multiplier=trained["noise_multiplier"],
                 steps=steps, delta=trained["delta"],
+                rdp_vector=trained["rdp_vector"],
+                target_epsilon=epsilon,
             )
             head_doc = db_service.get_head_doctor_for_hospital(hid)
             head_doc_name = head_doc["name"] if head_doc else "Unassigned"
@@ -1918,9 +2405,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "cohort_records_count": breakdown["cohort_samples"],
                 "samples_count": breakdown["total"],
                 "epochs": steps,
+                "target_epsilon": epsilon,
                 "epsilon": epsilon,
                 "achieved_epsilon": trained["achieved_epsilon"],
-                "cumulative_epsilon": budget["cumulative_epsilon_basic"],
+                "cumulative_achieved_epsilon_rdp": budget["cumulative_achieved_epsilon_rdp"],
+                "cumulative_epsilon": budget["cumulative_achieved_epsilon_rdp"],
                 "delta": trained["delta"],
                 "noise_multiplier": trained["noise_multiplier"],
                 "noise_scale_sigma": trained["noise_scale_sigma"],
@@ -2215,6 +2704,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             }
             with open(GLOBAL_MODEL_PATH, "w", encoding="utf-8") as gf:
                 json.dump(global_payload, gf, indent=2)
+            archive_global_model(global_payload)
 
             # Persist redistributed global model in every participating hospital's isolated DB
             for _, _, w in eligible:
@@ -2272,21 +2762,48 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(400, {"success": False, "message": "Epsilon must be between 0.1 and 10.0."})
                 return
             launcher = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "fl_core", "run_flower_network.py"))
+            manifest_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "fl_core", "last_flower_run.json"))
             if not os.path.isfile(launcher):
                 self.send_json(500, {"success": False, "message": "Flower launcher not found."})
                 return
+            run_id = secrets.token_hex(8)
             proc = subprocess.run(
-                [_sys.executable, launcher, "--rounds", str(rounds), "--epsilon", str(epsilon)],
+                [_sys.executable, launcher, "--rounds", str(rounds), "--epsilon", str(epsilon), "--run-id", run_id],
                 capture_output=True, text=True, timeout=240,
             )
             if proc.returncode != 0:
                 self.send_json(500, {
                     "success": False,
-                    "message": "Flower CKKS+TLS federated run failed.",
-                    "stderr_tail": (proc.stderr or "")[-1000:],
+                    "run_id": run_id,
+                    "message": f"Flower CKKS+TLS federated run failed (exit={proc.returncode}).",
+                    "stderr_tail": (proc.stderr or "")[-1200:],
                 })
                 return
+            if not os.path.isfile(manifest_path):
+                self.send_json(500, {"success": False, "message": "Run manifest missing after Flower exit (refusing stale model)."})
+                return
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            if manifest.get("run_id") != run_id:
+                self.send_json(500, {"success": False, "message": "Stale Flower run manifest detected — model rejected."})
+                return
+            accepted_distinct = sorted(set(manifest.get("accepted_hospitals") or []))
+            if len(accepted_distinct) < 4:
+                self.send_json(500, {"success": False, "message": f"Incomplete quorum: only {len(accepted_distinct)}/4 distinct hospitals verified."})
+                return
+
             gm_meta = _load_real_global_model_meta()
+            if gm_meta.get("run_id") != run_id or not gm_meta.get("coefficients"):
+                self.send_json(500, {"success": False, "message": "Global model artifact is missing or stale (run_id mismatch)."})
+                return
+            recomputed = hash_parameters(np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64))
+            if recomputed.lower() != str(gm_meta.get("global_model_hash") or "").lower():
+                self.send_json(500, {"success": False, "message": "Global model SHA-256 mismatch on disk."})
+                return
+            chain_verify = blockchain_ledger.get_global_model_hash_on_chain(int(gm_meta.get("round") or 1))
+            if not chain_verify.get("on_chain") or not chain_verify.get("exists") or str(chain_verify.get("global_model_hash") or "").lower() != recomputed.lower():
+                self.send_json(500, {"success": False, "message": "Global model hash could not be verified on live Ethereum Ganache."})
+                return
             FL_STATE["total_rounds"] = int(gm_meta.get("round") or FL_STATE["total_rounds"])
             FL_STATE["current_accuracy"] = gm_meta.get("held_out_accuracy")
             FL_STATE["last_global_hash"] = gm_meta.get("global_model_hash")

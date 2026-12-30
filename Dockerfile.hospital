@@ -1,0 +1,23 @@
+# SecureHealth Chain - Independent Hospital Node Flower Client Container
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOSPITAL_ID=HOSP-METRO-01 \
+    FL_SERVER_ADDRESS=central:8085 \
+    FL_EPSILON=1.0 \
+    FL_ROUNDS=2
+
+WORKDIR /app
+
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+COPY fl_core ./fl_core
+COPY backend/services ./backend/services
+COPY blockchain/build ./blockchain/build
+
+RUN useradd -m -r hospitalnode && chown -R hospitalnode:hospitalnode /app
+USER hospitalnode
+
+CMD ["sh", "-c", "python fl_core/flower_client.py --hospital-id ${HOSPITAL_ID} --server ${FL_SERVER_ADDRESS} --epsilon ${FL_EPSILON} --rounds ${FL_ROUNDS}"]

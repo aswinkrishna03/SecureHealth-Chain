@@ -1,18 +1,22 @@
 """
 SecureHealth Chain - Real Flower (flwr) Central Server
-With:
-  - REAL certificate-verified TLS gRPC transport (no plaintext --insecure!)
-  - REAL TenSEAL CKKS homomorphic FedAvg (aggregates encrypted ciphertexts directly!)
-  - 4-point on-chain verification gate (binds exact ciphertext SHA-256 hash to hospital + doctor + CMO)
-  - Global model hash committed to Ethereum Ganache & redistributed to every hospital DB
-
-    python fl_core/flower_server.py --address 127.0.0.1:8085 --rounds 2 --min-clients 4
+Strict security enforcement:
+1. Certificate-verified TLS gRPC transport (no plaintext --insecure)
+2. Fresh CSPRNG challenge_nonce per round; verifies client ECDSA signature against ON-CHAIN
+   `getHospitalNodeAddress(hospital_id)` (never trusts self-reported Flower metadata!)
+3. Verifies real 65-byte CMO ECDSA approval signature against ON-CHAIN `getDoctorSignerAddress(head_doctor_id)`
+4. Recomputes SHA-256 over received CKKS ciphertext bytes (rejects plaintext & wire tampering)
+5. Rejects duplicate hospitals in the same round and REJECTS incomplete rounds (< min_verified_hospitals distinct!)
+6. Performs genuine TenSEAL CKKS homomorphic FedAvg (aggregate-only decryption)
+7. Anchors global model hash on Ganache, writes fresh run manifest `fl_core/last_flower_run.json`,
+   and distributes global weights + hash back to every participating hospital
 """
 
 import argparse
 import datetime
 import json
 import os
+import secrets
 import sys
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -32,35 +36,43 @@ from common import (
     GLOBAL_MODEL_PATH,
     HEART_FEATURES,
     NUM_PARAMS,
+    archive_global_model,
     ckks_hash_ciphertext,
     ckks_homomorphic_fedavg,
     ensure_fl_tls_certs,
     hash_parameters,
     load_ckks_public_context,
     load_ckks_secret_context,
+    verify_client_challenge,
+    verify_cmo_approval,
 )
 from services.blockchain_ledger import blockchain_ledger
 
+RUN_MANIFEST_PATH = os.path.join(_fl, "last_flower_run.json")
 
-class VerifiedCKKSBlockchainFedAvg(fl.server.strategy.FedAvg):
-    def __init__(self, target_epsilon: float = 1.0, *args, **kwargs):
+
+class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
+    def __init__(self, target_epsilon: float = 1.0, min_verified_hospitals: int = 2, run_id: str = "", *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.target_epsilon = float(target_epsilon)
+        self.min_verified_hospitals = int(min_verified_hospitals)
+        self.run_id = run_id or secrets.token_hex(8)
         self.pub_ctx = load_ckks_public_context()
-        # Trust model note: in this single-host prototype, the custodian secret key is loaded
-        # strictly for aggregate-only decryption after homomorphic summation. Production requires
-        # an external HSM/KMS or threshold multi-party decryption.
         self.sec_ctx = load_ckks_secret_context()
+        self.current_nonce: str = ""
         self.round_history: List[Dict] = []
         self.last_global_params: Optional[np.ndarray] = None
         self.last_global_meta: Dict = {}
+        self.last_error: Optional[str] = None
 
     def configure_fit(self, server_round, parameters, client_manager):
+        self.current_nonce = secrets.token_urlsafe(24)
         cfg = super().configure_fit(server_round, parameters, client_manager)
         enriched = []
         for client, fit_ins in cfg:
             fit_ins.config["server_round"] = server_round
             fit_ins.config["epsilon"] = self.target_epsilon
+            fit_ins.config["challenge_nonce"] = self.current_nonce
             enriched.append((client, fit_ins))
         return enriched
 
@@ -75,98 +87,141 @@ class VerifiedCKKSBlockchainFedAvg(fl.server.strategy.FedAvg):
             enriched.append((client, eval_ins))
         return enriched
 
+    def validate_and_filter_updates(
+        self, server_round: int, results: List[Tuple[ClientProxy, FitRes]], challenge_nonce: str
+    ) -> Tuple[List[Tuple[int, bytes]], List[str], List[Dict]]:
+        encrypted_items: List[Tuple[int, bytes]] = []
+        accepted_hospitals: List[str] = []
+        seen_hospitals = set()
+        rejected: List[Dict] = []
+
+        chain_id = blockchain_ledger.get_chain_id()
+        contract_addr = blockchain_ledger.contract_address or ""
+
+        for _, fit_res in results:
+            metrics = fit_res.metrics or {}
+            hid = str(metrics.get("hospital_id", "")).strip()
+            doc_id = str(metrics.get("doctor_id", "")).strip()
+            head_id = str(metrics.get("head_doctor_id", "")).strip()
+            declared_hash = str(metrics.get("update_hash", "")).strip()
+            cmo_sig_hex = str(metrics.get("cmo_signature_hex", "")).strip()
+            auth_sig_hex = str(metrics.get("client_auth_sig_hex", "")).strip()
+
+            # 1. Reject duplicate hospital participation in the same round
+            if not hid or hid in seen_hospitals:
+                rejected.append({"hospital_id": hid, "reason": "missing or duplicate hospital_id"})
+                continue
+
+            # 2. Reject plaintext / non-CKKS updates
+            if not bool(metrics.get("encrypted_ckks", False)):
+                rejected.append({"hospital_id": hid, "reason": "plaintext update rejected (CKKS required)"})
+                continue
+            nds = parameters_to_ndarrays(fit_res.parameters)
+            if not nds or nds[0].dtype != np.uint8:
+                rejected.append({"hospital_id": hid, "reason": "invalid ciphertext encoding"})
+                continue
+            ct_bytes = nds[0].tobytes()
+
+            # 3. Recompute SHA-256 over exact received CKKS ciphertext bytes
+            recomputed_hash = ckks_hash_ciphertext(ct_bytes)
+            if recomputed_hash.lower() != declared_hash.lower():
+                rejected.append({"hospital_id": hid, "reason": "ciphertext SHA-256 mismatch (tampered)"})
+                continue
+
+            # 4. Authenticate client via ECDSA challenge-response against ON-CHAIN hospital nodeAddress
+            on_chain_node = blockchain_ledger.get_hospital_node_address(hid)
+            try:
+                auth_sig = bytes.fromhex(auth_sig_hex)
+            except ValueError:
+                auth_sig = b""
+            if not on_chain_node or not verify_client_challenge(
+                on_chain_node, auth_sig, challenge_nonce, server_round, hid, doc_id, recomputed_hash
+            ):
+                rejected.append({"hospital_id": hid, "reason": "client ECDSA authentication failed (identity spoofing?)"})
+                continue
+
+            # 5. Verify real 65-byte CMO ECDSA approval signature against ON-CHAIN CMO signerAddress
+            on_chain_cmo = blockchain_ledger.get_doctor_signer_address(head_id)
+            try:
+                cmo_sig = bytes.fromhex(cmo_sig_hex)
+            except ValueError:
+                cmo_sig = b""
+            if not on_chain_cmo or not verify_cmo_approval(
+                on_chain_cmo, cmo_sig, chain_id, contract_addr, server_round, hid, doc_id, head_id, recomputed_hash
+            ):
+                rejected.append({"hospital_id": hid, "reason": "invalid or forged CMO ECDSA signature"})
+                continue
+
+            # 6. Full 4-point on-chain verification gate (requires live EVM commitment!)
+            gate = blockchain_ledger.verify_hospital_and_doctor_model_on_chain(hid, doc_id, head_id, recomputed_hash)
+            if not gate.get("is_fully_authentic") or "Live EVM" not in str(gate.get("verification_mode", "")):
+                rejected.append({"hospital_id": hid, "reason": f"failed live on-chain 4-point gate: {gate}"})
+                continue
+
+            seen_hospitals.add(hid)
+            accepted_hospitals.append(hid)
+            encrypted_items.append((int(fit_res.num_examples), ct_bytes))
+            print(f"[Flower Gate] R#{server_round} ACCEPTED {hid} (node={on_chain_node[:10]}..., CMO={on_chain_cmo[:10]}..., CKKS={len(ct_bytes)}B)")
+
+        return encrypted_items, accepted_hospitals, rejected
+
     def aggregate_fit(
         self,
         server_round: int,
         results: List[Tuple[ClientProxy, FitRes]],
         failures: List[Union[Tuple[ClientProxy, FitRes], BaseException]],
     ) -> Tuple[Optional[Parameters], Dict[str, Scalar]]:
-        if not results:
-            return None, {}
+        encrypted_items, accepted_hospitals, rejected = self.validate_and_filter_updates(
+            server_round, results, self.current_nonce
+        )
+        for r in rejected:
+            print(f"[Flower Gate] R#{server_round} REJECTED {r['hospital_id']}: {r['reason']}")
 
-        encrypted_items: List[Tuple[int, bytes]] = []
-        accepted_hospitals: List[str] = []
-        rejected_hospitals: List[str] = []
-        total_ct_bytes = 0
+        # STRICT QUORUM: reject incomplete round if fewer than min_verified_hospitals distinct hospitals passed!
+        if len(set(accepted_hospitals)) < self.min_verified_hospitals:
+            msg = f"Round #{server_round} REJECTED (incomplete quorum: {len(set(accepted_hospitals))}/{self.min_verified_hospitals} verified hospitals)."
+            print(f"[Flower Server] {msg}")
+            self.last_error = msg
+            return None, {
+                "accepted_count": len(accepted_hospitals),
+                "rejected_count": len(rejected),
+                "round_accepted": False,
+            }
 
-        for client, fit_res in results:
-            metrics = fit_res.metrics or {}
-            hid = str(metrics.get("hospital_id", ""))
-            doc_id = str(metrics.get("doctor_id", ""))
-            head_id = str(metrics.get("head_doctor_id", ""))
-            declared_hash = str(metrics.get("update_hash", ""))
-            is_ckks = bool(metrics.get("encrypted_ckks", False))
-
-            if not is_ckks:
-                rejected_hospitals.append(hid)
-                print(f"[Flower Gate] Round #{server_round} REJECTED {hid}: plaintext update rejected (CKKS required).")
-                continue
-
-            nds = parameters_to_ndarrays(fit_res.parameters)
-            if not nds or nds[0].dtype != np.uint8:
-                rejected_hospitals.append(hid)
-                print(f"[Flower Gate] Round #{server_round} REJECTED {hid}: invalid ciphertext encoding.")
-                continue
-            ct_bytes = nds[0].tobytes()
-
-            # 1. Recompute SHA-256 directly on received CKKS ciphertext bytes (wire tamper check!)
-            recomputed_hash = ckks_hash_ciphertext(ct_bytes)
-            hash_matches = (recomputed_hash.lower() == declared_hash.lower())
-
-            # 2. 4-Point Live On-Chain Verification Gate (includes hospital-bound commitment check!)
-            gate = blockchain_ledger.verify_hospital_and_doctor_model_on_chain(hid, doc_id, head_id, recomputed_hash)
-            is_authentic = bool(hash_matches and gate.get("is_fully_authentic", False))
-
-            if is_authentic:
-                encrypted_items.append((int(fit_res.num_examples), ct_bytes))
-                accepted_hospitals.append(hid)
-                total_ct_bytes += len(ct_bytes)
-                print(f"[Flower Gate] Round #{server_round} ACCEPTED {hid} (CKKS {len(ct_bytes)}B) hash={recomputed_hash[:14]}...")
-            else:
-                rejected_hospitals.append(hid)
-                print(
-                    f"[Flower Gate] Round #{server_round} REJECTED {hid} | "
-                    f"hash_match={hash_matches} hosp={gate.get('is_hospital_verified')} "
-                    f"doc={gate.get('is_doctor_verified')} cmo={gate.get('is_head_doctor_approved')} "
-                    f"committed={gate.get('is_model_hash_committed')}"
-                )
-
-        if not encrypted_items:
-            print(f"[Flower Server] Round #{server_round}: NO verified CKKS updates accepted!")
-            return None, {"accepted_count": 0, "rejected_count": len(rejected_hospitals)}
-
-        # Homomorphic sample-count weighted FedAvg directly on encrypted CKKS ciphertexts!
         global_vec = ckks_homomorphic_fedavg(self.pub_ctx, self.sec_ctx, encrypted_items)
         self.last_global_params = global_vec
         global_hash = hash_parameters(global_vec)
         receipt = blockchain_ledger.publish_global_fl_model(server_round, global_hash)
+        if not receipt.get("on_chain"):
+            msg = f"Round #{server_round} REJECTED: failed to anchor global model hash on live Ganache."
+            print(f"[Flower Server] {msg}")
+            self.last_error = msg
+            return None, {"accepted_count": len(accepted_hospitals), "round_accepted": False}
 
         meta = {
             "round": server_round,
             "accepted_hospitals": accepted_hospitals,
-            "rejected_hospitals": rejected_hospitals,
+            "rejected_hospitals": rejected,
             "global_model_hash": global_hash,
             "blockchain_block": receipt.get("block_number"),
             "blockchain_tx_hash": receipt.get("tx_hash"),
-            "on_chain": bool(receipt.get("on_chain", False)),
-            "ckks_total_bytes": total_ct_bytes,
+            "on_chain": True,
+            "ckks_total_bytes": sum(len(ct) for _, ct in encrypted_items),
         }
         self.last_global_meta = meta
         self.round_history.append(meta)
-
         print(
-            f"[Flower Server] Round #{server_round} CKKS Homomorphic FedAvg complete | "
-            f"accepted={accepted_hospitals} | ct_total={total_ct_bytes}B | "
-            f"global_hash={global_hash[:14]}... | block=#{receipt.get('block_number')} (on_chain={meta['on_chain']})"
+            f"[Flower Server] R#{server_round} CKKS FedAvg complete | accepted={accepted_hospitals} "
+            f"| global_hash={global_hash[:14]}... | block=#{receipt.get('block_number')}"
         )
 
         agg_params = ndarrays_to_parameters([global_vec[:-1], np.asarray([global_vec[-1]], dtype=np.float64)])
         return agg_params, {
             "accepted_count": len(accepted_hospitals),
-            "rejected_count": len(rejected_hospitals),
+            "rejected_count": len(rejected),
+            "round_accepted": True,
             "global_model_hash": global_hash,
             "blockchain_block": int(receipt.get("block_number") or 0),
-            "ckks_ciphertext_bytes": total_ct_bytes,
         }
 
     def aggregate_evaluate(
@@ -176,63 +231,80 @@ class VerifiedCKKSBlockchainFedAvg(fl.server.strategy.FedAvg):
         failures: List[Union[Tuple[ClientProxy, EvaluateRes], BaseException]],
     ) -> Tuple[Optional[float], Dict[str, Scalar]]:
         loss_agg, _ = super().aggregate_evaluate(server_round, results, failures)
-        if results and self.last_global_params is not None:
-            total = sum(r.num_examples for _, r in results)
-            w_acc = sum(r.num_examples * float(r.metrics.get("accuracy", 0.0)) for _, r in results) / max(1, total)
-            w_auc = sum(r.num_examples * float(r.metrics.get("roc_auc", 0.0)) for _, r in results) / max(1, total)
-            w_f1 = sum(r.num_examples * float(r.metrics.get("f1_score", 0.0)) for _, r in results) / max(1, total)
-            verified_count = sum(1 for _, r in results if r.metrics.get("global_hash_verified"))
-            print(
-                f"[Flower Server] Round #{server_round} Global Eval -> "
-                f"acc={w_acc:.2f}% | auc={w_auc:.4f} | f1={w_f1:.2f}% | "
-                f"global_hash_verified={verified_count}/{len(results)} hospitals"
-            )
-            last_meta = self.last_global_meta
-            payload = {
-                "model": "Canonical 13-Feature Logistic Regression (Flower CKKS + DP-SGD FedAvg)",
-                "features": HEART_FEATURES,
-                "coefficients": self.last_global_params[:-1].tolist(),
-                "intercept": float(self.last_global_params[-1]),
-                "held_out_accuracy": round(w_acc, 2),
-                "roc_auc": round(w_auc, 4),
-                "f1_score": round(w_f1, 2),
-                "eval_samples": int(total),
-                "simulation_only": False,
-                "round": server_round,
-                "dataset": f"Flower Multi-Hospital FedAvg ({len(results)} isolated hospital DBs)",
-                "participating_hospitals": last_meta.get("accepted_hospitals", []),
-                "global_model_hash": last_meta.get("global_model_hash"),
-                "blockchain_block": last_meta.get("blockchain_block"),
-                "blockchain_tx_hash": last_meta.get("blockchain_tx_hash"),
-                "on_chain": last_meta.get("on_chain", False),
-                "homomorphic_encryption": "TenSEAL CKKS (poly_modulus_degree=8192, aggregate-only decryption)",
-                "transport_security": "TLS gRPC (certificate-verified local CA)",
-                "privacy_accounting": {
-                    "target_epsilon": self.target_epsilon,
-                    "delta": 1e-5,
-                    "accounting": "DP-SGD per-example clipping with Gaussian RDP (per-hospital cumulative spend persisted in hospital DB)",
-                },
-                "aggregation": "Flower VerifiedCKKSBlockchainFedAvg over isolated hospital databases",
-                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            }
-            with open(GLOBAL_MODEL_PATH, "w", encoding="utf-8") as gf:
-                json.dump(payload, gf, indent=2)
+        if not results or self.last_global_params is None or not self.last_global_meta:
+            return loss_agg, {}
+        total = sum(r.num_examples for _, r in results)
+        w_acc = sum(r.num_examples * float(r.metrics.get("accuracy", 0.0)) for _, r in results) / max(1, total)
+        w_auc = sum(r.num_examples * float(r.metrics.get("roc_auc", 0.0)) for _, r in results) / max(1, total)
+        w_f1 = sum(r.num_examples * float(r.metrics.get("f1_score", 0.0)) for _, r in results) / max(1, total)
+        verified_dist = sum(1 for _, r in results if r.metrics.get("global_hash_verified"))
+        last_meta = self.last_global_meta
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-            return loss_agg, {
-                "accuracy": round(w_acc, 2),
-                "roc_auc": round(w_auc, 4),
-                "f1_score": round(w_f1, 2),
-                "distributed_verified_count": verified_count,
-            }
-        return loss_agg, {}
+        payload = {
+            "model": "Canonical 13-Feature Logistic Regression (Flower CKKS + DP-SGD FedAvg)",
+            "features": HEART_FEATURES,
+            "coefficients": self.last_global_params[:-1].tolist(),
+            "intercept": float(self.last_global_params[-1]),
+            "held_out_accuracy": round(w_acc, 2),
+            "roc_auc": round(w_auc, 4),
+            "f1_score": round(w_f1, 2),
+            "eval_samples": int(total),
+            "simulation_only": False,
+            "run_id": self.run_id,
+            "round": server_round,
+            "dataset": f"Flower Multi-Hospital FedAvg ({len(last_meta['accepted_hospitals'])} isolated hospital DBs)",
+            "participating_hospitals": last_meta["accepted_hospitals"],
+            "global_model_hash": last_meta["global_model_hash"],
+            "blockchain_block": last_meta["blockchain_block"],
+            "blockchain_tx_hash": last_meta["blockchain_tx_hash"],
+            "on_chain": True,
+            "distributed_verified_count": verified_dist,
+            "homomorphic_encryption": "TenSEAL CKKS (poly_modulus_degree=8192, aggregate-only decryption)",
+            "transport_security": "TLS gRPC (local CA) + per-hospital ECDSA challenge-response auth",
+            "cmo_signature_mode": "EIP-191 ECDSA (Solidity ecrecover)",
+            "privacy_accounting": {
+                "target_epsilon": self.target_epsilon,
+                "delta": 1e-5,
+                "accounting": "Persisted per-hospital Gaussian RDP vectors (see each hospital DB privacy_budget_log)",
+            },
+            "aggregation": "Flower StrictVerifiedCKKSFedAvg over isolated hospital databases",
+            "updated_at": now_iso,
+        }
+        with open(GLOBAL_MODEL_PATH, "w", encoding="utf-8") as gf:
+            json.dump(payload, gf, indent=2)
+        archive_global_model(payload)
+
+        manifest = {
+            "run_id": self.run_id,
+            "status": "SUCCESS",
+            "round": server_round,
+            "accepted_hospitals": last_meta["accepted_hospitals"],
+            "rejected_hospitals": last_meta["rejected_hospitals"],
+            "distinct_accepted_count": len(set(last_meta["accepted_hospitals"])),
+            "distributed_verified_count": verified_dist,
+            "held_out_accuracy": round(w_acc, 2),
+            "roc_auc": round(w_auc, 4),
+            "f1_score": round(w_f1, 2),
+            "global_model_hash": last_meta["global_model_hash"],
+            "blockchain_block": last_meta["blockchain_block"],
+            "blockchain_tx_hash": last_meta["blockchain_tx_hash"],
+            "on_chain": True,
+            "updated_at": now_iso,
+        }
+        with open(RUN_MANIFEST_PATH, "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, indent=2)
+        print(f"[Flower Server] R#{server_round} Eval -> acc={w_acc:.2f}% auc={w_auc:.4f} f1={w_f1:.2f}% | distributed_verified={verified_dist}/{len(results)}")
+        return loss_agg, {"accuracy": round(w_acc, 2), "roc_auc": round(w_auc, 4), "f1_score": round(w_f1, 2), "distributed_verified_count": verified_dist}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SecureHealth Chain Flower Central FL Server (CKKS + TLS)")
-    parser.add_argument("--address", default="127.0.0.1:8085", help="Listen address host:port")
-    parser.add_argument("--rounds", type=int, default=2, help="Number of FedAvg rounds")
-    parser.add_argument("--min-clients", type=int, default=4, help="Minimum connected hospital clients")
-    parser.add_argument("--epsilon", type=float, default=1.0, help="Target DP epsilon")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--address", default="127.0.0.1:8085")
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--min-clients", type=int, default=4)
+    parser.add_argument("--epsilon", type=float, default=1.0)
+    parser.add_argument("--run-id", default="")
     args = parser.parse_args()
 
     tls = ensure_fl_tls_certs()
@@ -243,12 +315,12 @@ def main():
     with open(tls["server_key"], "rb") as f:
         srv_key_bytes = f.read()
 
-    init_params = ndarrays_to_parameters([
-        np.zeros(NUM_PARAMS - 1, dtype=np.float64),
-        np.zeros(1, dtype=np.float64),
-    ])
-    strategy = VerifiedCKKSBlockchainFedAvg(
+    init_params = ndarrays_to_parameters([np.zeros(NUM_PARAMS - 1, dtype=np.float64), np.zeros(1, dtype=np.float64)])
+    run_id = args.run_id or secrets.token_hex(8)
+    strategy = StrictVerifiedCKKSFedAvg(
         target_epsilon=args.epsilon,
+        min_verified_hospitals=args.min_clients,
+        run_id=run_id,
         initial_parameters=init_params,
         fraction_fit=1.0,
         fraction_evaluate=1.0,
@@ -256,16 +328,16 @@ def main():
         min_evaluate_clients=args.min_clients,
         min_available_clients=args.min_clients,
     )
-    print("=" * 72)
-    print(f" [*] FLOWER CENTRAL FL SERVER (TLS + CKKS) listening on {args.address}")
-    print(f" [*] Rounds: {args.rounds} | Min Hospitals: {args.min_clients} | Target ε: {args.epsilon}")
-    print("=" * 72)
+    print(f"[*] FLOWER CENTRAL FL SERVER (TLS + ECDSA + CKKS) on {args.address} | run_id={run_id} | min_hospitals={args.min_clients}")
     fl.server.start_server(
         server_address=args.address,
         config=fl.server.ServerConfig(num_rounds=args.rounds),
         strategy=strategy,
         certificates=(ca_bytes, srv_cert_bytes, srv_key_bytes),
     )
+    if strategy.last_error or len(strategy.round_history) < args.rounds:
+        print(f"[Flower Server ERROR] {strategy.last_error or 'Fewer rounds completed than requested.'}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

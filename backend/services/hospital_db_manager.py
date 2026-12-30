@@ -23,11 +23,75 @@ _fl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "f
 if _fl_dir not in sys.path:
     sys.path.insert(0, _fl_dir)
 
-from common import HOSPITAL_TO_UCI_COHORT, encode_clinical_record, load_real_cohort_for_hospital
+from common import (
+    HOSPITAL_TO_UCI_COHORT,
+    RDP_ORDERS,
+    compute_step_rdp_vector,
+    encode_clinical_record,
+    epsilon_from_rdp_vector,
+    load_real_cohort_for_hospital,
+)
 
 DATA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "hospitals"))
 ALLOWED_REPORT_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".csv"}
 MAX_REPORT_BYTES = 5 * 1024 * 1024  # 5 MB
+REPORT_ENC_MAGIC = b"SHFILE1"  # legacy v1 format (read-only backward compatibility)
+DEFAULT_RETENTION_DAYS = 2555  # 7-year default clinical retention policy (configurable)
+
+from .key_manager import ENVELOPE_MAGIC, HospitalKeyManager, hospital_key_manager
+from .malware_scanner import MalwareDetectedError, quarantine_file, scan_document_bytes
+
+
+def _encrypt_report_bytes(hospital_id: str, plaintext: bytes, km: Optional[HospitalKeyManager] = None, report_uuid: str = "") -> bytes:
+    """Encrypts uploaded medical documents using per-hospital envelope AES-256-GCM (SHENV2)."""
+    mgr = km or hospital_key_manager
+    return mgr.encrypt_envelope(hospital_id, plaintext, aad=f"report:{report_uuid}".encode("utf-8"))
+
+
+def _decrypt_report_bytes(hospital_id: str, stored_bytes: bytes, km: Optional[HospitalKeyManager] = None, report_uuid: str = "") -> bytes:
+    mgr = km or hospital_key_manager
+    if stored_bytes.startswith(ENVELOPE_MAGIC):
+        return mgr.decrypt_envelope(hospital_id, stored_bytes, aad=f"report:{report_uuid}".encode("utf-8"))
+    if stored_bytes.startswith(REPORT_ENC_MAGIC):
+        # Legacy v1 read-only compatibility (no new SHFILE1 files are ever written)
+        raise ValueError("Legacy SHFILE1 format encountered; re-upload or migrate under SHENV2 KMS.")
+    return stored_bytes
+
+
+def _validate_file_structure(ext: str, content_bytes: bytes) -> None:
+    """Validates actual file structure beyond extension/magic bytes (PDF EOF, image decode)."""
+    if ext in (".png", ".jpg", ".jpeg"):
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(content_bytes)) as img:
+                img.verify()
+        except Exception as exc:
+            raise ValueError(f"Corrupt or invalid image payload: {exc}") from exc
+    if ext == ".pdf":
+        if b"%%EOF" not in content_bytes[-2048:] and b"endobj" not in content_bytes:
+            raise ValueError("Malformed PDF document (missing EOF/object structure).")
+
+
+def _validate_file_magic(ext: str, content_bytes: bytes) -> None:
+    """Rejects disguised executables/scripts by verifying actual file magic bytes."""
+    if not content_bytes:
+        raise ValueError("Uploaded file is empty.")
+    if content_bytes[:2] == b"MZ" or content_bytes[:4] == b"\x7fELF":
+        raise ValueError("Executable binaries are strictly prohibited.")
+    if ext == ".pdf" and not content_bytes.startswith(b"%PDF-"):
+        raise ValueError("Invalid PDF file (missing %PDF- header).")
+    if ext == ".png" and not content_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid PNG image (magic header mismatch).")
+    if ext in (".jpg", ".jpeg") and not content_bytes.startswith(b"\xff\xd8\xff"):
+        raise ValueError("Invalid JPEG image (magic header mismatch).")
+    if ext in (".txt", ".csv"):
+        if b"\x00" in content_bytes:
+            raise ValueError("Invalid text/CSV file (binary null bytes detected).")
+        try:
+            content_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Text/CSV file must be valid UTF-8.") from exc
 
 
 def _safe_id(hospital_id: str) -> str:
@@ -38,12 +102,18 @@ def _safe_id(hospital_id: str) -> str:
 
 
 class HospitalDatabaseManager:
-    def __init__(self, root_dir: str = DATA_ROOT):
+    def __init__(self, root_dir: str = DATA_ROOT, key_manager: Optional[HospitalKeyManager] = None):
         self.root_dir = root_dir
+        self.key_manager: HospitalKeyManager = key_manager or hospital_key_manager
         os.makedirs(self.root_dir, exist_ok=True)
         # Bootstrap isolated DB files for the 4 known hospitals
         for hid in HOSPITAL_TO_UCI_COHORT:
             self.ensure_hospital_db(hid)
+
+    def quarantine_dir(self, hospital_id: str) -> str:
+        d = os.path.join(self.root_dir, f"{_safe_id(hospital_id)}_quarantine")
+        os.makedirs(d, exist_ok=True)
+        return d
 
     def db_path(self, hospital_id: str) -> str:
         return os.path.join(self.root_dir, f"{_safe_id(hospital_id)}.db")
@@ -138,6 +208,7 @@ class HospitalDatabaseManager:
                     noise_multiplier REAL NOT NULL,
                     steps INTEGER NOT NULL,
                     delta REAL NOT NULL,
+                    rdp_vector_json TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS adopted_global_models (
@@ -150,7 +221,59 @@ class HospitalDatabaseManager:
                     model_json TEXT NOT NULL,
                     adopted_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS patient_consents (
+                    patient_id INTEGER PRIMARY KEY,
+                    research_consent INTEGER NOT NULL DEFAULT 0,
+                    record_sharing_consent INTEGER NOT NULL DEFAULT 0,
+                    consent_version TEXT NOT NULL DEFAULT '1.0',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS break_glass_events (
+                    event_uuid TEXT PRIMARY KEY,
+                    doctor_id INTEGER NOT NULL,
+                    doctor_name TEXT NOT NULL,
+                    patient_id INTEGER NOT NULL,
+                    hospital_id TEXT NOT NULL,
+                    justification TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS patient_consent_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    patient_id INTEGER NOT NULL,
+                    research_consent INTEGER NOT NULL,
+                    record_sharing_consent INTEGER NOT NULL,
+                    consent_version TEXT NOT NULL,
+                    purpose TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    hospital_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS legal_holds (
+                    target_uuid TEXT PRIMARY KEY,
+                    target_type TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    set_by INTEGER,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS deletion_requests (
+                    request_uuid TEXT PRIMARY KEY,
+                    patient_id INTEGER NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_uuid TEXT NOT NULL,
+                    reason TEXT,
+                    status TEXT NOT NULL,
+                    policy_note TEXT,
+                    created_at TEXT NOT NULL
+                );
             """)
+            # Safe schema migration for existing SQLite hospital DBs
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(privacy_budget_log);").fetchall()}
+            if "rdp_vector_json" not in cols:
+                conn.execute("ALTER TABLE privacy_budget_log ADD COLUMN rdp_vector_json TEXT;")
+            if "target_epsilon" not in cols:
+                conn.execute("ALTER TABLE privacy_budget_log ADD COLUMN target_epsilon REAL;")
             # Seed real clinical cohort ONCE per isolated hospital DB (zero fabricated rows)
             cnt = conn.execute("SELECT COUNT(*) AS c FROM local_training_samples;").fetchone()["c"]
             if cnt == 0:
@@ -170,18 +293,22 @@ class HospitalDatabaseManager:
     # EHR RECORDS (CREATE, UPDATE, LIST, VERSIONING)
     # ==========================================
     def _row_to_ehr(self, row: sqlite3.Row) -> Dict[str, Any]:
+        hid = row["hospital_id"]
+        dec_name = self.key_manager.decrypt_field(hid, row["patient_name"] or "", "patient_name")
+        dec_diag = self.key_manager.decrypt_field(hid, row["diagnosis"] or "", "diagnosis")
+        dec_metrics_raw = self.key_manager.decrypt_field(hid, row["clinical_metrics_json"] or "{}", "clinical_metrics")
         return {
             "record_uuid": row["record_uuid"],
             "patient_id": row["patient_id"],
             "doctor_id": row["doctor_id"],
-            "patient_name": row["patient_name"],
+            "patient_name": dec_name,
             "doctor_name": row["doctor_name"],
             "doctor_specialty": row["doctor_specialty"],
             "doctor_license": row["doctor_license"],
-            "hospital_id": row["hospital_id"],
+            "hospital_id": hid,
             "hospital_name": row["hospital_name"],
-            "diagnosis": row["diagnosis"],
-            "clinical_metrics": json.loads(row["clinical_metrics_json"] or "{}"),
+            "diagnosis": dec_diag,
+            "clinical_metrics": json.loads(dec_metrics_raw or "{}"),
             "record_hash": row["record_hash"],
             "blockchain_tx_hash": row["blockchain_tx_hash"],
             "qr_code_url": row["qr_code_url"],
@@ -193,6 +320,9 @@ class HospitalDatabaseManager:
     def save_ehr(self, hospital_id: str, record: Dict[str, Any], change_note: str = "Initial record") -> Dict[str, Any]:
         self.ensure_hospital_db(hospital_id)
         now = record.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        enc_name = self.key_manager.encrypt_field(hospital_id, str(record.get("patient_name") or ""), "patient_name")
+        enc_diag = self.key_manager.encrypt_field(hospital_id, str(record["diagnosis"]), "diagnosis")
+        enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(record.get("clinical_metrics") or {}), "clinical_metrics")
         conn = self._connect(hospital_id)
         try:
             conn.execute("""
@@ -211,10 +341,10 @@ class HospitalDatabaseManager:
                     updated_at = excluded.updated_at;
             """, (
                 record["record_uuid"], int(record["patient_id"]), int(record["doctor_id"]),
-                record.get("patient_name"), record.get("doctor_name"),
+                enc_name, record.get("doctor_name"),
                 record.get("doctor_specialty", "General Medicine"), record.get("doctor_license"),
                 hospital_id, record.get("hospital_name", hospital_id),
-                record["diagnosis"], json.dumps(record.get("clinical_metrics") or {}),
+                enc_diag, enc_metrics,
                 record["record_hash"], record.get("blockchain_tx_hash"),
                 record.get("qr_code_url"), now, now,
             ))
@@ -224,7 +354,7 @@ class HospitalDatabaseManager:
                     blockchain_tx_hash, updated_by_doctor_id, updated_by_name, change_note, created_at
                 ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (
-                record["record_uuid"], record["diagnosis"], json.dumps(record.get("clinical_metrics") or {}),
+                record["record_uuid"], enc_diag, enc_metrics,
                 record["record_hash"], record.get("blockchain_tx_hash"),
                 int(record["doctor_id"]), record.get("doctor_name"), change_note, now,
             ))
@@ -247,19 +377,21 @@ class HospitalDatabaseManager:
             if not existing:
                 return None
             new_ver = int(existing["version"] or 1) + 1
+            enc_diag = self.key_manager.encrypt_field(hospital_id, str(diagnosis), "diagnosis")
+            enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(clinical_metrics), "clinical_metrics")
             conn.execute("""
                 UPDATE ehr_records
                 SET diagnosis = ?, clinical_metrics_json = ?, record_hash = ?,
                     blockchain_tx_hash = ?, qr_code_url = ?, version = ?, updated_at = ?
                 WHERE record_uuid = ?;
-            """, (diagnosis, json.dumps(clinical_metrics), new_hash, tx_hash, qr_url, new_ver, now, record_uuid))
+            """, (enc_diag, enc_metrics, new_hash, tx_hash, qr_url, new_ver, now, record_uuid))
             conn.execute("""
                 INSERT INTO ehr_versions (
                     record_uuid, version, diagnosis, clinical_metrics_json, record_hash,
                     blockchain_tx_hash, updated_by_doctor_id, updated_by_name, change_note, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (
-                record_uuid, new_ver, diagnosis, json.dumps(clinical_metrics), new_hash,
+                record_uuid, new_ver, enc_diag, enc_metrics, new_hash,
                 tx_hash, updated_by_id, updated_by_name, change_note, now,
             ))
             conn.commit()
@@ -297,7 +429,10 @@ class HospitalDatabaseManager:
                 "SELECT version, diagnosis, record_hash, blockchain_tx_hash, updated_by_name, change_note, created_at FROM ehr_versions WHERE record_uuid = ? ORDER BY version DESC;",
                 (record_uuid,)
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [
+                {**dict(r), "diagnosis": self.key_manager.decrypt_field(hospital_id, r["diagnosis"] or "", "diagnosis")}
+                for r in rows
+            ]
         finally:
             conn.close()
 
@@ -310,7 +445,10 @@ class HospitalDatabaseManager:
         try:
             row = conn.execute("SELECT * FROM patient_profiles WHERE patient_id = ?;", (int(patient_id),)).fetchone()
             if row:
-                return dict(row)
+                d = dict(row)
+                for fn in ("full_name", "phone", "date_of_birth", "blood_group", "allergies", "emergency_contact", "address"):
+                    d[fn] = self.key_manager.decrypt_field(hospital_id, d.get(fn) or "", f"profile.{fn}")
+                return d
             return {
                 "patient_id": int(patient_id), "full_name": "", "phone": "",
                 "date_of_birth": "", "blood_group": "", "allergies": "",
@@ -322,6 +460,7 @@ class HospitalDatabaseManager:
     def save_patient_profile(self, hospital_id: str, patient_id: int, profile: Dict[str, Any]) -> Dict[str, Any]:
         self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ef = lambda fn, lim: self.key_manager.encrypt_field(hospital_id, str(profile.get(fn, ""))[:lim], f"profile.{fn}")
         conn = self._connect(hospital_id)
         try:
             conn.execute("""
@@ -340,13 +479,13 @@ class HospitalDatabaseManager:
                     updated_at = excluded.updated_at;
             """, (
                 int(patient_id),
-                str(profile.get("full_name", ""))[:100],
-                str(profile.get("phone", ""))[:40],
-                str(profile.get("date_of_birth", ""))[:20],
-                str(profile.get("blood_group", ""))[:10],
-                str(profile.get("allergies", ""))[:250],
-                str(profile.get("emergency_contact", ""))[:120],
-                str(profile.get("address", ""))[:250],
+                ef("full_name", 100),
+                ef("phone", 40),
+                ef("date_of_birth", 20),
+                ef("blood_group", 10),
+                ef("allergies", 250),
+                ef("emergency_contact", 120),
+                ef("address", 250),
                 now,
             ))
             conn.commit()
@@ -367,11 +506,23 @@ class HospitalDatabaseManager:
         ext = os.path.splitext(original_filename or "")[1].lower()
         if ext not in ALLOWED_REPORT_EXTS:
             raise ValueError(f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_REPORT_EXTS))}")
+        _validate_file_magic(ext, content_bytes)
+        _validate_file_structure(ext, content_bytes)
+        scan = scan_document_bytes(content_bytes, ext=ext)
+        if not scan.get("clean"):
+            quarantine_file(
+                self.quarantine_dir(hospital_id), report_uuid, content_bytes,
+                reason=str(scan.get("signature") or scan.get("detail")),
+                key_manager=self.key_manager, hospital_id=hospital_id,
+            )
+            raise MalwareDetectedError(f"Document quarantined due to suspicious content ({scan.get('signature')}).")
+
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(original_filename))[:120]
-        stored_name = f"{_safe_id(report_uuid)}{ext}"
+        stored_name = f"{_safe_id(report_uuid)}{ext}.enc"
         dest = os.path.join(self.uploads_dir(hospital_id), stored_name)
+        encrypted_blob = _encrypt_report_bytes(hospital_id, content_bytes, km=self.key_manager, report_uuid=report_uuid)
         with open(dest, "wb") as f:
-            f.write(content_bytes)
+            f.write(encrypted_blob)
         file_hash = "0x" + hashlib.sha256(content_bytes).hexdigest()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         conn = self._connect(hospital_id)
@@ -386,7 +537,8 @@ class HospitalDatabaseManager:
                 report_uuid, int(patient_id), hospital_id, safe_name, stored_name,
                 content_type or "application/octet-stream", len(content_bytes), file_hash,
                 blockchain_tx_hash, str(report_type or "Lab Report")[:60],
-                str(notes or "")[:300], int(uploaded_by), now,
+                self.key_manager.encrypt_field(hospital_id, str(notes or "")[:300], "report.notes"),
+                int(uploaded_by), now,
             ))
             conn.commit()
         finally:
@@ -395,6 +547,8 @@ class HospitalDatabaseManager:
             "report_uuid": report_uuid, "patient_id": int(patient_id), "hospital_id": hospital_id,
             "original_filename": safe_name, "content_type": content_type, "size_bytes": len(content_bytes),
             "file_hash": file_hash, "blockchain_tx_hash": blockchain_tx_hash,
+            "encrypted_at_rest": True, "cipher": "AES-256-GCM-ENVELOPE-V2",
+            "scan_engine": scan.get("engine"),
             "report_type": report_type, "notes": notes, "created_at": now,
         }
 
@@ -407,11 +561,91 @@ class HospitalDatabaseManager:
             else:
                 rows = conn.execute("SELECT * FROM patient_reports ORDER BY created_at DESC;").fetchall()
             return [
-                {k: r[k] for k in ("report_uuid", "patient_id", "hospital_id", "original_filename", "content_type", "size_bytes", "file_hash", "blockchain_tx_hash", "report_type", "notes", "created_at")}
+                {
+                    **{k: r[k] for k in ("report_uuid", "patient_id", "hospital_id", "original_filename", "content_type", "size_bytes", "file_hash", "blockchain_tx_hash", "report_type", "notes", "created_at")},
+                    "encrypted_at_rest": str(r["stored_filename"]).endswith(".enc"),
+                }
                 for r in rows
             ]
         finally:
             conn.close()
+
+    def get_report_bytes(self, hospital_id: str, report_uuid: str) -> Optional[Tuple[Dict[str, Any], bytes]]:
+        """Reads and decrypts an uploaded report STRICTLY in memory using per-hospital envelope KMS."""
+        found = self.get_report_file(hospital_id, report_uuid)
+        if not found:
+            return None
+        meta, file_path = found
+        with open(file_path, "rb") as f:
+            stored = f.read()
+        plaintext = _decrypt_report_bytes(hospital_id, stored, km=self.key_manager, report_uuid=report_uuid)
+        meta["notes"] = self.key_manager.decrypt_field(hospital_id, meta.get("notes") or "", "report.notes")
+        return meta, plaintext
+
+    def set_legal_hold(self, hospital_id: str, target_uuid: str, target_type: str, active: bool, reason: str, set_by: int = 0) -> Dict[str, Any]:
+        self.ensure_hospital_db(hospital_id)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("""
+                INSERT INTO legal_holds (target_uuid, target_type, reason, active, set_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_uuid) DO UPDATE SET active = excluded.active, reason = excluded.reason, set_by = excluded.set_by, updated_at = excluded.updated_at;
+            """, (target_uuid, target_type, str(reason)[:300], 1 if active else 0, int(set_by), now))
+            conn.commit()
+        finally:
+            conn.close()
+        return {"target_uuid": target_uuid, "target_type": target_type, "active": bool(active), "reason": reason, "updated_at": now}
+
+    def is_under_legal_hold(self, hospital_id: str, target_uuid: str) -> bool:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            row = conn.execute("SELECT active FROM legal_holds WHERE target_uuid = ?;", (target_uuid,)).fetchone()
+            return bool(row and int(row["active"]) == 1)
+        finally:
+            conn.close()
+
+    def create_deletion_request(self, hospital_id: str, request_uuid: str, patient_id: int,
+                                target_type: str, target_uuid: str, reason: str = "") -> Dict[str, Any]:
+        self.ensure_hospital_db(hospital_id)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        held = self.is_under_legal_hold(hospital_id, target_uuid)
+        status = "BLOCKED_LEGAL_HOLD" if held else "PENDING_POLICY_REVIEW"
+        note = "Subject to active legal hold; cannot be erased." if held else f"Standard {DEFAULT_RETENTION_DAYS}-day retention policy applies."
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("""
+                INSERT INTO deletion_requests (request_uuid, patient_id, target_type, target_uuid, reason, status, policy_note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """, (request_uuid, int(patient_id), target_type, target_uuid, str(reason)[:300], status, note, now))
+            conn.commit()
+        finally:
+            conn.close()
+        return {"request_uuid": request_uuid, "patient_id": int(patient_id), "target_type": target_type, "target_uuid": target_uuid, "status": status, "policy_note": note, "created_at": now}
+
+    def delete_report(self, hospital_id: str, report_uuid: str) -> Optional[Dict[str, Any]]:
+        """Removes encrypted report file and DB row unless protected by an active legal hold."""
+        if self.is_under_legal_hold(hospital_id, report_uuid):
+            raise PermissionError("Report is under an active legal hold and cannot be deleted.")
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            row = conn.execute("SELECT * FROM patient_reports WHERE report_uuid = ?;", (report_uuid,)).fetchone()
+            if not row:
+                return None
+            meta = dict(row)
+            file_path = os.path.join(self.uploads_dir(hospital_id), os.path.basename(row["stored_filename"]))
+            conn.execute("DELETE FROM patient_reports WHERE report_uuid = ?;", (report_uuid,))
+            conn.commit()
+        finally:
+            conn.close()
+        if os.path.isfile(file_path):
+            try:
+                os.unlink(file_path)
+            except OSError:
+                pass
+        return meta
 
     def get_report_file(self, hospital_id: str, report_uuid: str) -> Optional[Tuple[Dict[str, Any], str]]:
         self.ensure_hospital_db(hospital_id)
@@ -451,9 +685,17 @@ class HospitalDatabaseManager:
                     X.append(vec)
                     y.append(int(row["target"]))
                     cohort_count += 1
-            for row in conn.execute("SELECT clinical_metrics_json FROM ehr_records;"):
-                metrics = json.loads(row["clinical_metrics_json"] or "{}")
+            for row in conn.execute("SELECT patient_id, clinical_metrics_json FROM ehr_records;"):
+                dec_metrics = self.key_manager.decrypt_field(hospital_id, row["clinical_metrics_json"] or "{}", "clinical_metrics")
+                metrics = json.loads(dec_metrics or "{}")
                 if "target" in metrics and str(metrics["target"]) in ("0", "1"):
+                    # Enforce explicit patient research consent before using any patient EHR in local training!
+                    c_row = conn.execute(
+                        "SELECT research_consent FROM patient_consents WHERE patient_id = ?;",
+                        (int(row["patient_id"]),),
+                    ).fetchone()
+                    if not c_row or int(c_row["research_consent"]) != 1:
+                        continue
                     vec = encode_clinical_record(metrics)
                     if vec is not None:
                         X.append(vec)
@@ -475,15 +717,26 @@ class HospitalDatabaseManager:
             conn.close()
 
     def record_privacy_spend(self, hospital_id: str, round_label: str, epsilon_spent: float,
-                             noise_multiplier: float, steps: int, delta: float = 1e-5) -> Dict[str, Any]:
-        """Persists cumulative DP privacy accounting per hospital (never resets on server restart)."""
+                             noise_multiplier: float, steps: int, delta: float = 1e-5,
+                             rdp_vector: Optional[List[float]] = None,
+                             target_epsilon: Optional[float] = None) -> Dict[str, Any]:
+        """Persists per-round RDP vector inside THIS hospital's DB for true cumulative DP accounting."""
         self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if rdp_vector is None:
+            rdp_vec = compute_step_rdp_vector(float(noise_multiplier), int(steps)).tolist()
+        else:
+            rdp_vec = [float(x) for x in rdp_vector]
+        step_eps = epsilon_from_rdp_vector(rdp_vec, float(delta))
         conn = self._connect(hospital_id)
         try:
             conn.execute(
-                "INSERT INTO privacy_budget_log (round_label, epsilon_spent, noise_multiplier, steps, delta, created_at) VALUES (?, ?, ?, ?, ?, ?);",
-                (round_label, float(epsilon_spent), float(noise_multiplier), int(steps), float(delta), now),
+                "INSERT INTO privacy_budget_log (round_label, epsilon_spent, noise_multiplier, steps, delta, rdp_vector_json, target_epsilon, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    round_label, float(step_eps), float(noise_multiplier), int(steps),
+                    float(delta), json.dumps(rdp_vec),
+                    float(target_epsilon) if target_epsilon is not None else None, now,
+                ),
             )
             conn.commit()
         finally:
@@ -491,18 +744,46 @@ class HospitalDatabaseManager:
         return self.get_privacy_budget_summary(hospital_id)
 
     def get_privacy_budget_summary(self, hospital_id: str) -> Dict[str, Any]:
+        """Sums persisted per-round RDP vectors across ALL hospital runs and converts to (eps, delta)-DP."""
+        import numpy as _np
         self.ensure_hospital_db(hospital_id)
         conn = self._connect(hospital_id)
         try:
-            row = conn.execute(
-                "SELECT COUNT(*) AS runs, COALESCE(SUM(steps), 0) AS total_steps, COALESCE(SUM(epsilon_spent), 0.0) AS cumulative_epsilon FROM privacy_budget_log;"
-            ).fetchone()
+            rows = conn.execute(
+                "SELECT epsilon_spent, noise_multiplier, steps, delta, rdp_vector_json, target_epsilon FROM privacy_budget_log ORDER BY id ASC;"
+            ).fetchall()
+            if not rows:
+                return {
+                    "hospital_id": hospital_id, "runs": 0, "total_steps": 0,
+                    "target_epsilon_latest": None, "achieved_epsilon_latest": 0.0,
+                    "cumulative_achieved_epsilon_rdp": 0.0, "cumulative_epsilon_basic": 0.0,
+                    "delta": 1e-5,
+                    "accounting_note": "No DP training runs recorded yet for this hospital.",
+                }
+            summed_rdp = _np.zeros_like(RDP_ORDERS, dtype=_np.float64)
+            total_steps = 0
+            basic_sum = 0.0
+            delta = float(rows[-1]["delta"] or 1e-5)
+            for r in rows:
+                total_steps += int(r["steps"] or 0)
+                basic_sum += float(r["epsilon_spent"] or 0.0)
+                if r["rdp_vector_json"]:
+                    vec = _np.asarray(json.loads(r["rdp_vector_json"]), dtype=_np.float64)
+                    if vec.shape == RDP_ORDERS.shape:
+                        summed_rdp += vec
+                        continue
+                summed_rdp += compute_step_rdp_vector(float(r["noise_multiplier"]), int(r["steps"]))
+            cum_rdp_eps = epsilon_from_rdp_vector(summed_rdp, delta)
             return {
                 "hospital_id": hospital_id,
-                "runs": int(row["runs"]),
-                "total_steps": int(row["total_steps"]),
-                "cumulative_epsilon_basic": round(float(row["cumulative_epsilon"]), 4),
-                "accounting_note": "Basic sequential composition across persisted hospital runs (upper bound). Individual runs use Gaussian RDP.",
+                "runs": len(rows),
+                "total_steps": total_steps,
+                "target_epsilon_latest": float(rows[-1]["target_epsilon"]) if rows[-1]["target_epsilon"] is not None else None,
+                "achieved_epsilon_latest": round(float(rows[-1]["epsilon_spent"]), 4),
+                "cumulative_achieved_epsilon_rdp": round(float(cum_rdp_eps), 4),
+                "cumulative_epsilon_basic": round(float(basic_sum), 4),
+                "delta": delta,
+                "accounting_note": "Exact Gaussian RDP sequential composition over persisted per-run RDP vectors (tighter than naive epsilon summation).",
             }
         finally:
             conn.close()
@@ -541,6 +822,106 @@ class HospitalDatabaseManager:
                 "adopted_at": row["adopted_at"],
                 "model": json.loads(row["model_json"]),
             }
+        finally:
+            conn.close()
+
+    # ==========================================
+    # PATIENT CONSENT & BREAK-GLASS EMERGENCY ACCESS
+    # ==========================================
+    def get_patient_consent(self, hospital_id: str, patient_id: int) -> Dict[str, Any]:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            row = conn.execute("SELECT * FROM patient_consents WHERE patient_id = ?;", (int(patient_id),)).fetchone()
+            if row:
+                return {
+                    "patient_id": int(row["patient_id"]),
+                    "research_consent": bool(row["research_consent"]),
+                    "record_sharing_consent": bool(row["record_sharing_consent"]),
+                    "consent_version": row["consent_version"],
+                    "updated_at": row["updated_at"],
+                }
+            return {
+                "patient_id": int(patient_id),
+                "research_consent": False,
+                "record_sharing_consent": False,
+                "consent_version": "1.0",
+                "updated_at": None,
+            }
+        finally:
+            conn.close()
+
+    def set_patient_consent(self, hospital_id: str, patient_id: int,
+                            research_consent: bool, record_sharing_consent: bool,
+                            consent_version: str = "1.0", purpose: str = "federated-cardiovascular-research") -> Dict[str, Any]:
+        self.ensure_hospital_db(hospital_id)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        action = "GRANTED" if research_consent else "WITHDRAWN"
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("""
+                INSERT INTO patient_consents (patient_id, research_consent, record_sharing_consent, consent_version, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(patient_id) DO UPDATE SET
+                    research_consent = excluded.research_consent,
+                    record_sharing_consent = excluded.record_sharing_consent,
+                    consent_version = excluded.consent_version,
+                    updated_at = excluded.updated_at;
+            """, (int(patient_id), 1 if research_consent else 0, 1 if record_sharing_consent else 0, str(consent_version)[:20], now))
+            conn.execute("""
+                INSERT INTO patient_consent_history (
+                    patient_id, research_consent, record_sharing_consent, consent_version,
+                    purpose, action, hospital_id, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """, (int(patient_id), 1 if research_consent else 0, 1 if record_sharing_consent else 0, str(consent_version)[:20], str(purpose)[:120], action, hospital_id, now))
+            conn.commit()
+            return self.get_patient_consent(hospital_id, patient_id)
+        finally:
+            conn.close()
+
+    def get_patient_consent_history(self, hospital_id: str, patient_id: int) -> List[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            rows = conn.execute(
+                "SELECT consent_version, purpose, action, research_consent, record_sharing_consent, recorded_at FROM patient_consent_history WHERE patient_id = ? ORDER BY id DESC;",
+                (int(patient_id),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def log_break_glass_access(self, hospital_id: str, event_uuid: str, doctor_id: int,
+                               doctor_name: str, patient_id: int, justification: str,
+                               ttl_minutes: int = 30) -> Dict[str, Any]:
+        clean_just = str(justification or "").strip()
+        if len(clean_just) < 15:
+            raise ValueError("Break-glass emergency access requires a clinical justification of at least 15 characters.")
+        self.ensure_hospital_db(hospital_id)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        exp_dt = now_dt + datetime.timedelta(minutes=max(5, min(60, int(ttl_minutes))))
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("""
+                INSERT INTO break_glass_events (event_uuid, doctor_id, doctor_name, patient_id, hospital_id, justification, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """, (event_uuid, int(doctor_id), str(doctor_name)[:100], int(patient_id), hospital_id, clean_just[:400], exp_dt.isoformat(), now_dt.isoformat()))
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "event_uuid": event_uuid, "doctor_id": int(doctor_id), "doctor_name": doctor_name,
+            "patient_id": int(patient_id), "hospital_id": hospital_id,
+            "justification": clean_just[:400], "expires_at": exp_dt.isoformat(),
+            "created_at": now_dt.isoformat(),
+        }
+
+    def list_break_glass_events(self, hospital_id: str) -> List[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            rows = conn.execute("SELECT * FROM break_glass_events ORDER BY created_at DESC LIMIT 100;").fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 

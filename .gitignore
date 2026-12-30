@@ -56,3 +56,12 @@ backend/static/qrcodes/EHR-*.svg
 
 # Local TLS certificates & CKKS secret/public key contexts (never commit private keys!)
 fl_core/certs/
+fl_core/last_flower_run.json
+
+# Encrypted runtime backups & local model version archive
+backend/data/backups/
+fl_core/models/
+
+# Per-hospital wrapped KMS keystores & dev master KEK (never commit!)
+backend/data/keystore/
+backend/data/governance.db*

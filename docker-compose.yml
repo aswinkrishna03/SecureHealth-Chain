@@ -1,0 +1,99 @@
+# SecureHealth Chain - Staging Multi-Container Topology
+# Separates MySQL, Central Platform, and 4 Independent Hospital Nodes with distinct volumes.
+# Copy .env.example to .env and configure strong secrets BEFORE running `docker compose up`.
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - central_net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  central:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      DISABLE_DEMO_SEED: "1"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - fl_certs:/app/fl_core/certs:ro
+      - global_models:/app/fl_core/models
+    networks:
+      - central_net
+      - fl_transport_net
+
+  hospital-metro:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      HOSPITAL_ID: HOSP-METRO-01
+      FL_SERVER_ADDRESS: central:8085
+    volumes:
+      - hosp_metro_db:/app/backend/data/hospitals
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [fl_transport_net]
+    profiles: ["fl-nodes"]
+
+  hospital-apollo:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      HOSPITAL_ID: HOSP-APOLLO-02
+      FL_SERVER_ADDRESS: central:8085
+    volumes:
+      - hosp_apollo_db:/app/backend/data/hospitals
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [fl_transport_net]
+    profiles: ["fl-nodes"]
+
+  hospital-aster:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      HOSPITAL_ID: HOSP-ASTER-03
+      FL_SERVER_ADDRESS: central:8085
+    volumes:
+      - hosp_aster_db:/app/backend/data/hospitals
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [fl_transport_net]
+    profiles: ["fl-nodes"]
+
+  hospital-city:
+    build: { context: ., dockerfile: Dockerfile.hospital }
+    environment:
+      HOSPITAL_ID: HOSP-CITY-04
+      FL_SERVER_ADDRESS: central:8085
+    volumes:
+      - hosp_city_db:/app/backend/data/hospitals
+      - fl_certs:/app/fl_core/certs:ro
+    networks: [fl_transport_net]
+    profiles: ["fl-nodes"]
+
+volumes:
+  mysql_data:
+  fl_certs:
+  global_models:
+  hosp_metro_db:
+  hosp_apollo_db:
+  hosp_aster_db:
+  hosp_city_db:
+
+networks:
+  central_net:
+  fl_transport_net:

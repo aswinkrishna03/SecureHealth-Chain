@@ -1,0 +1,13 @@
+# Known Limitations & Honest Readiness Statement
+
+1. **Architecture Consolidation:** Active server is Python stdlib `ThreadingTCPServer` (`backend/server.py`) serving vanilla `backend/static/index.html`. The `frontend/` React app and `backend/app.py` Flask file remain separate/legacy and have not been consolidated.
+2. **Transport Security on Flower:** `flwr.server.start_server` (`flwr 1.47.0`) enforces 1-way TLS + server cert verification; mutual client authentication is enforced at the **application layer via per-round ECDSA challenge-response** rather than native gRPC client-cert mTLS.
+3. **Key Custody (Local Dev):** In local multi-process mode, Ganache deterministic HD keys, CMO signing keys, and the CKKS custodian secret key live in gitignored `fl_core/certs/` on the same host. Production requires separate physical hosts, HSM/KMS key custody, and threshold multi-party CKKS decryption.
+4. **Single-Host Co-location:** The 4 isolated SQLite DB files currently reside on the same filesystem during local testing. True institutional isolation requires deploying `Dockerfile.hospital` on separate hospital machines/VPCs.
+5. **Database Encryption at Rest:** Sensitive EHR records, EHR version history, patient profiles, and report notes inside live SQLite databases are now **field-level envelope-encrypted (`SHENV2` AES-256-GCM)**, and uploaded files are encrypted at rest via `HospitalKeyManager` (zero `MYSQL_DATABASE`-derived fallback). Full page-level SQLCipher encryption (`sqlcipher3-binary`) is provided via the non-destructive migration script `backend/scripts/migrate_hospital_db_sqlcipher.py` for Linux/Docker deployments (`sqlcipher3` is not installed on Windows).
+6. **Malware Scanning:** `malware_scanner.py` integrates with ClamAV (`INSTREAM` TCP) and **fails closed in staging/production** when `CLAMAV_HOST` is missing/unreachable; local Windows dev uses heuristic EICAR/exploit checks only.
+6. **Clinical Validation & Scope:** Trained on 920 historical UCI heart-disease rows (single disease). **NOT clinically validated** for patient diagnosis or treatment.
+7. **Regulatory Compliance:** Not certified for India DPDP Act 2023, ABDM/NDHM (FHIR R4 / ABHA), HIPAA, or CDSCO. Formal legal/DPO review and ethics approval are required before any real-patient pilot.
+8. **Blockchain Network:** Runs on local single-node Ganache; production requires a permissioned consortium chain.
+9. **Hosting:** Docker/Nginx/CI configs are prepared, but no public HTTPS deployment is live.
+10. **Live Re-run Pending:** The newly compiled `ecrecover`/unique-node contract and updated TLS+ECDSA+CKKS Flower flow must be executed against live Ganache on the user's Windows host after this change set.
