@@ -1347,6 +1347,42 @@ class HospitalDatabaseManager:
         finally:
             conn.close()
 
+    def filter_sharing_restricted_patients(self, hospital_id: str, doctor_id: int) -> set:
+        """
+        Option A record-sharing consent enforcement:
+        Returns patient_ids in `hospital_id` that explicitly set `record_sharing_consent = 0`
+        AND are NOT accessible to `doctor_id` as their treating doctor (authored an EHR)
+        or via an active non-expired break-glass grant.
+        """
+        self.ensure_hospital_db(hospital_id)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            revoked = {
+                int(r["patient_id"])
+                for r in conn.execute("SELECT patient_id FROM patient_consents WHERE record_sharing_consent = 0;").fetchall()
+            }
+            if not revoked:
+                return set()
+            treating = {
+                int(r["patient_id"])
+                for r in conn.execute("SELECT DISTINCT patient_id FROM ehr_records WHERE doctor_id = ?;", (int(doctor_id),)).fetchall()
+            }
+            bg = {
+                int(r["patient_id"])
+                for r in conn.execute(
+                    "SELECT patient_id FROM break_glass_events WHERE doctor_id = ? AND expires_at > ?;",
+                    (int(doctor_id), now_iso),
+                ).fetchall()
+            }
+            return revoked - treating - bg
+        finally:
+            conn.close()
+
+    def doctor_can_access_patient(self, hospital_id: str, doctor_id: int, patient_id: int) -> bool:
+        """Returns False iff Option A blocks `doctor_id` from reading `patient_id`'s records/reports."""
+        return int(patient_id) not in self.filter_sharing_restricted_patients(hospital_id, int(doctor_id))
+
     def log_break_glass_access(self, hospital_id: str, event_uuid: str, doctor_id: int,
                                doctor_name: str, patient_id: int, justification: str,
                                ttl_minutes: int = 30) -> Dict[str, Any]:

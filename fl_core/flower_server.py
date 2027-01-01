@@ -52,7 +52,7 @@ from services.identity_registry import IdentityTrustRegistry, identity_registry 
 from services.model_lifecycle import ModelUpdateLifecycleService, model_lifecycle as default_model_lifecycle
 
 RUN_MANIFEST_PATH = os.path.join(_fl, "last_flower_run.json")
-UPDATE_TTL_SECONDS = 300
+UPDATE_TTL_SECONDS = 900
 MAX_AGGREGATE_DELTA_NORM = 250.0
 
 
@@ -541,11 +541,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--address", default="127.0.0.1:8085")
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--min-clients", type=int, default=2)
+    parser.add_argument("--min-clients", type=int, default=2, help="Minimum distinct verified hospitals required for FedAvg quorum.")
+    parser.add_argument("--expected-clients", type=int, default=0, help="Wait for this many launched hospital clients to connect before sampling Round 1 (defaults to --min-clients).")
     parser.add_argument("--epsilon", type=float, default=1.0)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--registry-db", default="")
     args = parser.parse_args()
+    expected = max(int(args.min_clients), int(args.expected_clients or args.min_clients))
 
     tls = ensure_fl_tls_certs()
     with open(tls["ca_cert"], "rb") as f:
@@ -571,11 +573,11 @@ def main():
         initial_parameters=init_params,
         fraction_fit=1.0,
         fraction_evaluate=1.0,
-        min_fit_clients=args.min_clients,
+        min_fit_clients=expected,
         min_evaluate_clients=args.min_clients,
-        min_available_clients=args.min_clients,
+        min_available_clients=expected,
     )
-    print(f"[*] FLOWER CENTRAL FL SERVER (GENUINE mTLS + STRICT CMO + ECDSA + CKKS) on {args.address} | run_id={run_id} | min_hospitals={args.min_clients}")
+    print(f"[*] FLOWER CENTRAL FL SERVER (GENUINE mTLS + STRICT CMO + ECDSA + CKKS) on {args.address} | run_id={run_id} | quorum={args.min_clients} | expected={expected}")
     start_mtls_flower_server(
         server_address=args.address,
         config=fl.server.ServerConfig(num_rounds=args.rounds),

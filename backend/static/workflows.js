@@ -188,7 +188,29 @@
             label.textContent = txt;
         }
 
+        async function loadPublicHospitalOptions() {
+            try {
+                const res = await fetch(`${API_BASE}/api/hospitals/public-list`);
+                const data = await res.json();
+                const list = data.hospitals || [];
+                const sel = document.getElementById('reg-hospital');
+                if (sel && sel.tagName === 'SELECT') {
+                    const prev = sel.value;
+                    sel.innerHTML = '<option value="">Select your registered hospital…</option>' + list.map(h => {
+                        const label = h.city ? `${h.hospital_name} (${h.city})` : h.hospital_name;
+                        return `<option value="${escTxt(h.hospital_name)}">${escTxt(label)}</option>`;
+                    }).join('');
+                    if (prev) sel.value = prev;
+                }
+                const dl = document.getElementById('hospital-id-options');
+                if (dl) {
+                    dl.innerHTML = list.map(h => `<option value="${escTxt(h.hospital_id)}">${escTxt(h.hospital_name)}</option>`).join('');
+                }
+            } catch (e) { /* keep form usable if offline */ }
+        }
+
         function showAuthTab(mode) {
+            if (mode === 'register') loadPublicHospitalOptions();
             const formSignin = document.getElementById('form-signin');
             const formRegister = document.getElementById('form-register');
             const formMfa = document.getElementById('form-mfa');
@@ -627,7 +649,7 @@
             if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); loadDoctorPendingReports(); loadHospitalModelHistory(); }
 
             if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
-            if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); }
+            if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); refreshActiveFLJob(); loadReconciliationSummary(); }
             if (tabId === 'tab-fl') fetchBlockchainStatus();
             if (tabId === 'tab-blockchain') { fetchBlocks(); fetchBlockchainStatus(); }
             return true;
@@ -1567,24 +1589,108 @@
             }, () => {});
         }
 
+        let activeFLRunId = null;
+
+        async function refreshActiveFLJob() {
+            const body = document.getElementById('fl-live-job-body');
+            const cancelBtn = document.getElementById('btn-cancel-fl-job');
+            if (!body) return;
+            try {
+                const [jr, pr] = await Promise.all([
+                    apiFetch(`${API_BASE}/api/fl/jobs`),
+                    apiFetch(`${API_BASE}/api/lifecycle/pending-approvals`),
+                ]);
+                const jd = await jr.json();
+                const pd = await pr.json();
+                const jobs = jd.jobs || [];
+                const active = jobs.find(j => !['COMPLETED', 'FAILED', 'CANCELLED'].includes(j.stage));
+                const latest = active || jobs[0];
+                activeFLRunId = active ? active.run_id : null;
+                if (cancelBtn) cancelBtn.classList.toggle('hidden', !active);
+                if (!latest) {
+                    body.innerHTML = '<span class="text-slate-500">No federated learning jobs have run yet.</span>';
+                    return;
+                }
+                const pend = (pd.pending || []).filter(u => u.run_id === latest.run_id);
+                const pendHtml = pend.length ? `
+                    <div class="mt-2 space-y-1.5">
+                        <div class="text-amber-300 font-semibold">Action required — sign in as these Head Doctors (CMOs) &amp; click Approve &amp; Sign:</div>
+                        ${pend.map(u => {
+                            const exp = u.expires_at ? Math.max(0, Math.round((Date.parse(u.expires_at) - Date.now()) / 1000)) : 0;
+                            const mm = Math.floor(exp / 60), ss = String(exp % 60).padStart(2, '0');
+                            const emails = (u.cmo_emails || []).join(', ') || 'hospital CMO';
+                            return `<div class="p-2 rounded bg-amber-950/40 border border-amber-800/70 text-[11px] flex flex-wrap justify-between gap-2">
+                                <span><strong class="text-white">${escTxt(u.hospital_id)}</strong> · ${escTxt(emails)} · n=${escTxt(u.sample_count)}</span>
+                                <span class="font-mono text-amber-300">${exp > 0 ? `expires in ${mm}:${ss}` : 'EXPIRED'}</span>
+                            </div>`;
+                        }).join('')}
+                    </div>` : '';
+                const stageCls = latest.stage === 'COMPLETED' ? 'text-emerald-400' : (latest.stage === 'FAILED' || latest.stage === 'CANCELLED' ? 'text-rose-400' : 'text-amber-300');
+                body.innerHTML = `
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="font-mono text-white">${escTxt(latest.run_id)} · R#${escTxt(latest.round_number)} · <strong class="${stageCls}">${escTxt(latest.stage)}</strong></span>
+                        <span class="text-slate-400">Quorum: ${escTxt(latest.required_quorum)} · Pending: ${escTxt(pend.length)}</span>
+                    </div>
+                    ${latest.global_model_hash ? `<div class="font-mono text-[10px] text-emerald-300 break-all mt-1">Global hash: ${escTxt(latest.global_model_hash)} · Block #${escTxt(latest.blockchain_block || 'n/a')}</div>` : ''}
+                    ${latest.error_message ? `<div class="text-rose-400 mt-1">${escTxt(latest.error_message)}</div>` : ''}
+                    ${pendHtml}`;
+            } catch (e) { body.textContent = e.message; }
+        }
+
+        async function cancelActiveFLJob() {
+            if (!activeFLRunId) return;
+            if (!confirm(`Cancel active FL job ${activeFLRunId}?`)) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/fl/jobs/cancel`, {
+                    method: 'POST',
+                    body: JSON.stringify({ run_id: activeFLRunId })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || 'Cancel failed');
+                appendFLLog(`[CANCELLED] ${activeFLRunId} cancelled by admin.`, 'text-amber-300');
+                await refreshActiveFLJob();
+            } catch (e) { appendFLLog(`[ERROR] ${e.message}`, 'text-rose-400'); }
+        }
+
+        async function loadReconciliationSummary() {
+            const el = document.getElementById('admin-reconcile-summary');
+            if (!el) return;
+            try {
+                const res = await apiFetch(`${API_BASE}/api/reconciliation/audit`);
+                const data = await res.json();
+                const audit = data.report?.audit;
+                if (!audit) return;
+                const dup = audit.duplicate_doctors || [];
+                const dupMsg = dup.length
+                    ? `<div class="text-amber-300 mt-1">Duplicate CMO chain ID flagged (preserved, not deleted): ${dup.map(d => `${escTxt(d.doctor_chain_id)} (${(d.accounts || []).map(a => escTxt(a.email)).join(' & ')})`).join('; ')}</div>`
+                    : '';
+                el.innerHTML = `<div class="flex flex-wrap justify-between gap-2">
+                    <span>Hospital Identity Reconciliation: <strong class="${audit.total_mismatches === 0 ? 'text-emerald-400' : 'text-amber-300'}">${audit.total_mismatches} mismatches</strong> across ${(audit.hospitals || []).length} hospitals</span>
+                    <span class="font-mono text-[10px] text-slate-500">Contract: ${escTxt((audit.contract_history?.active_contract || '').slice(0, 12))}… (27-fn=${escTxt(audit.contract_history?.supports_immutable_publications)})</span>
+                </div>${dupMsg}`;
+            } catch (e) { el.textContent = ''; }
+        }
+
         async function runRealFlowerNetwork() {
             const btn = document.getElementById('btn-run-flower');
-            if (btn) { btn.disabled = true; btn.textContent = 'Running 4-Hospital Flower (CKKS+TLS)...'; }
-            appendFLLog('[*] Launching 1 central Flower server (TLS+CKKS) + 4 isolated hospital clients...', 'text-blue-400');
+            if (btn) { btn.disabled = true; btn.textContent = 'Starting Flower (mTLS+CKKS)...'; }
+            appendFLLog('[*] Launching real mTLS + CKKS + ECDSA Flower network (15 min human CMO approval window)...', 'text-blue-400');
             try {
                 const res = await apiFetch(`${API_BASE}/api/fl/run-flower-network`, {
                     method: 'POST',
-                    body: JSON.stringify({ rounds: 2, epsilon: 1.0 })
+                    body: JSON.stringify({ rounds: 1, epsilon: 1.0, approval_timeout: 900 })
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Flower run failed');
                 appendFLLog(`[OK] ${data.message}`, 'text-emerald-400');
+                await refreshActiveFLJob();
                 fetchFLStatus();
                 loadAdminHospitalPanel();
             } catch (e) {
                 appendFLLog(`[ERROR] ${e.message}`, 'text-rose-400');
+                await refreshActiveFLJob();
             } finally {
-                if (btn) { btn.disabled = false; btn.textContent = 'Run Flower Network (CKKS + TLS)'; }
+                if (btn) { btn.disabled = false; btn.textContent = 'Run Flower Network (CKKS + TLS + ECDSA)'; }
             }
         }
 
@@ -2357,6 +2463,7 @@
         }
 
         async function loadAdminHospitalPanel() {
+            loadPublicHospitalOptions();
             const tbody = document.getElementById('admin-db-stats-body');
             if (!tbody) return;
             try {
@@ -2512,6 +2619,8 @@ document.addEventListener("click", event => {
         case "verifyFLUpdates1": verifyFLUpdates(); break;
         case "aggregateVerifiedUpdates1": aggregateVerifiedUpdates(); break;
         case "runRealFlowerNetwork1": runRealFlowerNetwork(); break;
+        case "refreshActiveFLJob1": refreshActiveFLJob(); break;
+        case "cancelActiveFLJob1": cancelActiveFLJob(); break;
         case "loadAdminHospitalPanel1": loadAdminHospitalPanel(); break;
         case "fetchBlocks1": fetchBlocks(); break;
         case "closeCreateModal1": closeCreateModal(); break;

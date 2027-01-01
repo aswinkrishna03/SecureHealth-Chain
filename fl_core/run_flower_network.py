@@ -99,6 +99,7 @@ def main():
         "--address", args.address,
         "--rounds", str(args.rounds),
         "--min-clients", str(required_quorum),
+        "--expected-clients", str(len(hospitals)),
         "--epsilon", str(args.epsilon),
         "--run-id", run_id,
     ]

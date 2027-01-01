@@ -30,7 +30,8 @@ body:has(#login-overlay:not(.hidden))>:not(#login-overlay){visibility:hidden}
 .auth-switch button{flex:none;padding:10px 0 12px;color:#5d6e67;font-size:14px;border-radius:0;font-weight:600;background:none;box-shadow:none}
 .auth-switch button[aria-pressed=true]{color:#104e3e;box-shadow:0 2px #17594a}
 #login-overlay label{font-size:14px;font-weight:600;color:var(--ink);margin-bottom:7px}
-#login-overlay input{height:51px;padding:0 14px;font-size:15px;border:1px solid var(--line);background:white;color:var(--ink);border-radius:11px;box-shadow:0 1px 3px #204b4108}
+#login-overlay input,#login-overlay select{height:51px;padding:0 14px;font-size:15px;border:1px solid var(--line);background:white;color:var(--ink);border-radius:11px;box-shadow:0 1px 3px #204b4108}
+#login-overlay select option{background:white;color:var(--ink)}
 #login-overlay input:focus,body input:focus,body textarea:focus,body select:focus{border-color:#00796e;box-shadow:0 0 0 4px #0a9f8520;outline:none}
 #login-overlay input::placeholder{color:#819393}
 #form-signin>div{position:relative}

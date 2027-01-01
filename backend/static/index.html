@@ -119,7 +119,9 @@
                 </div>
                 <div>
                     <label for="reg-hospital" class="block text-xs font-medium text-slate-300 mb-1">Hospital</label>
-                    <input id="reg-hospital" type="text" required placeholder="Registered hospital name" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition" />
+                    <select id="reg-hospital" required class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition">
+                        <option value="">Select your registered hospital…</option>
+                    </select>
                 </div>
                 <div>
                     <label for="reg-password" class="block text-xs font-medium text-slate-300 mb-1">Password</label>
@@ -917,8 +919,8 @@
                         <button data-click="verifyFLUpdates1"  class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-blue-300 font-semibold rounded-lg text-sm">
                             Verify On-Chain Hashes
                         </button>
-                        <button data-click="aggregateVerifiedUpdates1"  id="btn-agg-verified" class="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg text-sm transition">
-                            Aggregate Verified Updates
+                        <button data-click="aggregateVerifiedUpdates1"  id="btn-agg-verified" class="px-4 py-2.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-lg text-xs transition" title="Optional manual FedAvg for pre-approved updates only">
+                            Manual FedAvg (Approved Only)
                         </button>
                         <button data-click="runRealFlowerNetwork1"  id="btn-run-flower" class="px-5 py-2.5 bg-[#0381FE] hover:bg-blue-600 text-white font-bold rounded-lg text-sm transition shadow-lg">
                             Run Flower Network (CKKS + TLS + ECDSA)
@@ -926,9 +928,24 @@
                     </div>
                 </div>
 
+                <!-- Live Active FL Job & Pending CMO Approvals Panel -->
+                <div id="fl-live-job-panel" class="rounded-xl border border-slate-700/80 bg-[#0D1524] p-4 text-xs space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="font-semibold text-blue-300">Live Federated Learning Job Status</span>
+                        <div class="flex gap-2">
+                            <button data-click="refreshActiveFLJob1" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px]">Refresh</button>
+                            <button data-click="cancelActiveFLJob1" id="btn-cancel-fl-job" class="hidden px-2.5 py-1 rounded bg-rose-900 hover:bg-rose-800 text-rose-100 text-[11px] font-medium">Cancel Active Job</button>
+                        </div>
+                    </div>
+                    <div id="fl-live-job-body" class="text-slate-400">Checking live job queue…</div>
+                </div>
+
+                <!-- Identity Reconciliation Summary -->
+                <div id="admin-reconcile-summary" class="rounded-xl border border-slate-800 bg-[#0B1120] p-3.5 text-xs text-slate-400"></div>
+
                 <!-- Aggregation Terminal Log -->
                 <div class="bg-[#0D1524] rounded-2xl p-4 border border-[#1E2C48] text-xs font-mono space-y-2 text-slate-300 max-h-56 overflow-y-auto" id="fl-log-terminal">
-                    <div class="text-blue-400 font-bold">[*] Central Server Ready. Review verified incoming updates above and click "Run FedAvg & Broadcast Global Model".</div>
+                    <div class="text-blue-400 font-bold">[*] Central Server Ready. Click "Run Flower Network (CKKS + TLS + ECDSA)" to start an encrypted round.</div>
                 </div>
             </div>
 
@@ -1004,11 +1021,21 @@
                     <form data-submit="submitAssignDoctor1"  class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
                         <h5 class="text-xs font-semibold text-white">Add Doctor to Hospital</h5>
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <input id="asn-hosp-id" type="text" required placeholder="HOSP-METRO-01" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-hosp-id" list="hospital-id-options" type="text" required placeholder="HOSP-METRO-01" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <datalist id="hospital-id-options"></datalist>
                             <input id="asn-doc-name" type="text" required placeholder="Dr. Full Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                             <input id="asn-doc-email" type="email" required placeholder="doctor@hospital.org" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                             <input id="asn-doc-pw" type="password" required minlength="10" placeholder="Password (10+ chars)" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="asn-doc-spec" type="text" value="Cardiologist" placeholder="Specialty" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-spec" list="specialty-options" type="text" value="Cardiologist" placeholder="Specialty" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <datalist id="specialty-options">
+                                <option value="Cardiologist"></option>
+                                <option value="General Physician"></option>
+                                <option value="Internal Medicine"></option>
+                                <option value="Pulmonologist"></option>
+                                <option value="Neurologist"></option>
+                                <option value="Endocrinologist"></option>
+                                <option value="Chief Medical Officer"></option>
+                            </datalist>
                             <input id="asn-doc-lic" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                         </div>
                         <div class="flex items-center justify-between gap-2">

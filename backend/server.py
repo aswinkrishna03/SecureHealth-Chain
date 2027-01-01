@@ -569,7 +569,29 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not user:
                 return
             hid = user.get("hospital_id") if user["role"] == "doctor" else urllib.parse.parse_qs(parsed.query).get("hospital_id", [None])[0]
-            self.send_json(200, {"success": True, "pending": model_lifecycle.list_pending_approvals(hospital_id=hid)})
+            pending_rows = model_lifecycle.list_pending_approvals(hospital_id=hid)
+            # Attach non-secret CMO email hints so admins know which authorized CMO should sign in
+            cmo_emails_by_h = {}
+            if user["role"] == "admin":
+                for u in db_service.get_all_users() if hasattr(db_service, "get_all_users") else []:
+                    if u.get("role") == "doctor" and u.get("is_head_doctor") and u.get("hospital_id"):
+                        cmo_emails_by_h.setdefault(str(u["hospital_id"]).upper(), []).append(u.get("email"))
+                if not cmo_emails_by_h and db_service.get_status().get("connected"):
+                    mc = db_service._get_raw_connection()
+                    try:
+                        mcur = mc.cursor()
+                        mcur.execute("SELECT hospital_id, email FROM users WHERE role='doctor' AND is_head_doctor=1 ORDER BY id ASC;")
+                        for mr in mcur.fetchall():
+                            h_k = str(mr["hospital_id"] if isinstance(mr, dict) else mr[0]).upper()
+                            em = mr["email"] if isinstance(mr, dict) else mr[1]
+                            cmo_emails_by_h.setdefault(h_k, []).append(em)
+                    finally:
+                        mc.close()
+            for pr in pending_rows:
+                h_k = str(pr.get("hospital_id") or "").upper()
+                if h_k in cmo_emails_by_h:
+                    pr["cmo_emails"] = cmo_emails_by_h[h_k]
+            self.send_json(200, {"success": True, "pending": pending_rows})
             return
 
         if path == "/api/hospital/dataset-stats":
@@ -638,6 +660,21 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(404, {"success": False, "message": "FL job not found."})
                 return
             self.send_json(200, {"success": True, "job": job})
+            return
+
+        # API: Public non-PHI Hospital Directory (names & IDs only, for registration dropdown)
+        if path == "/api/hospitals/public-list":
+            hospitals = [
+                {
+                    "hospital_id": h.get("hospital_id"),
+                    "hospital_name": h.get("hospital_name"),
+                    "city": h.get("city") or "",
+                }
+                for h in db_service.get_all_hospitals()
+                if h.get("hospital_id") and h.get("hospital_name")
+            ]
+            hospitals.sort(key=lambda x: str(x["hospital_name"]).lower())
+            self.send_json(200, {"success": True, "hospitals": hospitals})
             return
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
@@ -881,6 +918,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     for r in EHR_RECORDS_DB.values():
                         if r.get("hospital_name") == user.get("hospital_name") and r["record_uuid"] not in known:
                             records.append(r)
+                # Option A: Enforce patient record_sharing_consent for non-treating doctors
+                restricted = hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
+                if restricted:
+                    records = [r for r in records if int(r.get("patient_id") or -1) not in restricted]
             self.send_json(200, {"success": True, "hospital_id": hid, "isolated_db": os.path.basename(hospital_db_manager.db_path(hid)), "records": records})
             return
 
@@ -897,6 +938,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             if user["role"] == "patient" and str(rec["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Patients can only view their own record history."})
+                return
+            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(rec["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
                 return
             versions = hospital_db_manager.get_ehr_versions(hid, record_uuid)
             self.send_json(200, {"success": True, "record_uuid": record_uuid, "versions": versions})
@@ -944,9 +988,15 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
                         self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
                         return
+                    if not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(qpid)):
+                        self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
+                        return
                     reports = hospital_db_manager.list_reports(hid, patient_id=int(qpid))
                 else:
                     reports = hospital_db_manager.list_reports(hid)
+                    restricted = hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
+                    if restricted:
+                        reports = [r for r in reports if int(r.get("patient_id") or -1) not in restricted]
             self.send_json(200, {"success": True, "reports": reports})
             return
 
@@ -968,6 +1018,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             meta, data = found
             if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Access denied."})
+                return
+            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(meta["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
                 return
             safe_dl_name = re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(str(meta.get("original_filename") or "report")))[:120]
             self.send_response(200)
@@ -2533,20 +2586,60 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not HAS_RISK_MODEL:
                 self.send_json(503, {"success": False, "message": "Risk inference model dependencies are unavailable"})
                 return
+            # Prefer the signed-in user's independently adopted active hospital model (unified routing!)
+            user_hid = str(user.get("hospital_id") or "").strip().upper()
+            active_h_model = None
+            if user_hid:
+                try:
+                    active_h_model = hospital_db_manager.get_latest_adopted_global_model(user_hid)
+                except Exception:
+                    active_h_model = None
             try:
-                result = predict_with_global_model(
-                    age=body.get("age"),
-                    resting_bp=body.get("resting_bp"),
-                    cholesterol=body.get("cholesterol"),
-                    max_hr=body.get("max_hr"),
-                    angina=body.get("angina", 0),
-                    fbs=body.get("fbs", 0),
-                    sex=body.get("sex"),
-                    cp=body.get("cp"),
-                    restecg=body.get("restecg"),
-                    oldpeak=body.get("oldpeak"),
-                    require_checked_model=True,
-                )
+                if active_h_model and active_h_model.get("model", {}).get("coefficients"):
+                    feats_in = {
+                        "age": body.get("age"),
+                        "sex": body.get("sex", 1),
+                        "cp": body.get("cp", 0),
+                        "trestbps": body.get("resting_bp"),
+                        "chol": body.get("cholesterol"),
+                        "fbs": body.get("fbs", 0),
+                        "restecg": body.get("restecg", 0),
+                        "thalach": body.get("max_hr"),
+                        "exang": body.get("angina", 0),
+                        "oldpeak": body.get("oldpeak", 0.0),
+                        "slope": body.get("slope", 1),
+                        "ca": body.get("ca", 0),
+                        "thal": body.get("thal", 3),
+                    }
+                    hp = hospital_db_manager.predict_with_hospital_model(user_hid, feats_in)
+                    result = {
+                        "risk_probability": hp["risk_percent"],
+                        "risk_level": f"{hp['risk_tier'].title()} Risk",
+                        "model_source": f"Hospital-Selected Active Model ({user_hid}, Round #{hp['model_round']}, ID #{hp['model_id']})",
+                        "hospital_id": user_hid,
+                        "model_id": hp["model_id"],
+                        "model_round": hp["model_round"],
+                        "blockchain_global_hash": hp["model_hash"],
+                        "clinical_notes": [
+                            f"Scored using {user_hid}'s verified active model (Round #{hp['model_round']}).",
+                            "Research/screening decision support only — not a clinical diagnosis.",
+                        ],
+                    }
+                else:
+                    result = predict_with_global_model(
+                        age=body.get("age"),
+                        resting_bp=body.get("resting_bp"),
+                        cholesterol=body.get("cholesterol"),
+                        max_hr=body.get("max_hr"),
+                        angina=body.get("angina", 0),
+                        fbs=body.get("fbs", 0),
+                        sex=body.get("sex"),
+                        cp=body.get("cp"),
+                        restecg=body.get("restecg"),
+                        oldpeak=body.get("oldpeak"),
+                        require_checked_model=True,
+                    )
+                    result["blockchain_global_hash"] = FL_STATE.get("last_global_hash")
             except ModelUnavailable as error:
                 self.send_json(503, {"success": False, "message": str(error)})
                 return
@@ -2554,7 +2647,6 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(400, {"success": False, "message": str(error)})
                 return
 
-            result["blockchain_global_hash"] = FL_STATE.get("last_global_hash")
             db_service.save_audit_log(
                 record_uuid=f"INF-{secrets.token_hex(4).upper()}",
                 action="AI_RISK_INFERENCE",
@@ -2633,9 +2725,24 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             email = str(body.get("email", "")).strip().lower()
             password = str(body.get("password", ""))
             specialty = str(body.get("specialty", "General Medicine")).strip()
-            license_number = str(body.get("license_number", "")).strip() or None
+            license_number = str(body.get("license_number", "")).strip().upper() or None
             reg_council = str(body.get("registration_council", "")).strip()
             ev_sha256 = str(body.get("evidence_doc_sha256", "")).strip()
+            if license_number:
+                # Reject duplicate (hospital_id, license_number) so two users can never collide on doctor_chain_id!
+                if db_service.get_status().get("connected"):
+                    dc = db_service._get_raw_connection()
+                    try:
+                        dcur = dc.cursor()
+                        dcur.execute(
+                            "SELECT id FROM users WHERE UPPER(hospital_id) = %s AND UPPER(license_number) = %s LIMIT 1;",
+                            (hid, license_number),
+                        )
+                        if dcur.fetchone():
+                            self.send_json(409, {"success": False, "message": f"Licence '{license_number}' is already registered under {hid}."})
+                            return
+                    finally:
+                        dc.close()
             if body.get("is_head_doctor"):
                 self.send_json(403, {
                     "success": False,
@@ -2739,6 +2846,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             meta, data = found
             if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Access denied."})
+                return
+            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(meta["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
                 return
             recomputed = "0x" + hashlib.sha256(data).hexdigest()
             bc_res = blockchain_ledger.verify_ehr_record(report_uuid, recomputed)
@@ -3061,6 +3171,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             if viewer["role"] == "doctor" and record.get("hospital_name") != viewer.get("hospital_name"):
                 self.send_json(403, {"success": False, "message": "You can only verify records from your hospital"})
+                return
+            if viewer["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(viewer["id"]), int(record["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
                 return
 
             recomputed_hash = calculate_ehr_hash(
@@ -3494,7 +3607,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             import subprocess, sys as _sys, threading as _threading
             rounds = max(1, min(10, int(body.get("rounds", 1))))
             epsilon = float(body.get("epsilon", 1.0))
-            approval_timeout = max(15.0, min(600.0, float(body.get("approval_timeout", 240.0))))
+            approval_timeout = max(30.0, min(1800.0, float(body.get("approval_timeout", 900.0))))
             requested_hospitals = body.get("hospitals") if isinstance(body.get("hospitals"), list) else None
             if not (0.1 <= epsilon <= 10.0):
                 self.send_json(400, {"success": False, "message": "Epsilon must be between 0.1 and 10.0."})
@@ -3542,6 +3655,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 env["ALLOW_DEV_CMO_AUTOSIGN"] = "0"
                 fl_job_manager.advance_stage(run_id, "TRAINING", "Launched mTLS Flower coordinator and hospital client processes")
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                job_deadline = time.monotonic() + float(approval_timeout) + 120.0
                 while proc.poll() is None:
                     cur_job = fl_job_manager.get_job(run_id)
                     if cur_job and cur_job.get("cancel_requested"):
@@ -3551,8 +3665,25 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         except subprocess.TimeoutExpired:
                             proc.kill()
                         return
+                    if time.monotonic() > job_deadline:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        fl_job_manager.advance_stage(
+                            run_id, "FAILED",
+                            "Timed out waiting for CMO approvals / Flower completion",
+                            error_message=f"Job exceeded timeout ({int(approval_timeout) + 120}s). Start a new round when CMOs are ready.",
+                            pending_approval_count=0,
+                        )
+                        return
                     pend = [u for u in model_lifecycle.list_pending_approvals() if u.get("run_id") == run_id]
-                    if pend:
+                    if pend and (
+                        not cur_job
+                        or cur_job.get("stage") != "WAITING_FOR_APPROVALS"
+                        or int(cur_job.get("pending_approval_count") or 0) != len(pend)
+                    ):
                         fl_job_manager.advance_stage(
                             run_id, "WAITING_FOR_APPROVALS",
                             f"{len(pend)} encrypted update(s) awaiting human CMO approval",
