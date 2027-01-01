@@ -52,6 +52,7 @@ from services.identity_registry import identity_registry
 from services.model_lifecycle import model_lifecycle
 from services.fl_job_manager import fl_job_manager
 from services.identity_reconciliation import identity_reconciliation
+from services.fhir_service import ehr_to_fhir_bundle, parse_fhir_bundle_to_ehr
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -89,6 +90,12 @@ try:
     )
     from simulation import run_federated_training, list_available_datasets
     from risk_model import predict_risk, predict_with_global_model, model_issue, ModelUnavailable
+    from diabetes_model import (
+        DIABETES_FEATURES,
+        DiabetesModelUnavailable,
+        load_verified_diabetes_model,
+        predict_diabetes_risk,
+    )
     HAS_FL_ENGINE = True
     HAS_RISK_MODEL = True
 except Exception as e:
@@ -615,6 +622,60 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not user:
                 return
             self.send_json(200, {"success": True, **blockchain_ledger.get_contract_history()})
+            return
+
+        # API: HL7 FHIR R4 Export (enforces hospital isolation + Option A sharing consent!)
+        if path.startswith("/api/fhir/export/"):
+            user = self.require_role("doctor", "patient")
+            if not user:
+                return
+            record_uuid = os.path.basename(path).strip()
+            hid = user.get("hospital_id") or "HOSP-METRO-01"
+            rec = hospital_db_manager.get_ehr(hid, record_uuid)
+            if not rec:
+                self.send_json(404, {"success": False, "message": "Record not found in this hospital database."})
+                return
+            if user["role"] == "patient" and str(rec["patient_id"]) != str(user["id"]):
+                self.send_json(403, {"success": False, "message": "Patients can only export their own records."})
+                return
+            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(rec["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
+                return
+            self.send_json(200, ehr_to_fhir_bundle(rec))
+            return
+
+        # API: Multi-Disease Model Registry (Cardiovascular + Diabetes)
+        if path == "/api/ai/models":
+            user = self.require_role("admin", "doctor", "patient")
+            if not user:
+                return
+            models = [
+                {
+                    "disease": "cardiovascular",
+                    "name": "Cardiovascular Risk Screening (13-feature FL Global)",
+                    "federated": True,
+                    "clinically_validated": False,
+                    "endpoint": "/api/ai/predict-risk",
+                    "global_model_hash": FL_STATE.get("last_global_hash"),
+                    "available": bool(HAS_RISK_MODEL),
+                }
+            ]
+            try:
+                dm = load_verified_diabetes_model()
+                models.append({
+                    "disease": "diabetes",
+                    "name": dm["model_name"],
+                    "federated": False,
+                    "clinically_validated": False,
+                    "endpoint": "/api/ai/predict-diabetes",
+                    "features": dm["features"],
+                    "model_hash": dm["model_hash"],
+                    "metrics_5fold_cv": dm["metrics_5fold_cv"],
+                    "available": True,
+                })
+            except Exception:
+                models.append({"disease": "diabetes", "available": False, "endpoint": "/api/ai/predict-diabetes"})
+            self.send_json(200, {"success": True, "models": models})
             return
 
         if path == "/api/doctor/pending-reports":
@@ -2032,6 +2093,59 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, "job": job})
             return
 
+        # API: HL7 FHIR R4 Import (doctor only, saves strictly into doctor's isolated hospital DB!)
+        if path == "/api/fhir/import":
+            user = self.require_role("doctor")
+            if not user:
+                return
+            hid = str(user.get("hospital_id") or "HOSP-METRO-01")
+            try:
+                patient_id = int(body.get("patient_id"))
+            except (TypeError, ValueError):
+                self.send_json(400, {"success": False, "message": "Valid integer patient_id is required."})
+                return
+            pat = db_service.get_user_by_id(patient_id)
+            if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
+                return
+            try:
+                parsed_ehr = parse_fhir_bundle_to_ehr(body.get("bundle") or body)
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            new_uuid = f"EHR-FHIR-{secrets.token_hex(4).upper()}"
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            rec_hash = calculate_ehr_hash(new_uuid, patient_id, parsed_ehr["diagnosis"], parsed_ehr["clinical_metrics"])
+            record = {
+                "record_uuid": new_uuid,
+                "patient_id": patient_id,
+                "doctor_id": user["id"],
+                "patient_name": parsed_ehr["patient_name"] or pat.get("name"),
+                "doctor_name": str(user.get("name") or user.get("email") or "doctor"),
+                "doctor_specialty": user.get("specialty") or "",
+                "doctor_license": user.get("license_number") or "",
+                "hospital_id": hid,
+                "hospital_name": user.get("hospital_name") or hid,
+                "diagnosis": parsed_ehr["diagnosis"],
+                "clinical_metrics": parsed_ehr["clinical_metrics"],
+                "record_hash": rec_hash,
+                "blockchain_tx_hash": None,
+                "qr_code_url": None,
+                "version": 1,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            hospital_db_manager.save_ehr(hid, record, change_note="Imported from HL7 FHIR R4 Bundle")
+            db_service.save_audit_log(
+                record_uuid=new_uuid,
+                action="FHIR_BUNDLE_IMPORTED",
+                status="COMPLETED",
+                details=f"Imported FHIR R4 Bundle into {hid} (source_hash={parsed_ehr['source_record_hash'][:18]})",
+                performed_by=user["id"],
+            )
+            self.send_json(201, {"success": True, "record": record})
+            return
+
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
         if path == "/api/patient/consent":
             user = self.require_role("patient")
@@ -2652,6 +2766,32 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 action="AI_RISK_INFERENCE",
                 status="COMPLETED",
                 details=f"Risk screening executed via {result.get('model_source')} ({result.get('risk_level')}, {result.get('risk_probability')}%).",
+                performed_by=user.get("id"),
+            )
+            self.send_json(200, {"success": True, **result})
+            return
+
+        # API: Second Disease Pipeline — Diabetes Screening (Framingham, non-federated research baseline)
+        if path == "/api/ai/predict-diabetes":
+            user = self.require_role("doctor", "patient")
+            if not user:
+                return
+            if not HAS_RISK_MODEL:
+                self.send_json(503, {"success": False, "message": "Risk inference model dependencies are unavailable"})
+                return
+            try:
+                result = predict_diabetes_risk(body)
+            except DiabetesModelUnavailable as err:
+                self.send_json(503, {"success": False, "message": str(err)})
+                return
+            except ValueError as err:
+                self.send_json(400, {"success": False, "message": str(err)})
+                return
+            db_service.save_audit_log(
+                record_uuid=f"DM-{secrets.token_hex(4).upper()}",
+                action="AI_DIABETES_SCREENING",
+                status="COMPLETED",
+                details=f"Diabetes screening ({result['risk_level']}, {result['risk_probability']}%) via Framingham baseline.",
                 performed_by=user.get("id"),
             )
             self.send_json(200, {"success": True, **result})

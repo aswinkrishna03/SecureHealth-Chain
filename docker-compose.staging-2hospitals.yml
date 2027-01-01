@@ -50,6 +50,9 @@ services:
       CLAMAV_HOST: clamav
       CLAMAV_PORT: 3310
       REQUIRE_CLAMAV: "1"
+      FORCE_HTTPS: "1"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set HTTPS PUBLIC_BASE_URL in .env}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set distinct 32+ char MFA_ENCRYPTION_KEY in .env}
       KMS_MASTER_KEK: ${KMS_MASTER_KEK:?Set KMS_MASTER_KEK in .env}
     depends_on:
       mysql: { condition: service_healthy }
@@ -69,6 +72,7 @@ services:
     command: ["python", "-c", "print('CKKS custodian standby — attach HSM/KMS custodian endpoint in staging')"]
     environment:
       SHC_ENV: staging
+      SECUREHEALTH_ENV: staging
       ENABLE_DEMO_SEED: "0"
     volumes:
       - custodian_secrets:/app/fl_core/custodian:ro
@@ -124,7 +128,7 @@ services:
       - "443:443"
       - "80:80"
     volumes:
-      - ./deploy/nginx/securehealth.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/securehealth.docker.conf:/etc/nginx/conf.d/default.conf:ro
       - ${TLS_CERT_DIR:-./deploy/tls}:/etc/letsencrypt/live/staging:ro
     depends_on: [central]
     networks: [central_net]

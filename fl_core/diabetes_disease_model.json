@@ -1,0 +1,66 @@
+{
+  "disease": "diabetes",
+  "model_name": "Diabetes Screening Logistic Regression (Balanced)",
+  "dataset": "framingham.csv (complete cases only; zero imputed values)",
+  "federated": false,
+  "simulation_only": false,
+  "clinically_validated": false,
+  "features": [
+    "male",
+    "age",
+    "currentSmoker",
+    "prevalentHyp",
+    "totChol",
+    "sysBP",
+    "BMI",
+    "glucose"
+  ],
+  "coefficients": [
+    0.11860248707614929,
+    0.41585910802981785,
+    -0.059118995721381094,
+    0.42028830553166724,
+    0.26446552809639573,
+    -0.03956347371420375,
+    0.05794655154853821,
+    1.5710354330247789
+  ],
+  "intercept": -1.5540067725026705,
+  "scaler_mean": [
+    0.44357366771159873,
+    49.62330198537095,
+    0.49085684430512017,
+    0.3132183908045977,
+    237.02272727272728,
+    132.45728840125392,
+    25.808111285266392,
+    81.91222570532915
+  ],
+  "scaler_scale": [
+    0.496805866535893,
+    8.575724551536752,
+    0.49991639571425756,
+    0.4638023614281862,
+    44.75757591233474,
+    22.078193936691644,
+    4.066181647226618,
+    23.748125965973966
+  ],
+  "model_hash": "0x671ea79f78f959d2516d9c7d1ababe3c1f302a44577141ce3b54a01920d82a20",
+  "metrics_5fold_cv": {
+    "cv_folds": 5,
+    "roc_auc": 0.895,
+    "sensitivity": 79.81,
+    "specificity": 91.3,
+    "balanced_accuracy": 85.55,
+    "precision": 20.39,
+    "f1_score": 32.49,
+    "brier_score": 0.0785,
+    "positive_count": 104,
+    "negative_count": 3724,
+    "prevalence_pct": 2.72,
+    "dropped_incomplete_rows": 412
+  },
+  "trained_at": "2027-01-01T19:52:46.399784+00:00",
+  "note": "Local research screening baseline only. Class-balanced because Framingham diabetes prevalence is low (~2.7%)."
+}
