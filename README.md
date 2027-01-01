@@ -122,14 +122,20 @@ pip install -r backend/requirements.txt
 
 ---
 
-### Step 3: Run the SecureHealth Chain Server
+### Step 3 — Run the local portal with synthetic data
+
+Use an isolated local checkout and disposable database. The commands below are for Windows Command Prompt. The test credentials are enabled only by explicit development settings. See [portal setup](docs/PORTAL.md) for the staging and production requirements.
+
 ```cmd
+set SHC_ENV=development
+set SECUREHEALTH_ENV=development
+set ENABLE_DEMO_SEED=1
+set ALLOW_DEV_MNEMONIC=1
 python backend/server.py
 ```
-*The server will detect your live Ganache node and MySQL database, load the smart contract, and listen at:*  
-👉 **`http://127.0.0.1:5000`**
 
-Default logins:
+Open http://127.0.0.1:5000 in a browser. Demo accounts follow.
+
 - **Doctor Portal**: `doctor@securehealth.org` / `doctor`
 - **Patient Portal**: `patient@securehealth.org` / `patient`
 - **Admin Portal**: `admin@securehealth.org` / `admin`

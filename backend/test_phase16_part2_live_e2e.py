@@ -21,6 +21,9 @@ All hospitals and records created here are explicitly labeled SYNTHETIC (`HOSP-S
 """
 
 import datetime
+from contextlib import ExitStack
+from functools import partial
+from unittest.mock import patch
 import hashlib
 import json
 import os
@@ -322,6 +325,7 @@ def _extract_cert_serial(cert_path: str) -> str:
 def run_all():
     report: Dict = {"ganache_port": GANACHE_PORT, "checks": {}, "txs": {}}
     tmpdir = tempfile.mkdtemp(prefix="shc_p16p2_")
+    outputs = ExitStack()
     ganache_proc = None
 
     try:
@@ -444,6 +448,13 @@ def run_all():
         import services.blockchain_ledger as bc_mod
         import flower_server as fs_mod
         import flower_client as fc_mod
+
+        # Flower persists a model, its archive and a run manifest during evaluation.
+        # Synthetic results must never replace the portal's active research model.
+        outputs.enter_context(patch.object(fs_mod, "GLOBAL_MODEL_PATH", os.path.join(tmpdir, "model.json")))
+        outputs.enter_context(patch.object(fs_mod, "RUN_MANIFEST_PATH", os.path.join(tmpdir, "run.json")))
+        outputs.enter_context(patch.object(fs_mod, "archive_global_model",
+            partial(fs_mod.archive_global_model, archive_dir=os.path.join(tmpdir, "models"))))
 
         orig_bc = (bc_mod.blockchain_ledger.w3, bc_mod.blockchain_ledger.contract, bc_mod.blockchain_ledger.contract_address, bc_mod.blockchain_ledger.contract_abi, bc_mod.blockchain_ledger.check_live_ganache)
         orig_hdb_fs = getattr(fs_mod, "blockchain_ledger", None)
@@ -795,6 +806,7 @@ def run_all():
         print("\n" + json.dumps(report, indent=2))
         return 0
     finally:
+        outputs.close()
         if ganache_proc:
             ganache_proc.terminate()
             try:

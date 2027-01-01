@@ -2,7 +2,7 @@
 
 ## Health & Observability
 - `GET /api/health` — Liveness probe (no PHI, no auth).
-- `GET /api/readiness` — MySQL, Ganache, global-model hash, and TLS cert readiness (no PHI).
+- `GET /api/readiness` — Returns 200 when the MySQL read probe, ledger connection, publication ABI, local non-simulation model checks and TLS file presence pass. Otherwise returns 503 with component flags and model_issue. This does not verify certificate validity, remote model provenance, hospital adoption or clinical suitability. Use /api/health for process liveness.
 
 ## Authentication & Sessions
 - `POST /api/auth/login` — PBKDF2 login with rate-limit/DB lockout + optional TOTP MFA challenge.
@@ -24,7 +24,7 @@
 - `POST /api/doctor/break-glass` (doctor, ≥15-char justification), `GET /api/cmo/break-glass-events` (CMO).
 
 ## Federated Learning, Models & Risk Screening
-- `GET /api/doctor/verify-credentials` (doctor), `GET /api/doctor/fl-edge-info` (doctor), `GET /api/doctor/apply-global-model` (doctor).
+- `GET /api/doctor/verify-credentials` (doctor), `GET /api/doctor/fl-edge-info` (doctor), `POST /api/doctor/apply-global-model` and `POST /api/doctor/dismiss-global-update` (doctor). Simulation or inconsistent models cannot be applied.
 - `POST /api/doctor/train-local-model` (doctor, held-out val + RDP persist).
 - `GET /api/doctor/pending-updates` (CMO), `POST /api/doctor/approve-edge-update` (CMO only, 403 for non-CMO).
 - `POST /api/doctor/push-model-update` (doctor, requires CMO approval + live 4-point gate).
@@ -36,3 +36,13 @@
 - `GET /static/qrcodes/<uuid>.png` (authorized owner/same-hospital doctor).
 - `POST /api/verify/record` — SHA-256 + Ganache integrity check.
 - `GET /api/blockchain/status`, `GET /api/blockchain/blocks`.
+
+### Patient choices
+
+`POST /api/patient/consent` requires both `research_consent` and `record_sharing_consent` as JSON booleans. Omitted or non-boolean choices return 400 without saving. Patients can read their own newest-first history at `GET /api/patient/consent/history`.
+
+### Browser and CLI behavior
+
+Use the HttpOnly session cookie in the portal. Browser sign-in and MFA responses omit bearer tokens. Non-browser clients without cookies or browser headers still receive a bearer token. Cookie-based POST requests require an allowed Origin or Referer. Send JSON objects with a single Content-Length, up to 8 MiB total. Reports retain their separate 5 MiB decoded limit.
+
+Only administrators can call GET /api/db/status. It reports database connectivity without connection details. Registration requires a unique registered hospital name. Password reset delivery needs SMTP. The token is in the link fragment and is never logged by the reset handler.

@@ -997,7 +997,7 @@ class DatabaseService:
                     return user_dict
             except Exception as e:
                 self.last_error = str(e)
-        return self.users_by_id.get(user_id)
+        return self.users_by_id.get(user_id) if self._local_sessions() else None
 
     def get_all_patients(self, hospital_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if self.is_connected:
@@ -1318,6 +1318,11 @@ class DatabaseService:
     # ==========================================
     # PERSISTENT SESSION & ACCOUNT SECURITY METHODS
     # ==========================================
+    def _local_sessions(self):
+        return not self.is_connected and os.environ.get("SHC_ENV", "").lower() in {
+            "development", "dev", "local", "test", "testing"
+        }
+
     def create_session(self, token_hash: str, user: Dict[str, Any], expires_at: float,
                        ip_address: str = "", user_agent: str = "") -> Dict[str, Any]:
         safe_ua = (user_agent or "")[:250]
@@ -1331,7 +1336,8 @@ class DatabaseService:
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "expires_at": float(expires_at)
         }
-        self.sessions_cache[token_hash] = session_obj
+        if self._local_sessions():
+            self.sessions_cache[token_hash] = session_obj
         if self.is_connected:
             try:
                 conn = self._get_raw_connection()
@@ -1351,7 +1357,7 @@ class DatabaseService:
 
     def get_session(self, token_hash: str) -> Optional[Dict[str, Any]]:
         now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-        cached = self.sessions_cache.get(token_hash)
+        cached = self.sessions_cache.get(token_hash) if self._local_sessions() else None
         if cached:
             if cached["expires_at"] < now_ts:
                 self.delete_session(token_hash)
@@ -1379,7 +1385,6 @@ class DatabaseService:
                 }
                 safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
                 safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
-                safe_user["hospital_id"] = safe_user.get("hospital_id") or "HOSP-METRO-01"
                 safe_user["mfa_enabled"] = bool(safe_user.get("mfa_enabled", False))
                 session_obj = {
                     "token_hash": token_hash,
@@ -1390,13 +1395,14 @@ class DatabaseService:
                     "created_at": row["created_at"].isoformat() if isinstance(row.get("created_at"), (datetime.date, datetime.datetime)) else str(row.get("created_at") or ""),
                     "expires_at": float(row["expires_at"])
                 }
-                self.sessions_cache[token_hash] = session_obj
+                if self._local_sessions():
+                    self.sessions_cache[token_hash] = session_obj
                 return session_obj
             except Exception as e:
                 self.last_error = str(e)
         return None
 
-    def delete_session(self, token_hash: str) -> None:
+    def delete_session(self, token_hash: str) -> bool:
         self.sessions_cache.pop(token_hash, None)
         if self.is_connected:
             try:
@@ -1407,6 +1413,9 @@ class DatabaseService:
                 conn.close()
             except Exception as e:
                 self.last_error = str(e)
+                return False
+            return True
+        return self._local_sessions()
 
     def delete_other_sessions(self, user_id: int, keep_token_hash: Optional[str] = None) -> int:
         removed = 0
@@ -1805,6 +1814,24 @@ class DatabaseService:
         raw_hashes.pop(match_idx)
         u["mfa_recovery_hashes"] = raw_hashes
         return True
+
+    def probe_database(self) -> bool:
+        """Read-only probe. Never initialize a schema or seed data on a health request."""
+        if not self.is_connected:
+            return False
+        try:
+            conn = self._get_raw_connection()
+            try:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("SELECT 1")
+                    return bool(cursor.fetchone())
+                finally:
+                    cursor.close()
+            finally:
+                conn.close()
+        except Exception:
+            return False
 
     def get_status(self) -> Dict[str, Any]:
         if not self.is_connected:

@@ -23,6 +23,7 @@ import time
 import math
 import random
 import smtplib
+import ssl
 import sys
 from email.message import EmailMessage
 _backend_dir = os.path.abspath(os.path.dirname(__file__))
@@ -30,6 +31,16 @@ if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
 
 from typing import Dict, Any, List
+
+from dotenv import load_dotenv
+from services.deployment import check_deployment
+
+# Match the DB service's search order, checking settings before any store opens.
+for _path in (os.path.join(_backend_dir, ".env"), os.path.join(_backend_dir, "..", ".env"), os.path.abspath(".env")):
+    if os.path.isfile(_path):
+        load_dotenv(_path, override=False, interpolate=False)
+        break
+DEPLOYMENT_MODE = check_deployment(os.environ)
 
 from services.crypto_service import calculate_ehr_hash
 from services.qr_service import generate_ehr_qr_code
@@ -77,7 +88,7 @@ try:
         rollback_global_model,
     )
     from simulation import run_federated_training, list_available_datasets
-    from risk_model import predict_risk, predict_with_global_model
+    from risk_model import predict_risk, predict_with_global_model, model_issue, ModelUnavailable
     HAS_FL_ENGINE = True
     HAS_RISK_MODEL = True
 except Exception as e:
@@ -227,7 +238,7 @@ def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system,
 def send_password_reset_email(to_email: str, reset_url: str, raw_token: str) -> str:
     """
     Sends password reset email via real SMTP when SMTP_HOST/SMTP_USER/SMTP_PASS are set in .env.
-    Falls back to printing the reset link strictly to the local server console (never in HTTP responses).
+    Never emit passwords, reset links or recipient addresses in application logs.
     """
     smtp_host = os.environ.get("SMTP_HOST", "").strip()
     smtp_port = int(os.environ.get("SMTP_PORT", "587"))
@@ -248,22 +259,24 @@ def send_password_reset_email(to_email: str, reset_url: str, raw_token: str) -> 
                 f"If you did not request this, you can safely ignore this email."
             )
             with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                server.starttls()
+                server.starttls(context=ssl.create_default_context())
                 server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
             return "smtp"
-        except Exception as e:
-            print(f"[Auth] SMTP delivery failed ({e}); logging reset link to local console only.")
-
-    print("=" * 70)
-    print(f" [PASSWORD RESET - LOCAL CONSOLE] Recipient: {to_email}")
-    print(f" Reset Token (5 min TTL): {raw_token}")
-    print(f" Reset Link:               {reset_url}")
-    print("=" * 70)
-    return "console"
+        except Exception:
+            print("[Auth] Reset mail could not be delivered.")
+            return "delivery_failed"
+    return "mail_unconfigured"
 
 
 class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "SecureHealth"
+    sys_version = ""
+
+    def log_request(self, code="-", size="-"):
+        # Never log URL paths or query values containing patient IDs or reset tokens.
+        self.log_message("Request completed (%s)", code)
+
     def setup(self):
         super().setup()
         # Mitigate slowloris / stalled socket connections
@@ -297,8 +310,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         referer = self.headers.get("Referer", "").strip()
         if referer:
             return is_exact_allowed_origin(referer, PORT)
-        # Non-browser CLI/API clients (no Origin/Referer) authenticate via explicit Bearer header
-        return True
+        # Browsers using session cookies must identify the originating page.
+        return not self.headers.get("Cookie") or bool(
+            re.fullmatch(r"Bearer [^\s]+", self.headers.get("Authorization", ""), re.IGNORECASE))
 
     def extract_session_token(self) -> str:
         header = self.headers.get("Authorization", "")
@@ -346,7 +360,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         }
         safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
         safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
-        safe_user["hospital_id"] = safe_user.get("hospital_id") or "HOSP-METRO-01"
+
         safe_user["mfa_enabled"] = bool(safe_user.get("mfa_enabled", False))
         return safe_user
 
@@ -364,10 +378,20 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         )
         return {"user": safe_user, "token": raw_token, "cookie": self.build_session_cookie(raw_token, SESSION_TTL_SECONDS)}
 
+    def session_response(self, issued):
+        # Browser sessions are cookie-only. CLI callers without browser headers retain bearer support.
+        result = {"success": True, "user": issued["user"]}
+        if not any(self.headers.get(k) for k in ("Origin", "Referer", "Sec-Fetch-Site", "Cookie")):
+            result["token"] = issued["token"]
+        return result
+
     def require_role(self, *roles):
         user = self.authenticated_user()
         if not user:
             self.send_json(401, {"success": False, "message": "Sign in to continue"})
+            return None
+        if user.get("role") in ("doctor", "patient") and not user.get("hospital_id"):
+            self.send_json(403, {"success": False, "message": "Hospital assignment required."})
             return None
         if roles and user["role"] not in roles:
             self.send_json(403, {"success": False, "message": "Your account role cannot perform this action"})
@@ -377,9 +401,12 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
     def send_security_headers(self, cache_mode: str = "no-store"):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=(self)")
-        self.send_header("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; script-src-attr 'none'; "
+                         "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                         "connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; "
+                         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
         self.send_header("Cache-Control", cache_mode)
         if self.is_https_request():
             self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -421,21 +448,31 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        cache_mode = "no-cache" if content_type.startswith("text/html") else "private, max-age=300"
+        cache_mode = "no-store" if content_type.startswith("text/html") or os.path.basename(os.path.dirname(file_path)) == "qrcodes" else "no-cache"
         self.send_security_headers(cache_mode)
         self.send_cors_headers()
         self.end_headers()
         self.wfile.write(content)
 
-    def parse_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", 0))
-        if length > 0:
-            raw = self.rfile.read(length).decode("utf-8")
-            try:
-                return json.loads(raw)
-            except Exception:
-                return {}
-        return {}
+    def parse_body(self):
+        # Leave room for base64 encoding of a 5 MiB report.
+        lengths = self.headers.get_all("Content-Length", [])
+        raw_length = lengths[0] if lengths else "0"
+        if ("Transfer-Encoding" in self.headers or len(lengths) > 1 or
+                not raw_length.isascii() or not raw_length.isdecimal() or len(raw_length) > 10):
+            raise ValueError("Invalid message framing")
+        length = int(raw_length)
+        if length > 8 * 1024 * 1024:
+            raise OverflowError
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        return data
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -609,22 +646,23 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/readiness":
-            db_ok = bool(db_service.get_status().get("connected"))
-            bc_ok = bool(blockchain_ledger.check_live_ganache())
-            gm = _load_real_global_model_meta()
-            gm_ok = False
-            if gm.get("coefficients") and gm.get("global_model_hash"):
-                try:
-                    rec_h = hash_parameters(np.asarray(gm["coefficients"] + [gm.get("intercept", 0.0)], dtype=np.float64))
-                    gm_ok = (rec_h.lower() == str(gm["global_model_hash"]).lower())
-                except Exception:
-                    gm_ok = False
-            tls_ok = all(os.path.isfile(os.path.join(os.path.dirname(__file__), "..", "fl_core", "certs", fn)) for fn in ("ca.crt", "server.crt", "server.key"))
-            self.send_json(200 if db_ok else 503, {
-                "ready": bool(db_ok),
+            db_ok = db_service.probe_database()
+            try:
+                bc_ok = bool(blockchain_ledger.check_live_ganache())
+                registry_ok = bc_ok and blockchain_ledger.supports_immutable_publications()
+            except Exception:
+                bc_ok = registry_ok = False
+            issue = model_issue(_load_real_global_model_meta()) if HAS_RISK_MODEL else "engine"
+            tls_ok = all(os.path.isfile(os.path.join(os.path.dirname(__file__), "..", "fl_core", "certs", fn))
+                         for fn in ("ca.crt", "server.crt", "server.key"))
+            ready = bool(db_ok and registry_ok and not issue and tls_ok)
+            self.send_json(200 if ready else 503, {
+                "ready": ready,
                 "mysql_connected": db_ok,
                 "ganache_live": bc_ok,
-                "global_model_hash_valid": gm_ok,
+                "registry_abi_supported": registry_ok,
+                "global_model_hash_valid": issue is None,
+                "model_issue": issue,
                 "flower_tls_certs_present": tls_ok,
                 "demo_seed_active": (
                     (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower() in {"development", "dev", "local"}
@@ -695,6 +733,19 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             static_dir = os.path.join(os.path.dirname(__file__), "static")
             index_path = os.path.join(static_dir, "index.html")
             self.serve_file(index_path, "text/html")
+            return
+
+        # Public UI assets only. Generated patient QR files use the authorized route below.
+        asset_types = {
+            "/static/campus.png": "image/png",
+            "/static/utilities.css": "text/css",
+            "/static/portal.css": "text/css",
+            "/static/workflows.js": "text/javascript",
+            "/static/portal.js": "text/javascript",
+            "/static/html5-qrcode.min.js": "text/javascript",
+        }
+        if path in asset_types:
+            self.serve_file(os.path.join(os.path.dirname(__file__), "static", os.path.basename(path)), asset_types[path])
             return
 
         # Serve QR Codes
@@ -988,7 +1039,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             active_model = {
                 "active_round": adopted["round_number"] if adopted else 0,
                 "model_name": gm_meta.get("model", "No global model adopted yet") if adopted else "No global model adopted yet",
-                "accuracy": gm_meta.get("held_out_accuracy") if adopted else None,
+                "accuracy": gm_meta.get("held_out_accuracy") if adopted and adopted["global_model_hash"] == gm_meta.get("global_model_hash") else None,
                 "global_hash": adopted["global_model_hash"] if adopted else None,
                 "verified_hash_match": adopted["verified_hash_match"] if adopted else False,
                 "is_global": bool(adopted),
@@ -996,7 +1047,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             }
             latest_global = FL_STATE.get("latest_global_model", {})
             latest_round = int(gm_meta.get("round") or FL_STATE.get("total_rounds") or 0)
-            update_available = latest_round > active_model["active_round"]
+            update_available = bool(HAS_RISK_MODEL and not model_issue(gm_meta) and latest_round > active_model["active_round"])
             dismissed_round = DOCTOR_ACTIVE_MODELS.get(doc_email, {}).get("dismissed_round", -1)
             show_notification = update_available and (latest_round != dismissed_round)
 
@@ -1041,71 +1092,6 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "update_available": update_available,
                 "show_notification": show_notification,
                 "global_model_details": global_details
-            })
-            return
-
-        # API: Doctor Apply Global Model (verifies SHA-256 & persists into hospital's own SQLite DB!)
-        if path == "/api/doctor/apply-global-model":
-            doctor = self.require_role("doctor")
-            if not doctor:
-                return
-            gm_meta = _load_real_global_model_meta()
-            if not gm_meta or not gm_meta.get("coefficients"):
-                self.send_json(400, {"success": False, "message": "No global model has been aggregated yet."})
-                return
-            hid = doctor.get("hospital_id") or "HOSP-METRO-01"
-            vec = np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64)
-            recomputed = hash_parameters(vec)
-            expected = str(gm_meta.get("global_model_hash") or "")
-            hash_ok = bool(expected and recomputed.lower() == expected.lower())
-            if not hash_ok:
-                self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
-                return
-            latest_round = int(gm_meta.get("round") or 1)
-            hospital_db_manager.save_adopted_global_model(
-                hid, latest_round, recomputed,
-                {"coefficients": gm_meta["coefficients"], "intercept": gm_meta.get("intercept", 0.0)},
-                blockchain_tx_hash=gm_meta.get("blockchain_tx_hash"),
-                blockchain_block=gm_meta.get("blockchain_block"),
-                verified_hash_match=True,
-            )
-            new_model = {
-                "active_round": latest_round,
-                "model_name": gm_meta.get("model"),
-                "accuracy": gm_meta.get("held_out_accuracy"),
-                "global_hash": recomputed,
-                "tx_hash": gm_meta.get("blockchain_tx_hash"),
-                "blockchain_block": gm_meta.get("blockchain_block"),
-                "verified_hash_match": True,
-                "is_global": True,
-                "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            }
-            DOCTOR_ACTIVE_MODELS[doctor["email"]] = new_model
-            self.send_json(200, {
-                "success": True,
-                "active_model": new_model,
-                "message": f"Verified SHA-256 hash and saved Global Model Round #{latest_round} into {os.path.basename(hospital_db_manager.db_path(hid))}."
-            })
-            return
-
-        # API: Doctor Dismiss/Postpone Global Model Update
-        if path == "/api/doctor/dismiss-global-update":
-            doctor = self.require_role("doctor")
-            if not doctor:
-                return
-            doc_email = doctor["email"]
-            latest_round = FL_STATE.get("total_rounds", 0)
-            if doc_email not in DOCTOR_ACTIVE_MODELS:
-                DOCTOR_ACTIVE_MODELS[doc_email] = {
-                    "active_round": 0,
-                    "model_name": "Local Hospital Baseline Model",
-                    "accuracy": 74.5,
-                    "is_global": False
-                }
-            DOCTOR_ACTIVE_MODELS[doc_email]["dismissed_round"] = latest_round
-            self.send_json(200, {
-                "success": True,
-                "message": "Global Model update postponed. Continuing with current local model."
             })
             return
 
@@ -1217,10 +1203,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
         # API: Database Status & Health
         if path == "/api/db/status":
-            self.send_json(200, {
-                "success": True,
-                "db_status": db_service.get_status()
-            })
+            if not self.require_role("admin"):
+                return
+            self.send_json(200, {"success": True, "db_status": {"connected": db_service.probe_database()}})
             return
 
         # API: Admin Stats & System Audit
@@ -1253,16 +1238,99 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_POST(self):
+        if DEPLOYMENT_MODE in {"staging", "production"} and not db_service.probe_database():
+            self.send_json(503, {"success": False, "message": "Persistent storage unavailable."})
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if not self.verify_csrf_origin():
             self.send_json(403, {"success": False, "message": "Cross-origin request blocked."})
             return
-        body = self.parse_body()
+        try:
+            body = self.parse_body()
+        except OverflowError:
+            self.close_connection = True
+            self.send_json(413, {"success": False, "message": "Request too large."})
+            return
+        except (ValueError, RecursionError, TimeoutError):
+            self.close_connection = True
+            self.send_json(400, {"success": False, "message": "Expected a complete JSON object."})
+            return
 
         # ==========================================
         # 1. AUTHENTICATION & ACCOUNT SECURITY (MODULE 1)
         # ==========================================
+        # API: Doctor Apply Global Model (verifies SHA-256 & persists into hospital's own SQLite DB!)
+        if path == "/api/doctor/apply-global-model":
+            doctor = self.require_role("doctor")
+            if not doctor:
+                return
+            gm_meta = _load_real_global_model_meta()
+            if not gm_meta or not gm_meta.get("coefficients"):
+                self.send_json(400, {"success": False, "message": "No global model has been aggregated yet."})
+                return
+            if not HAS_RISK_MODEL or model_issue(gm_meta):
+                self.send_json(409, {"success": False, "message": "Only a non-simulation model with matching parameters can be adopted."})
+                return
+            hid = doctor.get("hospital_id")
+            if not hid:
+                self.send_json(403, {"success": False, "message": "Hospital assignment required."})
+                return
+            vec = np.asarray(gm_meta["coefficients"] + [gm_meta.get("intercept", 0.0)], dtype=np.float64)
+            recomputed = hash_parameters(vec)
+            expected = str(gm_meta.get("global_model_hash") or "")
+            hash_ok = bool(expected and recomputed.lower() == expected.lower())
+            if not hash_ok:
+                self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
+                return
+            latest_round = int(gm_meta.get("round") or 1)
+            hospital_db_manager.save_adopted_global_model(
+                hid, latest_round, recomputed,
+                {"coefficients": gm_meta["coefficients"], "intercept": gm_meta.get("intercept", 0.0)},
+                blockchain_tx_hash=gm_meta.get("blockchain_tx_hash"),
+                blockchain_block=gm_meta.get("blockchain_block"),
+                verified_hash_match=True,
+            )
+            new_model = {
+                "active_round": latest_round,
+                "model_name": gm_meta.get("model"),
+                "accuracy": gm_meta.get("held_out_accuracy"),
+                "global_hash": recomputed,
+                "tx_hash": gm_meta.get("blockchain_tx_hash"),
+                "blockchain_block": gm_meta.get("blockchain_block"),
+                "verified_hash_match": True,
+                "is_global": True,
+                "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            DOCTOR_ACTIVE_MODELS[doctor["email"]] = new_model
+            self.send_json(200, {
+                "success": True,
+                "active_model": new_model,
+                "message": f"Verified SHA-256 hash and saved Global Model Round #{latest_round} into {os.path.basename(hospital_db_manager.db_path(hid))}."
+            })
+            return
+
+        # API: Doctor Dismiss/Postpone Global Model Update
+        if path == "/api/doctor/dismiss-global-update":
+            doctor = self.require_role("doctor")
+            if not doctor:
+                return
+            doc_email = doctor["email"]
+            latest_round = FL_STATE.get("total_rounds", 0)
+            if doc_email not in DOCTOR_ACTIVE_MODELS:
+                DOCTOR_ACTIVE_MODELS[doc_email] = {
+                    "active_round": 0,
+                    "model_name": "Local Hospital Baseline Model",
+                    "accuracy": None,
+                    "is_global": False
+                }
+            DOCTOR_ACTIVE_MODELS[doc_email]["dismissed_round"] = latest_round
+            self.send_json(200, {
+                "success": True,
+                "message": "Global Model update postponed. Continuing with current local model."
+            })
+            return
+
         # API: Dynamic Hospital Membership, Quorum, Appeals, Key Rotation & Candidate Acceptance
         if path == "/api/governance/hospitals":
             admin = self.require_role("admin")
@@ -1917,10 +1985,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not user:
                 return
             hid = user.get("hospital_id") or "HOSP-METRO-01"
+            if not isinstance(body, dict) or any(type(body.get(field)) is not bool
+                    for field in ("research_consent", "record_sharing_consent")):
+                self.send_json(400, {"success": False, "message": "Both consent choices must be true or false."})
+                return
             consent = hospital_db_manager.set_patient_consent(
                 hid, user["id"],
-                research_consent=bool(body.get("research_consent", False)),
-                record_sharing_consent=bool(body.get("record_sharing_consent", False)),
+                research_consent=body["research_consent"],
+                record_sharing_consent=body["record_sharing_consent"],
                 consent_version=str(body.get("consent_version", "1.0")),
             )
             db_service.save_audit_log(
@@ -2023,6 +2095,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/login":
+            if not all(isinstance(body.get(field), str) for field in ('email', 'password')):
+                self.send_json(400, {"success": False, "message": "Complete the required fields."})
+                return
             ip = self.client_ip()
             email = body.get("email", "").strip().lower()
             password = body.get("password", "")
@@ -2103,7 +2178,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 })
                 return
 
+            if user.get("role") in ("patient", "doctor") and not user.get("hospital_id"):
+                self.send_json(403, {"success": False, "message": "Contact your hospital to confirm your assignment."})
+                return
             issued = self._issue_session(user)
+            if not db_service.get_session(hash_session_token(issued["token"])):
+                self.send_json(503, {"success": False, "message": "Could not persist the session. Try again."})
+                return
             db_service.save_audit_log(
                 record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
                 action="AUTH_LOGIN_SUCCESS",
@@ -2113,7 +2194,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             )
             self.send_json(
                 200,
-                {"success": True, "user": issued["user"], "token": issued["token"]},
+                self.session_response(issued),
                 extra_headers=[("Set-Cookie", issued["cookie"])],
             )
             return
@@ -2162,7 +2243,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             db_service.consume_mfa_challenge(challenge_hash)
             login_rate_limiter.record_success(ip, user.get("email", ""))
             db_service.clear_db_login_lockout(user["id"])
+            if user.get("role") in ("patient", "doctor") and not user.get("hospital_id"):
+                self.send_json(403, {"success": False, "message": "Contact your hospital to confirm your assignment."})
+                return
             issued = self._issue_session(user)
+            if not db_service.get_session(hash_session_token(issued["token"])):
+                self.send_json(503, {"success": False, "message": "Could not persist the session. Try again."})
+                return
             db_service.save_audit_log(
                 record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
                 action="AUTH_LOGIN_MFA_RECOVERY" if used_recovery else "AUTH_LOGIN_MFA_SUCCESS",
@@ -2172,7 +2259,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             )
             self.send_json(
                 200,
-                {"success": True, "user": issued["user"], "token": issued["token"], "used_recovery_code": used_recovery},
+                {**self.session_response(issued), "used_recovery_code": used_recovery},
                 extra_headers=[("Set-Cookie", issued["cookie"])],
             )
             return
@@ -2311,7 +2398,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     expires_at = time.time() + RESET_TOKEN_TTL_SECONDS
                     db_service.create_password_reset_token(token_hash, user["id"], expires_at)
                     base_url = get_public_base_url(PORT)
-                    reset_url = f"{base_url}/?reset_token={raw_token}"
+                    reset_url = f"{base_url}/#reset_token={raw_token}"
                     mode = send_password_reset_email(email, reset_url, raw_token)
                     db_service.save_audit_log(
                         record_uuid=f"RST-{secrets.token_hex(4).upper()}",
@@ -2373,6 +2460,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/register":
+            if not all(isinstance(body.get(field), str) for field in ('name', 'email', 'password', 'hospital_name')):
+                self.send_json(400, {"success": False, "message": "Complete the required fields."})
+                return
             email = body.get("email", "").strip().lower()
             name = body.get("name", "").strip()
             password = body.get("password", "")
@@ -2394,7 +2484,15 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 )
                 self.send_json(202, {"success": True, "message": "Registration received. If eligible, you can sign in with your credentials."})
                 return
-            created = db_service.create_user(name=name, email=email, password_hash=hash_password(password), role="patient", hospital_name=hospital_name)
+            matches = [h for h in db_service.get_all_hospitals()
+                       if h["hospital_name"].strip().casefold() == hospital_name.casefold()]
+            if len(matches) != 1 or not matches[0].get("hospital_id"):
+                self.send_json(400, {"success": False, "message": "Enter the registered hospital name or contact your hospital."})
+                return
+            hospital = matches[0]
+            created = db_service.create_user(name=name, email=email, password_hash=hash_password(password),
+                                             role="patient", hospital_id=hospital["hospital_id"],
+                                             hospital_name=hospital["hospital_name"])
             db_service.save_audit_log(
                 record_uuid=f"REG-{secrets.token_hex(4).upper()}",
                 action="AUTH_REGISTER",
@@ -2410,6 +2508,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if token:
                 token_hash = hash_session_token(token)
                 session = db_service.get_session(token_hash)
+                if not db_service.delete_session(token_hash):
+                    self.send_json(503, {"success": False, "message": "Could not confirm session revocation."})
+                    return
                 if session:
                     db_service.save_audit_log(
                         record_uuid=f"AUTH-{secrets.token_hex(4).upper()}",
@@ -2418,7 +2519,6 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         details="User signed out; session revoked.",
                         performed_by=session.get("user_id"),
                     )
-                db_service.delete_session(token_hash)
             clear_cookie = self.build_session_cookie("", 0)
             self.send_json(200, {"success": True}, extra_headers=[("Set-Cookie", clear_cookie)])
             return
@@ -2445,7 +2545,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     cp=body.get("cp"),
                     restecg=body.get("restecg"),
                     oldpeak=body.get("oldpeak"),
+                    require_checked_model=True,
                 )
+            except ModelUnavailable as error:
+                self.send_json(503, {"success": False, "message": str(error)})
+                return
             except (TypeError, ValueError) as error:
                 self.send_json(400, {"success": False, "message": str(error)})
                 return
@@ -3558,11 +3662,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
 class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
 
 def run_server():
+    if DEPLOYMENT_MODE in {"staging", "production"} and not db_service.probe_database():
+        raise RuntimeError("Persistent database unavailable. Refusing to start.")
     recovered_jobs = fl_job_manager.recover_interrupted_jobs()
     if recovered_jobs:
         print(f" [*] Recovered {len(recovered_jobs)} interrupted FL job(s): {recovered_jobs}")

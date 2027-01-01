@@ -133,6 +133,37 @@ def _build_clinical_notes(age, bp, chol, max_hr, fbs, angina, oldpeak, risk_pct,
     return notes
 
 
+class ModelUnavailable(Exception):
+    """The requested global model cannot be used for research screening."""
+
+
+def model_issue(model):
+    """Local consistency check only. Does not authenticate the publisher."""
+    import hashlib
+    if not isinstance(model, dict) or not model:
+        return "missing"
+    if "simulation_only" not in model:
+        return "missing_mode"
+    if model["simulation_only"] is not False:
+        return "simulation"
+    weights = model.get("coefficients")
+    if (model.get("features") != UCI_13_FEATURES or not isinstance(weights, list)
+            or len(weights) != len(UCI_13_FEATURES)):
+        return "schema"
+    values = weights + [model.get("intercept")]
+    try:
+        if not all(type(v) in (float, int) and math.isfinite(v) for v in values):
+            return "parameters"
+        digest = "0x" + hashlib.sha256(np.asarray(values, dtype=np.float64).tobytes()).hexdigest()
+    except (ValueError, OverflowError, TypeError):
+        return "parameters"
+    if not model.get("global_model_hash"):
+        return "missing_hash"
+    if str(model["global_model_hash"]).lower() != digest:
+        return "hash_mismatch"
+    return None
+
+
 def predict_with_global_model(
     age,
     resting_bp,
@@ -144,6 +175,7 @@ def predict_with_global_model(
     cp=None,
     restecg=None,
     oldpeak=None,
+    *, require_checked_model=False,
 ) -> Dict[str, Any]:
     """Runs live inference using the saved CKKS + DP-SGD Federated Global Model."""
     try:
@@ -203,6 +235,8 @@ def predict_with_global_model(
             raise ValueError("ST depression (oldpeak) must be between -3 and 10.")
 
     global_model = _load_global_model()
+    if require_checked_model and model_issue(global_model):
+        raise ModelUnavailable("Research screening is unavailable. Ask the administrator to check the global model.")
     if global_model is None:
         return predict_risk(age_v, bp_v, chol_v, hr_v, angina_v)
 
