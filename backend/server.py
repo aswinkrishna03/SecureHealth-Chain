@@ -41,6 +41,8 @@ for _path in (os.path.join(_backend_dir, ".env"), os.path.join(_backend_dir, "..
         load_dotenv(_path, override=False, interpolate=False)
         break
 DEPLOYMENT_MODE = check_deployment(os.environ)
+if os.getenv("SHC_IDENTITY_AUDIT") == "1":
+    raise RuntimeError("Read-only identity audit settings cannot start the portal.")
 
 from services.crypto_service import calculate_ehr_hash
 from services.qr_service import generate_ehr_qr_code
@@ -53,6 +55,8 @@ from services.model_lifecycle import model_lifecycle
 from services.fl_job_manager import fl_job_manager
 from services.identity_reconciliation import identity_reconciliation
 from services.fhir_service import ehr_to_fhir_bundle, parse_fhir_bundle_to_ehr
+from services.anchor_outbox import AnchorOutboxWorker
+from services.runtime_infra import emit_json_log, request_metrics
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -124,14 +128,29 @@ DOCTOR_LOCAL_UPDATES: Dict[str, Dict[str, Any]] = {}
 DOCTOR_ACTIVE_MODELS: Dict[str, Dict[str, Any]] = {}
 HOSPITAL_MODEL_WEIGHTS: Dict[str, Dict[str, Any]] = {}  # Verified real DP-noised vectors pending FedAvg (no raw data)
 
-# Synchronize demo seal whose database record and ledger hash match each other.
-demo_record = db_service.get_ehr_record("EHR-DEMO-001")
+def confirmed_ehr_tx(result):
+    return result.get("tx_hash") if result.get("on_chain") is True else None
+
+
+anchor_outbox_worker = AnchorOutboxWorker(
+    hospital_db_manager=hospital_db_manager,
+    blockchain_ledger=blockchain_ledger,
+    audit_callback=lambda **kw: db_service.save_audit_log(**kw),
+    poll_interval_seconds=float(os.getenv("OUTBOX_POLL_SECONDS", "15")),
+)
+
+
+# An old demo row must never initiate a transaction during an unseeded startup.
+demo_record = None
+if (DEPLOYMENT_MODE == "development" and os.getenv("ENABLE_DEMO_SEED") == "1"
+        and os.getenv("DISABLE_DEMO_SEED") != "1"):
+    demo_record = db_service.get_ehr_record("EHR-DEMO-001")
 if demo_record:
     demo_record["record_hash"] = calculate_ehr_hash(
         demo_record["patient_id"], demo_record["hospital_name"], demo_record["diagnosis"], demo_record["clinical_metrics"]
     )
     demo_chain_receipt = blockchain_ledger.register_ehr_record("EHR-DEMO-001", demo_record["record_hash"])
-    demo_record["blockchain_tx_hash"] = demo_chain_receipt["tx_hash"]
+    demo_record["blockchain_tx_hash"] = confirmed_ehr_tx(demo_chain_receipt)
     demo_record["qr_code_url"] = generate_ehr_qr_code(demo_record)
     db_service.save_ehr_record(demo_record)
 
@@ -222,7 +241,7 @@ def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system,
 
     record_hash = calculate_ehr_hash(patient["id"], hospital_name, diagnosis, clinical_metrics)
     ledger_receipt = blockchain_ledger.register_ehr_record(record_uuid, record_hash)
-    tx_hash = ledger_receipt["tx_hash"]
+    tx_hash = confirmed_ehr_tx(ledger_receipt)
     created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     record = {
         "record_uuid": record_uuid, "patient_id": patient["id"], "doctor_id": doctor["id"],
@@ -237,8 +256,8 @@ def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system,
     EHR_RECORDS_DB[record_uuid] = record
     AUDIT_LOGS.append({
         "id": len(AUDIT_LOGS) + 1, "record_uuid": record_uuid, "action": "EHR_HASH_SEALED_LOCAL",
-        "status": "VERIFIED_AUTHENTIC", "timestamp": created_at,
-        "details": f"Imported from {source_system}; local demo-ledger transaction {tx_hash[:16]}...",
+        "status": "VERIFIED_AUTHENTIC" if tx_hash else "UNANCHORED", "timestamp": created_at,
+        "details": f"Imported from {source_system}. " + ("Anchored" if tx_hash else "Local only (unanchored)"),
     })
     return record
 
@@ -434,10 +453,24 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_json(self, status_code: int, data: Dict[str, Any], extra_headers: List = None):
+        req_id = getattr(self, "_request_id", None) or secrets.token_hex(8)
+        started = getattr(self, "_request_started_at", None)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2) if started else 0.0
+        request_metrics.record(status_code, latency_ms)
+        emit_json_log(
+            "http_request",
+            level="WARN" if status_code >= 400 else "INFO",
+            request_id=req_id,
+            method=getattr(self, "command", ""),
+            path=urllib.parse.urlparse(getattr(self, "path", "")).path,
+            status=status_code,
+            latency_ms=latency_ms,
+        )
         response = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response)))
+        self.send_header("X-Request-ID", req_id)
         self.send_security_headers("no-store")
         self.send_cors_headers()
         if extra_headers:
@@ -482,6 +515,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         return data
 
     def do_GET(self):
+        self._request_id = (self.headers.get("X-Request-ID") or secrets.token_hex(8))[:64]
+        self._request_started_at = time.perf_counter()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -740,7 +775,34 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
         if path == "/api/health":
-            self.send_json(200, {"status": "ok", "service": "securehealth-chain-central", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            self.send_json(200, {
+                "status": "ok",
+                "service": "securehealth-chain-central",
+                "rate_limit_backend": login_rate_limiter.backend_name,
+                "outbox_worker_enabled": os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+            return
+
+        if path == "/api/metrics":
+            if not self.require_role("admin"):
+                return
+            self.send_json(200, {
+                "success": True,
+                "metrics": request_metrics.snapshot(),
+                "rate_limit_backend": login_rate_limiter.backend_name,
+            })
+            return
+
+        if path == "/api/ehr/outbox":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            q_params = urllib.parse.parse_qs(parsed.query)
+            hid = user.get("hospital_id") if user["role"] == "doctor" else q_params.get("hospital_id", ["HOSP-METRO-01"])[0]
+            st_filter = q_params.get("status", [None])[0]
+            entries = hospital_db_manager.list_outbox_entries(hid, status=st_filter)
+            self.send_json(200, {"success": True, "hospital_id": hid, "entries": entries})
             return
 
         if path == "/api/readiness":
@@ -983,6 +1045,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 restricted = hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
                 if restricted:
                     records = [r for r in records if int(r.get("patient_id") or -1) not in restricted]
+            max_rpc = int(os.getenv("EHR_LIST_MAX_ANCHOR_RPC", "10"))
+            anchor_states = blockchain_ledger.confirm_ehr_anchors_batch(records, max_rpc=max_rpc)
+            records = [dict(record, on_chain=state) for record, state in zip(records, anchor_states)]
             self.send_json(200, {"success": True, "hospital_id": hid, "isolated_db": os.path.basename(hospital_db_manager.db_path(hid)), "records": records})
             return
 
@@ -1280,7 +1345,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "contract_address": blockchain_ledger.contract_address,
                 "is_live_ganache": is_ganache,
                 "transactions_recorded_on_ganache": is_ganache,
-                "consensus_protocol": "Ethereum EVM (Ganache Live Network ID 5777)" if is_ganache else "In-memory resilient fallback",
+                "consensus_protocol": "Local Dev Chain (Ganache)" if is_ganache else "Local Fallback Ledger",
                 "total_blocks": len(blocks),
                 "blocks": blocks
             })
@@ -1297,9 +1362,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/blockchain/status":
             is_live = blockchain_ledger.check_live_ganache()
             latest_block = 0
+            network_id = None
             if is_live and blockchain_ledger.w3:
                 try:
                     latest_block = blockchain_ledger.w3.eth.block_number
+                    network_id = int(blockchain_ledger.w3.net.version)
                 except Exception:
                     pass
             else:
@@ -1308,10 +1375,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "success": True,
                 "is_live_ganache": is_live,
                 "contract_address": blockchain_ledger.contract_address,
-                "network_id": 5777 if is_live else "local-in-memory",
+                "network_id": network_id if is_live else "local-in-memory",
                 "latest_block_number": latest_block,
-                "rpc_url": "http://127.0.0.1:7545" if is_live else None,
-                "consensus": "Ethereum EVM (Ganache Live)" if is_live else "In-memory demo ledger"
+                "rpc_url": None,  # RPC URLs may contain provider credentials.
+                "consensus": "Local Dev Chain (Ganache)" if is_live else "Local Fallback Ledger"
             })
             return
 
@@ -1352,6 +1419,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_POST(self):
+        self._request_id = (self.headers.get("X-Request-ID") or secrets.token_hex(8))[:64]
+        self._request_started_at = time.perf_counter()
         if DEPLOYMENT_MODE in {"staging", "production"} and not db_service.probe_database():
             self.send_json(503, {"success": False, "message": "Persistent storage unavailable."})
             return
@@ -2115,12 +2184,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             new_uuid = f"EHR-FHIR-{secrets.token_hex(4).upper()}"
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            # Keep the hospital's authoritative local patient name; never overwrite from external bundle.
+            authoritative_name = pat.get("name")
             rec_hash = calculate_ehr_hash(patient_id, user.get("hospital_name") or hid, parsed_ehr["diagnosis"], parsed_ehr["clinical_metrics"])
             record = {
                 "record_uuid": new_uuid,
                 "patient_id": patient_id,
                 "doctor_id": user["id"],
-                "patient_name": parsed_ehr["patient_name"] or pat.get("name"),
+                "patient_name": authoritative_name,
                 "doctor_name": str(user.get("name") or user.get("email") or "doctor"),
                 "doctor_specialty": user.get("specialty") or "",
                 "doctor_license": user.get("license_number") or "",
@@ -2130,20 +2201,47 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "clinical_metrics": parsed_ehr["clinical_metrics"],
                 "record_hash": rec_hash,
                 "blockchain_tx_hash": None,
+                "on_chain": False,
                 "qr_code_url": None,
                 "version": 1,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             }
-            hospital_db_manager.save_ehr(hid, record, change_note="Imported from HL7 FHIR R4 Bundle")
+            saved_record, is_duplicate = hospital_db_manager.save_ehr_with_fhir_import(
+                hospital_id=hid,
+                record=record,
+                bundle_fingerprint=parsed_ehr["bundle_fingerprint"],
+                bundle_id=parsed_ehr.get("bundle_id") or "",
+                source_patient_name=parsed_ehr.get("source_patient_name") or "",
+                observations=parsed_ehr.get("observations") or [],
+                change_note="Imported from HL7 FHIR R4 Bundle (subject & UCUM validated)",
+            )
+            if is_duplicate:
+                self.send_json(200, {
+                    "success": True,
+                    "duplicate": True,
+                    "record": saved_record,
+                    "message": "Duplicate FHIR Bundle already imported for this patient; existing record returned.",
+                })
+                return
             db_service.save_audit_log(
-                record_uuid=new_uuid,
+                record_uuid=saved_record["record_uuid"],
                 action="FHIR_BUNDLE_IMPORTED",
                 status="COMPLETED",
-                details=f"Imported FHIR R4 Bundle into {hid} (source_hash={parsed_ehr['source_record_hash'][:18]})",
+                details=(
+                    f"Imported FHIR R4 Bundle into {hid} "
+                    f"(observations={len(parsed_ehr.get('observations') or [])}, "
+                    f"fingerprint={parsed_ehr['bundle_fingerprint'][:16]})"
+                ),
                 performed_by=user["id"],
             )
-            self.send_json(201, {"success": True, "record": record})
+            self.send_json(201, {
+                "success": True,
+                "duplicate": False,
+                "record": saved_record,
+                "observations": parsed_ehr.get("observations") or [],
+                "source_patient_name": parsed_ehr.get("source_patient_name") or "",
+            })
             return
 
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
@@ -3157,20 +3255,22 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 doctor_id=anchor_doc_id,
                 hospital_id=hid,
             )
+            report_tx = confirmed_ehr_tx(bc_res)
             try:
                 report = hospital_db_manager.save_report(
                     hospital_id=hid, report_uuid=report_uuid, patient_id=patient_id,
                     original_filename=filename, content_bytes=raw_bytes, content_type=content_type,
                     report_type=report_type, notes=notes, uploaded_by=user["id"],
-                    blockchain_tx_hash=bc_res.get("tx_hash"),
+                    blockchain_tx_hash=report_tx,
                 )
             except ValueError as err:
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
             db_service.save_audit_log(
-                record_uuid=report_uuid, action="PATIENT_REPORT_UPLOADED", status="VERIFIED_AUTHENTIC",
-                details=f"Stored in isolated hospital uploads ({hid}); SHA-256 hash anchored on-chain.",
-                performed_by=user["id"], tx_hash=bc_res.get("tx_hash"),
+                record_uuid=report_uuid, action="PATIENT_REPORT_UPLOADED",
+                status="VERIFIED_AUTHENTIC" if report_tx else "UNANCHORED",
+                details=f"Stored in isolated hospital uploads ({hid}).",
+                performed_by=user["id"], tx_hash=report_tx,
             )
             self.send_json(201, {"success": True, "report": report})
             return
@@ -3206,17 +3306,16 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
             record_uuid = f"EHR-{str(uuid.uuid4())[:8].upper()}"
             record_hash = calculate_ehr_hash(patient_id, hospital_name, diagnosis, clinical_metrics)
-            bc_result = blockchain_ledger.register_ehr_record(record_uuid, record_hash, doctor_id=get_doctor_chain_id(user), hospital_id=hid)
-            tx_hash = bc_result.get("tx_hash")
-
+            idem_key = str(body.get("idempotency_key") or self.headers.get("Idempotency-Key") or "").strip() or None
+            doctor_chain_id = get_doctor_chain_id(user)
             qr_url = generate_ehr_qr_code({
                 "record_uuid": record_uuid,
                 "patient_id": patient_id,
                 "record_hash": record_hash,
-                "blockchain_tx_hash": tx_hash
+                "blockchain_tx_hash": None,
             })
 
-            new_record = {
+            draft_record = {
                 "record_uuid": record_uuid,
                 "patient_id": patient_id,
                 "doctor_id": doctor_id,
@@ -3229,24 +3328,31 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "diagnosis": diagnosis,
                 "clinical_metrics": clinical_metrics,
                 "record_hash": record_hash,
-                "blockchain_tx_hash": tx_hash,
+                "blockchain_tx_hash": None,
+                "on_chain": False,
                 "qr_code_url": qr_url,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
             }
-            # Stored strictly inside this hospital's physically isolated EHR database
-            hospital_db_manager.save_ehr(hid, new_record)
-            EHR_RECORDS_DB[record_uuid] = new_record
-
-            db_service.save_audit_log(
-                record_uuid=record_uuid,
-                action="EHR_HASH_SEALED_ON_CHAIN",
-                status="VERIFIED_AUTHENTIC",
-                details=f"Stored in isolated DB {os.path.basename(hospital_db_manager.db_path(hid))}; hash anchored on block #{bc_result.get('block_number')}.",
-                performed_by=doctor_id,
-                tx_hash=tx_hash
+            # 1) Atomic local transaction: EHR v1 + version history + ehr_outbox entry
+            new_record, outbox_entry, replayed = hospital_db_manager.save_ehr_with_outbox(
+                hid, draft_record, doctor_chain_id=doctor_chain_id, idempotency_key=idem_key,
             )
+            if replayed:
+                self.send_json(200, {"success": True, "replayed": True, "record": new_record, "outbox": outbox_entry})
+                return
 
-            self.send_json(201, {"success": True, "record": new_record})
+            # 2) Immediate best-effort dispatch (leaves PENDING/FAILED for retry worker if chain is down/reverted)
+            dispatched = anchor_outbox_worker.process_hospital(hid, limit=1, only_outbox_id=outbox_entry["id"])
+            ob_result = dispatched[0] if dispatched else outbox_entry
+            if ob_result.get("status") == "ANCHORED" and ob_result.get("tx_hash"):
+                new_record["blockchain_tx_hash"] = ob_result["tx_hash"]
+                new_record["on_chain"] = True
+            else:
+                new_record["blockchain_tx_hash"] = None
+                new_record["on_chain"] = False
+            EHR_RECORDS_DB[new_record["record_uuid"]] = new_record
+
+            self.send_json(201, {"success": True, "replayed": False, "record": new_record, "outbox": ob_result})
             return
 
         if path == "/api/ehr/update":
@@ -3264,32 +3370,53 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             change_note = str(body.get("change_note", "Updated clinical findings")).strip()
             new_hash = calculate_ehr_hash(existing["patient_id"], existing["hospital_name"], diagnosis, clinical_metrics)
             next_ver = int(existing.get("version") or 1) + 1
-            bc_result = blockchain_ledger.register_ehr_record(
-                f"{record_uuid}-V{next_ver}", new_hash,
-                doctor_id=get_doctor_chain_id(user), hospital_id=hid,
-            )
-            tx_hash = bc_result.get("tx_hash")
+            idem_key = str(body.get("idempotency_key") or self.headers.get("Idempotency-Key") or "").strip() or None
             qr_url = generate_ehr_qr_code({
                 "record_uuid": record_uuid,
                 "version": next_ver,
                 "patient_id": existing["patient_id"],
                 "record_hash": new_hash,
-                "blockchain_tx_hash": tx_hash,
+                "blockchain_tx_hash": None,
             })
-            updated = hospital_db_manager.update_ehr(
-                hid, record_uuid, diagnosis, clinical_metrics, new_hash, tx_hash, qr_url,
-                user["id"], user["name"], change_note,
+            updated, outbox_entry, replayed = hospital_db_manager.update_ehr_with_outbox(
+                hid, record_uuid, diagnosis, clinical_metrics, new_hash, qr_url,
+                user["id"], user["name"], get_doctor_chain_id(user),
+                idempotency_key=idem_key, change_note=change_note,
             )
+            if updated is None or outbox_entry is None:
+                self.send_json(404, {"success": False, "message": "Record not found in your hospital database."})
+                return
+            if replayed:
+                self.send_json(200, {"success": True, "replayed": True, "record": updated, "outbox": outbox_entry})
+                return
+            dispatched = anchor_outbox_worker.process_hospital(hid, limit=1, only_outbox_id=outbox_entry["id"])
+            ob_result = dispatched[0] if dispatched else outbox_entry
+            if ob_result.get("status") == "ANCHORED" and ob_result.get("tx_hash"):
+                updated["blockchain_tx_hash"] = ob_result["tx_hash"]
+                updated["on_chain"] = True
+            else:
+                updated["blockchain_tx_hash"] = None
+                updated["on_chain"] = False
             EHR_RECORDS_DB[record_uuid] = updated
-            db_service.save_audit_log(
-                record_uuid=record_uuid,
-                action="EHR_RECORD_UPDATED",
-                status="VERIFIED_AUTHENTIC",
-                details=f"Updated to v{next_ver} by {user['name']}; new hash sealed on block #{bc_result.get('block_number')}.",
-                performed_by=user["id"],
-                tx_hash=tx_hash,
-            )
-            self.send_json(200, {"success": True, "record": updated})
+            self.send_json(200, {"success": True, "replayed": False, "record": updated, "outbox": ob_result})
+            return
+
+        if path == "/api/ehr/outbox/retry":
+            user = self.require_role("admin", "doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id") if user["role"] == "doctor" else str(body.get("hospital_id") or "HOSP-METRO-01")
+            try:
+                outbox_id = int(body.get("outbox_id"))
+            except (TypeError, ValueError):
+                self.send_json(400, {"success": False, "message": "Valid integer outbox_id is required."})
+                return
+            reset_row = hospital_db_manager.reset_outbox_entry_for_retry(hid, outbox_id)
+            if not reset_row:
+                self.send_json(404, {"success": False, "message": "Retryable outbox entry not found for this hospital."})
+                return
+            dispatched = anchor_outbox_worker.process_hospital(hid, limit=1, only_outbox_id=outbox_id)
+            self.send_json(200, {"success": True, "outbox": dispatched[0] if dispatched else reset_row})
             return
 
         # ==========================================
@@ -3325,6 +3452,15 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             ver = int(record.get("version") or 1)
             chain_key = record_uuid if ver <= 1 else f"{record_uuid}-V{ver}"
             bc_result = blockchain_ledger.verify_ehr_record(chain_key, recomputed_hash)
+            anchor = blockchain_ledger.confirm_ehr_anchor(record)
+            if anchor is not True or bc_result.get("on_chain") is not True:
+                status = "UNANCHORED" if anchor is False else "UNCONFIRMED"
+                db_service.save_audit_log(record_uuid=record_uuid, action="VERIFICATION_CHECK",
+                                          status=status, details="No confirmed chain match.",
+                                          performed_by=viewer["id"] if viewer else None)
+                self.send_json(200, {"success": True, "is_authentic": False, "status": status,
+                                     "record_uuid": record_uuid, "blockchain_details": {"exists": False}})
+                return
             is_authentic = bc_result.get("is_valid", False)
 
             db_service.save_audit_log(
@@ -3333,7 +3469,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 status="VERIFIED_AUTHENTIC" if is_authentic else "TAMPER_DETECTED",
                 details=f"Local ledger block #{bc_result.get('block_number')}: " + ("Hash matched" if is_authentic else "Hash mismatch; record contents differ from the sealed value"),
                 performed_by=viewer["id"] if viewer else None,
-                tx_hash=bc_result.get("tx_hash")
+                tx_hash=record["blockchain_tx_hash"]
             )
 
             self.send_json(200, {
@@ -3344,7 +3480,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "patient_name": record.get("patient_name", "Patient"),
                 "hospital_name": record.get("hospital_name"),
                 "diagnosis": record.get("diagnosis"),
-                "blockchain_tx_hash": bc_result.get("tx_hash", record.get("blockchain_tx_hash")),
+                "blockchain_tx_hash": record["blockchain_tx_hash"],
                 "block_number": bc_result.get("block_number"),
                 "stored_hash": bc_result.get("stored_hash", record["record_hash"]),
                 "recomputed_hash": recomputed_hash,
@@ -3943,9 +4079,10 @@ def run_server():
     recovered_jobs = fl_job_manager.recover_interrupted_jobs()
     if recovered_jobs:
         print(f" [*] Recovered {len(recovered_jobs)} interrupted FL job(s): {recovered_jobs}")
-    server_address = ("127.0.0.1", PORT)
+    server_address = (os.getenv("SERVER_HOST", "127.0.0.1"), PORT)
     httpd = ThreadedSecureHealthServer(server_address, SecureHealthHandler)
     stat = db_service.get_status()
+    print(f" [*] Listening on {httpd.server_address[0]}:{httpd.server_address[1]}")
     print("=" * 70)
     print(" [*] SECUREHEALTH CHAIN: PLATFORM SERVER RUNNING (THREADED)")
     print(f" [*] Access Web Application at: {get_public_base_url(PORT)}")
@@ -3957,7 +4094,7 @@ def run_server():
         print(f"     -> Operating in zero-setup in-memory fallback mode.")
     is_live_bc = blockchain_ledger.check_live_ganache()
     if is_live_bc and blockchain_ledger.w3:
-        print(f" [*] Blockchain Network:        LIVE Ethereum (Ganache: http://127.0.0.1:7545)")
+        print(f" [*] Blockchain Network:        Local Dev Chain (Ganache)")
         print(f" [*] Smart Contract:            {blockchain_ledger.contract_address}")
         print(f" [*] Current Ethereum Block:    #{blockchain_ledger.w3.eth.block_number}")
     else:
@@ -3969,12 +4106,18 @@ def run_server():
     ):
         print(" [*] Demo Seed Mode ACTIVE (explicit local dev opt-in)")
     else:
-        print(" [*] Production Seed Mode: Demo accounts disabled.")
+        print(" [*] Demo accounts disabled.")
+    if os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"):
+        anchor_outbox_worker.start()
+        print(f" [*] Anchor Outbox Worker:      active (poll={anchor_outbox_worker.poll_interval_seconds}s)")
+    print(f" [*] Rate Limit Backend:        {login_rate_limiter.backend_name}")
     print("=" * 70)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] Server shutdown.")
+    finally:
+        anchor_outbox_worker.stop()
 
 if __name__ == "__main__":
     run_server()

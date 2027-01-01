@@ -97,7 +97,7 @@
                     <p class="text-sm font-semibold text-white">Two-Factor Verification</p>
                     <p class="text-xs text-slate-400">Enter the 6-digit authenticator code or a recovery code.</p>
                 </div>
-                <input id="mfa-code" type="text" maxlength="12" required autocomplete="one-time-code" placeholder="000000 or XXXX-XXXX" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-3 text-white text-center text-base tracking-[0.2em] font-mono focus:outline-none transition" />
+                <input id="mfa-code" aria-label="Two-factor authentication code" type="text" maxlength="12" required autocomplete="one-time-code" placeholder="000000 or XXXX-XXXX" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-3 text-white text-center text-base tracking-[0.2em] font-mono focus:outline-none transition" />
                 <p id="mfa-error" role="alert" class="hidden text-xs text-rose-400 bg-rose-950/40 border border-rose-800 p-2.5 rounded-xl"></p>
                 <button id="mfa-submit" class="w-full bg-gradient-to-r from-[#0381FE] to-[#1428A0] hover:from-blue-600 hover:to-indigo-700 text-white font-bold rounded-xl py-2.5 text-sm shadow-lg transition">
                     Verify & Sign In
@@ -277,7 +277,7 @@
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
                                 <label class="block text-slate-400 mb-1">Report Type</label>
-                                <select id="rpt-type" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none">
+                                <select id="rpt-type" aria-label="Medical report type" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none">
                                     <option value="Lab Report">Lab Report</option>
                                     <option value="ECG / Cardiology">ECG / Cardiology</option>
                                     <option value="Imaging / Scan">Imaging / Scan</option>
@@ -290,7 +290,7 @@
                                 <input id="rpt-file" type="file" required accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" class="w-full text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 text-xs" />
                             </div>
                         </div>
-                        <input id="rpt-notes" type="text" placeholder="Optional notes" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        <input id="rpt-notes" aria-label="Optional report notes" type="text" placeholder="Optional notes" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                         <div class="flex items-center justify-between">
                             <span id="rpt-status" class="text-xs text-slate-400"></span>
                             <button type="submit" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition">Upload Report</button>
@@ -491,7 +491,7 @@
                                 <label class="text-xs font-semibold text-slate-300">Differential Privacy Budget (&epsilon; Epsilon)</label>
                                 <span id="dp-epsilon-display" class="text-xs font-mono font-bold text-blue-400 bg-blue-950/80 px-2 py-0.5 rounded border border-blue-800">&epsilon; = 1.0</span>
                             </div>
-                            <input type="range" id="edge-dp-epsilon" min="0.2" max="3.0" step="0.1" value="1.0" data-input="updateEpsilonPreview1"  class="w-full h-2 bg-slate-950 rounded-lg appearance-none cursor-pointer accent-[#0381FE]" />
+                            <input type="range" id="edge-dp-epsilon" aria-label="Differential privacy budget epsilon" min="0.2" max="3.0" step="0.1" value="1.0" data-input="updateEpsilonPreview1"  class="w-full h-2 bg-slate-950 rounded-lg appearance-none cursor-pointer accent-[#0381FE]" />
                             <div class="flex justify-between text-[10px] text-slate-500 mt-1 font-mono">
                                 <span>&epsilon; = 0.2 (Max Privacy / High Noise)</span>
                                 <span>&epsilon; = 1.0 (Balanced)</span>
@@ -502,11 +502,11 @@
                         <div class="grid grid-cols-2 gap-3">
                             <div>
                                 <label class="block text-xs font-semibold text-slate-300 mb-1">Local Epochs</label>
-                                <input type="number" id="edge-epochs" value="5" min="1" max="20" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white text-xs font-mono focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none" />
+                                <input type="number" id="edge-epochs" aria-label="Local training epochs" value="5" min="1" max="20" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white text-xs font-mono focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none" />
                             </div>
                             <div>
                                 <label class="block text-xs font-semibold text-slate-300 mb-1">Calculated Noise Scale (&sigma;)</label>
-                                <input type="text" id="edge-noise-sigma" value="0.2422" readonly class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-slate-400 text-xs font-mono" />
+                                <input type="text" id="edge-noise-sigma" aria-label="Calculated noise scale sigma" value="0.2422" readonly class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-slate-400 text-xs font-mono" />
                             </div>
                         </div>
 
@@ -724,44 +724,44 @@
                     <div id="predict-form-cardio" class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
                         <div>
                             <label class="block text-slate-400 mb-1">Age (years)</label>
-                            <input type="number" id="pred-age" value="54" min="18" max="120" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <input type="number" id="pred-age" aria-label="Cardiovascular screening age in years" value="54" min="18" max="120" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Sex</label>
-                            <select id="pred-sex" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <select id="pred-sex" aria-label="Cardiovascular screening sex" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="1">Male</option>
                                 <option value="0">Female</option>
                             </select>
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Resting BP (mm Hg)</label>
-                            <input type="number" id="pred-bp" value="138" min="60" max="260" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <input type="number" id="pred-bp" aria-label="Resting blood pressure in mm Hg" value="138" min="60" max="260" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Total Cholesterol (mg/dL)</label>
-                            <input type="number" id="pred-chol" value="248" min="50" max="700" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <input type="number" id="pred-chol" aria-label="Total cholesterol in mg per dL" value="248" min="50" max="700" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Max Heart Rate (bpm)</label>
-                            <input type="number" id="pred-hr" value="128" min="30" max="250" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <input type="number" id="pred-hr" aria-label="Maximum heart rate in bpm" value="128" min="30" max="250" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Fasting Blood Sugar &gt; 120 mg/dL</label>
-                            <select id="pred-fbs" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <select id="pred-fbs" aria-label="Fasting blood sugar greater than 120 mg per dL" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="0">No (&le; 120 mg/dL)</option>
                                 <option value="1">Yes (&gt; 120 mg/dL)</option>
                             </select>
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Exercise-Induced Angina</label>
-                            <select id="pred-angina" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <select id="pred-angina" aria-label="Exercise-induced angina" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="0">No</option>
                                 <option value="1">Yes</option>
                             </select>
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Chest Pain Type</label>
-                            <select id="pred-cp" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <select id="pred-cp" aria-label="Chest pain type" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="0">Typical angina</option>
                                 <option value="1">Atypical angina</option>
                                 <option value="2" selected>Non-anginal pain</option>
@@ -770,7 +770,7 @@
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Resting ECG</label>
-                            <select id="pred-restecg" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <select id="pred-restecg" aria-label="Resting ECG result" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                                 <option value="0" selected>Normal</option>
                                 <option value="1">ST-T abnormality</option>
                                 <option value="2">LV hypertrophy</option>
@@ -778,7 +778,7 @@
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">ST Depression (oldpeak)</label>
-                            <input type="number" step="0.1" id="pred-oldpeak" value="0.5" min="-3" max="10" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            <input type="number" step="0.1" id="pred-oldpeak" aria-label="ST depression oldpeak" value="0.5" min="-3" max="10" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
                         </div>
                     </div>
 
@@ -881,7 +881,7 @@
 
                     <div>
                         <label class="block text-xs font-semibold text-slate-400 mb-1">Select or Enter Record UUID</label>
-                        <input type="text" id="verify-uuid" value="EHR-DEMO-001" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white font-mono text-sm focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
+                        <input type="text" id="verify-uuid" aria-label="Record UUID to verify" value="EHR-DEMO-001" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white font-mono text-sm focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] focus:outline-none">
                     </div>
 
                     <div class="flex gap-3">
@@ -920,7 +920,7 @@
                     </div>
 
                     <div class="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-500">
-                        <span>Consensus: PoS-BFT Ganache</span>
+                        <span id="fl-ledger-network">Checking network…</span>
                         <span id="verify-timestamp">Timestamp: --</span>
                     </div>
                 </div>
@@ -1067,9 +1067,9 @@
                     <form data-submit="submitRegisterHospital1"  class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
                         <h5 class="text-xs font-semibold text-white">Register New Hospital</h5>
                         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <input id="reg-hosp-id" type="text" required placeholder="HOSP-NEW-05" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-name" type="text" required placeholder="Hospital Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-city" type="text" placeholder="City" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="reg-hosp-id" aria-label="New hospital ID" type="text" required placeholder="HOSP-NEW-05" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="reg-hosp-name" aria-label="New hospital name" type="text" required placeholder="Hospital Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="reg-hosp-city" aria-label="New hospital city" type="text" placeholder="City" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                         </div>
                         <div class="flex items-center justify-between">
                             <span id="reg-hosp-status" class="text-xs text-slate-400"></span>
@@ -1081,12 +1081,12 @@
                     <form data-submit="submitAssignDoctor1"  class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
                         <h5 class="text-xs font-semibold text-white">Add Doctor to Hospital</h5>
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <input id="asn-hosp-id" list="hospital-id-options" type="text" required placeholder="HOSP-METRO-01" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-hosp-id" aria-label="Doctor hospital ID" list="hospital-id-options" type="text" required placeholder="HOSP-METRO-01" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                             <datalist id="hospital-id-options"></datalist>
-                            <input id="asn-doc-name" type="text" required placeholder="Dr. Full Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="asn-doc-email" type="email" required placeholder="doctor@hospital.org" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="asn-doc-pw" type="password" required minlength="10" placeholder="Password (10+ chars)" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="asn-doc-spec" list="specialty-options" type="text" value="Cardiologist" placeholder="Specialty" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-name" aria-label="Doctor full name" type="text" required placeholder="Dr. Full Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-email" aria-label="Doctor email address" type="email" required placeholder="doctor@hospital.org" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-pw" aria-label="Doctor initial password" type="password" required minlength="10" placeholder="Password (10+ chars)" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-spec" aria-label="Doctor specialty" list="specialty-options" type="text" value="Cardiologist" placeholder="Specialty" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                             <datalist id="specialty-options">
                                 <option value="Cardiologist"></option>
                                 <option value="General Physician"></option>
@@ -1096,7 +1096,7 @@
                                 <option value="Endocrinologist"></option>
                                 <option value="Chief Medical Officer"></option>
                             </datalist>
-                            <input id="asn-doc-lic" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-lic" aria-label="Doctor medical license number" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                         </div>
                         <div class="flex items-center justify-between gap-2">
                             <label class="inline-flex items-center gap-2 text-slate-300">
@@ -1125,8 +1125,8 @@
                     <span id="bc-contract-addr" class="text-xs font-mono text-emerald-400 block mt-2 truncate">—</span>
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
-                    <span class="text-xs text-slate-400 block">Consensus Protocol</span>
-                    <span class="text-xs font-semibold text-purple-400 block mt-2">Lightweight PoS + BFT</span>
+                    <span class="text-xs text-slate-400 block">Ledger network</span>
+                    <span id="bc-consensus" class="text-xs font-semibold text-purple-400 block mt-2">Checking network…</span>
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
                     <span class="text-xs text-slate-400 block">Ethereum Ganache Link</span>
@@ -1185,25 +1185,25 @@
             <div class="space-y-3 text-xs">
                 <div>
                     <label class="block font-semibold text-slate-400 mb-1">Registered Patient</label>
-                    <select id="modal-patient-id" required class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white"></select>
+                    <select id="modal-patient-id" aria-label="Registered patient" required class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white"></select>
                 </div>
                 <div>
                     <label class="block font-semibold text-slate-400 mb-1">Hospital / Clinic</label>
-                    <input type="text" id="modal-hospital-name" value="Assigned from doctor account" readonly class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-slate-400">
+                    <input type="text" id="modal-hospital-name" aria-label="Assigned hospital" value="Assigned from doctor account" readonly class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-slate-400">
                 </div>
                 <div>
                     <label class="block font-semibold text-slate-400 mb-1">Clinical Diagnosis</label>
-                    <input type="text" id="modal-diagnosis" value="Cardiovascular Routine Screening - Normal Sinus" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
+                    <input type="text" id="modal-diagnosis" aria-label="Clinical diagnosis" value="Cardiovascular Routine Screening - Normal Sinus" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
                 </div>
                 <div class="grid grid-cols-2 gap-3">
                     <div><label class="block font-semibold text-slate-400 mb-1">Age (years)</label><input type="number" id="modal-age" min="0" max="120" value="48" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white"></div>
                     <div>
                         <label class="block font-semibold text-slate-400 mb-1">Systolic BP</label>
-                        <input type="number" id="modal-bp" value="122" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
+                        <input type="number" id="modal-bp" aria-label="Systolic blood pressure" value="122" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
                     </div>
                     <div>
                         <label class="block font-semibold text-slate-400 mb-1">Cholesterol (mg/dl)</label>
-                        <input type="number" id="modal-chol" value="195" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
+                        <input type="number" id="modal-chol" aria-label="Cholesterol mg per dL" value="195" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white">
                     </div>
                     <div><label class="block font-semibold text-slate-400 mb-1">Heart rate (bpm)</label><input type="number" id="modal-hr" min="20" max="250" value="72" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white"></div>
                     <div><label class="block font-semibold text-slate-400 mb-1">Blood glucose (mg/dL)</label><input type="number" id="modal-glucose" min="0" max="1000" value="95" class="w-full bg-[#0D1524] border border-[#1E2C48] rounded-lg px-3 py-2 text-white"></div>
@@ -1246,8 +1246,8 @@
             <!-- Change Password -->
             <form data-submit="submitChangePassword1"  class="space-y-2.5 bg-[#0D1524] border border-[#1E2C48] rounded-2xl p-4">
                 <h3 class="text-xs font-bold uppercase tracking-wider text-blue-400">Change Password</h3>
-                <input id="sec-current-pw" type="password" required autocomplete="current-password" placeholder="Current password" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
-                <input id="sec-new-pw" type="password" required minlength="10" autocomplete="new-password" placeholder="New password (10+ chars, upper, lower, number)" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
+                <input id="sec-current-pw" aria-label="Current password" type="password" required autocomplete="current-password" placeholder="Current password" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
+                <input id="sec-new-pw" aria-label="New password" type="password" required minlength="10" autocomplete="new-password" placeholder="New password (10+ chars, upper, lower, number)" class="w-full bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-[#0381FE] focus:outline-none" />
                 <p id="sec-pw-msg" class="hidden text-xs rounded-lg p-2"></p>
                 <button type="submit" class="px-3.5 py-2 bg-[#0381FE] hover:bg-blue-600 text-white text-xs font-semibold rounded-xl transition">Update Password</button>
             </form>
@@ -1265,7 +1265,7 @@
                         <p class="text-[11px] text-slate-300">Add this secret key manually in your authenticator app:</p>
                         <code id="sec-mfa-secret" class="block p-2 rounded-lg bg-[#121A2D] border border-[#1E2C48] text-emerald-400 text-xs font-mono break-all select-all"></code>
                         <div class="flex gap-2">
-                            <input id="sec-mfa-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white font-mono tracking-widest focus:border-[#0381FE] focus:outline-none" />
+                            <input id="sec-mfa-verify-code" aria-label="6-digit authenticator verification code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white font-mono tracking-widest focus:border-[#0381FE] focus:outline-none" />
                             <button type="button" data-click="confirmEnableMfa1"  class="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-xl transition">Confirm</button>
                         </div>
                     </div>
@@ -1277,7 +1277,7 @@
                         <pre id="sec-mfa-recovery-codes" class="text-[11px] font-mono text-amber-100 whitespace-pre-wrap select-all"></pre>
                     </div>
                     <div class="flex gap-2">
-                        <input id="sec-mfa-disable-pw" type="password" placeholder="Current password to disable" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-rose-500 focus:outline-none" />
+                        <input id="sec-mfa-disable-pw" aria-label="Current password to disable 2FA" type="password" placeholder="Current password to disable" class="flex-1 bg-[#121A2D] border border-[#1E2C48] rounded-xl px-3 py-2 text-xs text-white focus:border-rose-500 focus:outline-none" />
                         <button type="button" data-click="disableMfa1"  class="px-3.5 py-2 bg-rose-900/70 hover:bg-rose-800 border border-rose-700 text-rose-100 text-xs font-semibold rounded-xl transition">Disable</button>
                     </div>
                 </div>
@@ -1307,16 +1307,16 @@
             </div>
             <form data-submit="uploadDoctorPatientReport1"  class="space-y-2.5 text-xs">
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <select id="pdocs-type" class="bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white">
+                    <select id="pdocs-type" aria-label="Document type" class="bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white">
                         <option value="Lab Result">Lab Result</option>
                         <option value="Examination Report">Examination Report</option>
                         <option value="Prescription">Prescription</option>
                         <option value="Imaging / Scan">Imaging / Scan</option>
                         <option value="Discharge Summary">Discharge Summary</option>
                     </select>
-                    <input id="pdocs-file" type="file" required accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" class="text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 text-xs" />
+                    <input id="pdocs-file" aria-label="Patient document file" type="file" required accept=".pdf,.png,.jpg,.jpeg,.txt,.csv" class="text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 text-xs" />
                 </div>
-                <input id="pdocs-notes" type="text" placeholder="Clinical notes (optional)" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white" />
+                <input id="pdocs-notes" aria-label="Optional clinical document notes" type="text" placeholder="Clinical notes (optional)" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white" />
                 <div class="flex items-center justify-between">
                     <span id="pdocs-status" class="text-xs text-slate-400"></span>
                     <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold">Upload Encrypted</button>

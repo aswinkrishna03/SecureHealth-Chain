@@ -26,6 +26,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      SERVER_HOST: "0.0.0.0"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       DISABLE_DEMO_SEED: "1"

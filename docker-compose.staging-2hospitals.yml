@@ -45,6 +45,7 @@ services:
       ALLOW_DEV_MNEMONIC: "0"
       ALLOW_DEV_CMO_AUTOSIGN: "0"
       SECUREHEALTH_ENABLE_TAMPER_DEMO: "false"
+      SERVER_HOST: "0.0.0.0"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       CLAMAV_HOST: clamav

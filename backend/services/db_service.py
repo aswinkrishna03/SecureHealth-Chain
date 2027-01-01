@@ -450,6 +450,7 @@ class DatabaseService:
                 charset="utf8mb4",
                 cursorclass=pymysql.cursors.DictCursor,
                 connect_timeout=3,
+                init_command="SET SESSION TRANSACTION READ ONLY" if os.environ.get("SHC_IDENTITY_AUDIT") == "1" else None,
                 autocommit=True
             )
         else:
@@ -468,6 +469,11 @@ class DatabaseService:
 
     def init_database(self) -> bool:
         """Connect to MySQL, create database and tables if missing, and sync state."""
+        # Inspection subprocesses must never create tables, sync users or seed rows.
+        if os.environ.get("SHC_IDENTITY_AUDIT") == "1":
+            self.is_connected = True
+            self.is_connected = self.probe_database()
+            return self.is_connected
         if not self.driver:
             self.is_connected = False
             self.last_error = "No MySQL driver installed (run: pip install pymysql)"

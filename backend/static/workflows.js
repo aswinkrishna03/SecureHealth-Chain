@@ -1142,7 +1142,7 @@
                     resultElement.textContent = 'Verified: record contents match the sealed hash.';
                     resultElement.className = 'text-sm text-emerald-400';
                 } else if (data.blockchain_details && data.blockchain_details.exists === false) {
-                    resultElement.textContent = 'Not anchored on the blockchain yet (local record intact, awaiting verified on-chain registration).';
+                    resultElement.textContent = data.status === 'UNCONFIRMED' ? 'Anchor unconfirmed. Try again later.' : 'Local only (unanchored)';
                     resultElement.className = 'text-sm text-amber-400';
                 } else {
                     resultElement.textContent = 'Alert: record contents do not match the sealed hash.';
@@ -1165,6 +1165,7 @@
                 _cachedDoctorRecords = Object.create(null);
                 data.records.forEach(r => {
                     _cachedDoctorRecords[r.record_uuid] = r;
+                    const anchor = ehrAnchorLabel(r);
                     const metrics = r.clinical_metrics || {};
                     const vitalSummary = Object.entries(metrics).map(([key, value]) => `${escTxt(observationName(key))}: ${escTxt(observationValue(key, value))}`).join(' · ') || 'No observations recorded';
                     const tr = document.createElement('tr');
@@ -1180,8 +1181,8 @@
                         <td class="px-4 py-3 text-xs text-slate-300">${vitalSummary}</td>
                         <td class="px-4 py-3 text-xs text-slate-400">${escTxt(recordDate(r.created_at, true))}</td>
                         <td class="px-4 py-3">
-                            <span class="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800">
-                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${r.record_hash ? "Hash stored" : "Pending"}
+                            <span class="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full border ${anchor === 'Anchored' ? 'bg-emerald-950 text-emerald-400 border-emerald-800' : 'bg-amber-950 text-amber-400 border-amber-800'}">
+                                ${anchor}
                             </span>
                         </td>
                         <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
@@ -1520,7 +1521,13 @@
                 const serverTs = (data.blockchain_details && data.blockchain_details.timestamp) || data.created_at || '--';
                 document.getElementById('verify-timestamp').innerText = `Ledger timestamp: ${serverTs}`;
 
-                if (data.is_authentic) {
+                if (['UNANCHORED', 'UNCONFIRMED'].includes(data.status)) {
+                    icon.innerText = '–';
+                    title.innerText = data.status === 'UNANCHORED' ? 'Local only (unanchored)' : 'Anchor unconfirmed';
+                    title.className = 'text-lg font-bold text-amber-400';
+                    desc.innerText = 'No blockchain verification is available for this version.';
+                    container.className = 'p-6 rounded-xl bg-amber-950 border border-amber-800 text-center space-y-3';
+                } else if (data.is_authentic) {
                     icon.innerText = "OK";
                     title.innerText = "VERIFIED AUTHENTIC";
                     title.className = "text-lg font-bold text-emerald-400";
@@ -1553,6 +1560,7 @@
 
                 const textEl = document.getElementById('blockchain-status-text');
                 const dotEl = document.getElementById('blockchain-status-dot');
+                showLedgerNetwork(data);
                 const bcGanacheEl = document.getElementById('bc-ganache-status');
                 const bcTotalBlocks = document.getElementById('bc-total-blocks');
                 const bcContractAddr = document.getElementById('bc-contract-addr');
@@ -2014,6 +2022,21 @@
             }
         }
 
+        function showLedgerNetwork(data) {
+            const network = data.consensus_protocol || data.consensus ||
+                (data.is_live_ganache ? 'Local Dev Chain (Ganache)' : 'Local Fallback Ledger');
+            for (const id of ['bc-consensus', 'fl-ledger-network']) {
+                const label = document.getElementById(id);
+                if (label) label.textContent = network;
+            }
+        }
+
+        function ehrAnchorLabel(record) {
+            if (record.record_hash && record.blockchain_tx_hash && record.on_chain === true) return 'Anchored';
+            if (record.blockchain_tx_hash && record.on_chain == null) return 'Anchor unconfirmed';
+            return 'Local only (unanchored)';
+        }
+
         // Fetch and render Blockchain Blocks
         async function fetchBlocks() {
             try {
@@ -2021,12 +2044,13 @@
                 const data = await res.json();
                 document.getElementById('bc-total-blocks').innerText = data.total_blocks;
                 document.getElementById('bc-contract-addr').innerText = data.contract_address;
+                showLedgerNetwork(data);
                 const ganacheStatus = document.getElementById('bc-ganache-status');
                 if (data.is_live_ganache) {
                     ganacheStatus.innerText = "🟢 Ganache Testnet Synced";
                     ganacheStatus.className = "text-xs font-bold text-emerald-400 block mt-2";
                 } else {
-                    ganacheStatus.innerText = "⚡ PoS-BFT Consensus Active";
+                    ganacheStatus.innerText = "Local Fallback Ledger";
                     ganacheStatus.className = "text-xs font-bold text-blue-400 block mt-2";
                 }
 
@@ -2368,8 +2392,8 @@
                     });
                     const data = await res.json();
                     if (!res.ok || !data.success) throw new Error(data.message || 'Upload failed');
-                    status.textContent = 'Uploaded & anchored on ledger.';
-                    status.className = 'text-xs text-emerald-400';
+                    status.textContent = data.report?.blockchain_tx_hash ? 'Uploaded and anchored.' : 'Uploaded. Local only (unanchored)';
+                    status.className = data.report?.blockchain_tx_hash ? 'text-xs text-emerald-400' : 'text-xs text-amber-400';
                     fileInput.value = '';
                     document.getElementById('rpt-notes').value = '';
                     loadPatientReports();

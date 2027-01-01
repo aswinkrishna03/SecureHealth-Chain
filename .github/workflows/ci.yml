@@ -24,7 +24,7 @@ jobs:
         run: pip install -r backend/requirements.txt
 
       - name: Python syntax check
-        run: python -m py_compile backend/server.py backend/services/blockchain_ledger.py backend/services/db_service.py backend/services/hospital_db_manager.py backend/services/backup_service.py backend/services/qr_service.py backend/services/identity_registry.py backend/services/model_lifecycle.py backend/services/fl_job_manager.py backend/services/identity_reconciliation.py fl_core/common.py fl_core/ckks_custodian.py fl_core/flower_client.py fl_core/flower_server.py fl_core/run_flower_network.py fl_core/risk_model.py backend/test_remediation_suite.py backend/test_product_platform.py backend/test_phase16_end_to_end.py backend/test_phase17_end_to_end.py
+        run: python -m py_compile scripts/bootstrap_dev.py backend/server.py backend/services/blockchain_ledger.py backend/services/db_service.py backend/services/hospital_db_manager.py backend/services/backup_service.py backend/services/qr_service.py backend/services/identity_registry.py backend/services/model_lifecycle.py backend/services/fl_job_manager.py backend/services/identity_reconciliation.py fl_core/common.py fl_core/ckks_custodian.py fl_core/flower_client.py fl_core/flower_server.py fl_core/run_flower_network.py fl_core/risk_model.py backend/test_remediation_suite.py backend/test_product_platform.py backend/test_phase16_end_to_end.py backend/test_phase17_end_to_end.py
 
       - name: Check portal scripts and deployment safeguards
         run: |
@@ -33,6 +33,15 @@ jobs:
           node --check backend/static/workflows.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python backend/test_portal_safety.py
+
+      - name: Verify ledger and record labels
+        run: node scripts/test_ledger_ui.js
+
+      - name: Preview development setup without services
+        run: python scripts/bootstrap_dev.py --dry-run --skip-mysql --skip-ganache
+
+      - name: Check bootstrap safeguards
+        run: python scripts/test_bootstrap_dev.py
 
       - name: Run remediation & negative security tests
         env:
@@ -56,3 +65,23 @@ jobs:
         run: |
           python backend/test_phase16_end_to_end.py
           python backend/test_phase17_end_to_end.py
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate both Compose topologies without starting services
+        shell: bash
+        run: |
+          set -eu
+          if ! docker compose version; then
+            echo "::error::Docker with the Compose v2 plugin is required on this runner"
+            exit 1
+          fi
+          cp .env.example .env
+          export PUBLIC_BASE_URL=https://staging.example.invalid
+          for key in MYSQL_ROOT_PASSWORD MFA_ENCRYPTION_KEY KMS_MASTER_KEK HOSPITAL_A_KEK HOSPITAL_B_KEK; do
+            export "$key=$(openssl rand -hex 32)"
+          done
+          docker compose config --quiet
+          docker compose -f docker-compose.staging-2hospitals.yml config --quiet

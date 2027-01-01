@@ -17,6 +17,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 _fl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "fl_core"))
@@ -106,9 +107,12 @@ class HospitalDatabaseManager:
         self.root_dir = root_dir
         self.key_manager: HospitalKeyManager = key_manager or hospital_key_manager
         os.makedirs(self.root_dir, exist_ok=True)
-        # Bootstrap isolated DB files for the 4 known hospitals
-        for hid in HOSPITAL_TO_UCI_COHORT:
-            self.ensure_hospital_db(hid)
+        # Non-demo portals initialize hospital stores on demand. Creating empty
+        # cohort files on import would make dry-run discovery see phantom identities.
+        if (os.getenv("SHC_ENV", "").lower() in {"dev", "development", "local"}
+                and os.getenv("ENABLE_DEMO_SEED") == "1" and os.getenv("DISABLE_DEMO_SEED") != "1"):
+            for hid in HOSPITAL_TO_UCI_COHORT:
+                self.ensure_hospital_db(hid)
 
     def quarantine_dir(self, hospital_id: str) -> str:
         d = os.path.join(self.root_dir, f"{_safe_id(hospital_id)}_quarantine")
@@ -266,6 +270,38 @@ class HospitalDatabaseManager:
                     status TEXT NOT NULL,
                     policy_note TEXT,
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ehr_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    idempotency_key TEXT UNIQUE NOT NULL,
+                    record_uuid TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    chain_key TEXT NOT NULL,
+                    record_hash TEXT NOT NULL,
+                    doctor_chain_id TEXT,
+                    hospital_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    last_error TEXT,
+                    tx_hash TEXT,
+                    block_number INTEGER,
+                    next_retry_at REAL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ehr_outbox_status_retry
+                    ON ehr_outbox (status, next_retry_at);
+                CREATE TABLE IF NOT EXISTS fhir_imports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    patient_id INTEGER NOT NULL,
+                    bundle_fingerprint TEXT NOT NULL,
+                    bundle_id TEXT,
+                    record_uuid TEXT NOT NULL,
+                    source_patient_name TEXT,
+                    observations_json TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (patient_id, bundle_fingerprint)
                 );
             """)
             # Safe schema migration for existing SQLite hospital DBs
@@ -436,6 +472,351 @@ class HospitalDatabaseManager:
             conn.commit()
             updated = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (record_uuid,)).fetchone()
             return self._row_to_ehr(updated)
+        finally:
+            conn.close()
+
+    def list_hospital_ids(self) -> List[str]:
+        if not os.path.isdir(self.root_dir):
+            return []
+        ids: List[str] = []
+        for name in sorted(os.listdir(self.root_dir)):
+            if name.endswith(".db"):
+                ids.append(name[:-3])
+        return ids
+
+    def _row_to_outbox(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "idempotency_key": row["idempotency_key"],
+            "record_uuid": row["record_uuid"],
+            "version": int(row["version"]),
+            "chain_key": row["chain_key"],
+            "record_hash": row["record_hash"],
+            "doctor_chain_id": row["doctor_chain_id"],
+            "hospital_id": row["hospital_id"],
+            "status": row["status"],
+            "attempts": int(row["attempts"] or 0),
+            "max_attempts": int(row["max_attempts"] or 5),
+            "last_error": row["last_error"],
+            "tx_hash": row["tx_hash"],
+            "block_number": row["block_number"],
+            "next_retry_at": row["next_retry_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def save_ehr_with_outbox(
+        self,
+        hospital_id: str,
+        record: Dict[str, Any],
+        doctor_chain_id: str,
+        idempotency_key: Optional[str] = None,
+        change_note: str = "Initial record",
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], bool]:
+        """Atomically writes EHR v1 + version history + ehr_outbox entry. Returns (record, outbox, replayed)."""
+        self.ensure_hospital_db(hospital_id)
+        now = record.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        idem = str(idempotency_key or f"create:{record['record_uuid']}:v1").strip()[:128]
+        enc_name = self.key_manager.encrypt_field(hospital_id, str(record.get("patient_name") or ""), "patient_name")
+        enc_diag = self.key_manager.encrypt_field(hospital_id, str(record["diagnosis"]), "diagnosis")
+        enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(record.get("clinical_metrics") or {}), "clinical_metrics")
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing_ob = conn.execute("SELECT * FROM ehr_outbox WHERE idempotency_key = ?;", (idem,)).fetchone()
+            if existing_ob:
+                rec_row = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (existing_ob["record_uuid"],)).fetchone()
+                conn.rollback()
+                rec_dict = self._row_to_ehr(rec_row) if rec_row else dict(record)
+                return rec_dict, self._row_to_outbox(existing_ob), True
+            conn.execute("""
+                INSERT INTO ehr_records (
+                    record_uuid, patient_id, doctor_id, patient_name, doctor_name,
+                    doctor_specialty, doctor_license, hospital_id, hospital_name,
+                    diagnosis, clinical_metrics_json, record_hash, blockchain_tx_hash,
+                    qr_code_url, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);
+            """, (
+                record["record_uuid"], int(record["patient_id"]), int(record["doctor_id"]),
+                enc_name, record.get("doctor_name"),
+                record.get("doctor_specialty", "General Medicine"), record.get("doctor_license"),
+                hospital_id, record.get("hospital_name", hospital_id),
+                enc_diag, enc_metrics,
+                record["record_hash"], None,
+                record.get("qr_code_url"), now, now,
+            ))
+            conn.execute("""
+                INSERT INTO ehr_versions (
+                    record_uuid, version, diagnosis, clinical_metrics_json, record_hash,
+                    blockchain_tx_hash, updated_by_doctor_id, updated_by_name, change_note, created_at
+                ) VALUES (?, 1, ?, ?, ?, NULL, ?, ?, ?, ?);
+            """, (
+                record["record_uuid"], enc_diag, enc_metrics,
+                record["record_hash"], int(record["doctor_id"]), record.get("doctor_name"), change_note, now,
+            ))
+            cur = conn.execute("""
+                INSERT INTO ehr_outbox (
+                    idempotency_key, record_uuid, version, chain_key, record_hash,
+                    doctor_chain_id, hospital_id, status, attempts, max_attempts,
+                    next_retry_at, created_at, updated_at
+                ) VALUES (?, ?, 1, ?, ?, ?, ?, 'PENDING', 0, 5, ?, ?, ?);
+            """, (
+                idem, record["record_uuid"], record["record_uuid"], record["record_hash"],
+                doctor_chain_id, hospital_id, time.time(), now, now,
+            ))
+            ob_row = conn.execute("SELECT * FROM ehr_outbox WHERE id = ?;", (cur.lastrowid,)).fetchone()
+            conn.commit()
+            saved = dict(record, version=1, updated_at=now, blockchain_tx_hash=None, on_chain=False)
+            return saved, self._row_to_outbox(ob_row), False
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def update_ehr_with_outbox(
+        self,
+        hospital_id: str,
+        record_uuid: str,
+        diagnosis: str,
+        clinical_metrics: Dict[str, Any],
+        new_hash: str,
+        qr_url: Optional[str],
+        updated_by_id: int,
+        updated_by_name: str,
+        doctor_chain_id: str,
+        idempotency_key: Optional[str] = None,
+        change_note: str = "Updated by attending clinician",
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
+        """Atomically writes EHR vN+1 + version history + ehr_outbox entry. Returns (record, outbox, replayed)."""
+        self.ensure_hospital_db(hospital_id)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if idempotency_key:
+                idem = str(idempotency_key).strip()[:128]
+                existing_ob = conn.execute("SELECT * FROM ehr_outbox WHERE idempotency_key = ?;", (idem,)).fetchone()
+                if existing_ob:
+                    rec_row = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (existing_ob["record_uuid"],)).fetchone()
+                    conn.rollback()
+                    return (self._row_to_ehr(rec_row) if rec_row else None), self._row_to_outbox(existing_ob), True
+            existing = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (record_uuid,)).fetchone()
+            if not existing:
+                conn.rollback()
+                return None, None, False
+            new_ver = int(existing["version"] or 1) + 1
+            chain_key = f"{record_uuid}-V{new_ver}"
+            idem = str(idempotency_key or f"update:{record_uuid}:v{new_ver}").strip()[:128]
+            enc_diag = self.key_manager.encrypt_field(hospital_id, str(diagnosis), "diagnosis")
+            enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(clinical_metrics), "clinical_metrics")
+            conn.execute("""
+                UPDATE ehr_records
+                SET diagnosis = ?, clinical_metrics_json = ?, record_hash = ?,
+                    blockchain_tx_hash = NULL, qr_code_url = ?, version = ?, updated_at = ?
+                WHERE record_uuid = ?;
+            """, (enc_diag, enc_metrics, new_hash, qr_url, new_ver, now, record_uuid))
+            conn.execute("""
+                INSERT INTO ehr_versions (
+                    record_uuid, version, diagnosis, clinical_metrics_json, record_hash,
+                    blockchain_tx_hash, updated_by_doctor_id, updated_by_name, change_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?);
+            """, (
+                record_uuid, new_ver, enc_diag, enc_metrics, new_hash,
+                updated_by_id, updated_by_name, change_note, now,
+            ))
+            cur = conn.execute("""
+                INSERT INTO ehr_outbox (
+                    idempotency_key, record_uuid, version, chain_key, record_hash,
+                    doctor_chain_id, hospital_id, status, attempts, max_attempts,
+                    next_retry_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 5, ?, ?, ?);
+            """, (
+                idem, record_uuid, new_ver, chain_key, new_hash,
+                doctor_chain_id, hospital_id, time.time(), now, now,
+            ))
+            ob_row = conn.execute("SELECT * FROM ehr_outbox WHERE id = ?;", (cur.lastrowid,)).fetchone()
+            updated_row = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (record_uuid,)).fetchone()
+            conn.commit()
+            updated = self._row_to_ehr(updated_row)
+            updated["on_chain"] = False
+            return updated, self._row_to_outbox(ob_row), False
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def claim_outbox_entries(
+        self,
+        hospital_id: str,
+        limit: int = 10,
+        only_outbox_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        now = time.time()
+        conn = self._connect(hospital_id)
+        try:
+            if only_outbox_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM ehr_outbox WHERE id = ? AND status IN ('PENDING', 'FAILED');",
+                    (int(only_outbox_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute("""
+                    SELECT * FROM ehr_outbox
+                    WHERE status IN ('PENDING', 'FAILED')
+                      AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                    ORDER BY id ASC LIMIT ?;
+                """, (now, int(limit))).fetchall()
+            return [self._row_to_outbox(r) for r in rows]
+        finally:
+            conn.close()
+
+    def mark_outbox_result(
+        self,
+        hospital_id: str,
+        outbox_id: int,
+        status: str,
+        attempts: int,
+        tx_hash: Optional[str] = None,
+        block_number: Optional[int] = None,
+        last_error: Optional[str] = None,
+        next_retry_at: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM ehr_outbox WHERE id = ?;", (int(outbox_id),)).fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            conn.execute("""
+                UPDATE ehr_outbox
+                SET status = ?, attempts = ?, tx_hash = ?, block_number = ?,
+                    last_error = ?, next_retry_at = ?, updated_at = ?
+                WHERE id = ?;
+            """, (status, int(attempts), tx_hash, block_number, last_error, next_retry_at, now_iso, int(outbox_id)))
+            if status == "ANCHORED" and tx_hash:
+                conn.execute(
+                    "UPDATE ehr_records SET blockchain_tx_hash = ? WHERE record_uuid = ? AND version = ?;",
+                    (tx_hash, row["record_uuid"], int(row["version"])),
+                )
+                conn.execute(
+                    "UPDATE ehr_versions SET blockchain_tx_hash = ? WHERE record_uuid = ? AND version = ?;",
+                    (tx_hash, row["record_uuid"], int(row["version"])),
+                )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM ehr_outbox WHERE id = ?;", (int(outbox_id),)).fetchone()
+            return self._row_to_outbox(updated) if updated else None
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def list_outbox_entries(self, hospital_id: str, status: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        conn = self._connect(hospital_id)
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM ehr_outbox WHERE status = ? ORDER BY id DESC LIMIT ?;",
+                    (str(status).upper(), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM ehr_outbox ORDER BY id DESC LIMIT ?;",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_outbox(r) for r in rows]
+        finally:
+            conn.close()
+
+    def reset_outbox_entry_for_retry(self, hospital_id: str, outbox_id: int) -> Optional[Dict[str, Any]]:
+        self.ensure_hospital_db(hospital_id)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("""
+                UPDATE ehr_outbox
+                SET status = 'PENDING', next_retry_at = ?, updated_at = ?
+                WHERE id = ? AND status IN ('FAILED', 'EXHAUSTED');
+            """, (time.time(), now_iso, int(outbox_id)))
+            conn.commit()
+            row = conn.execute("SELECT * FROM ehr_outbox WHERE id = ?;", (int(outbox_id),)).fetchone()
+            return self._row_to_outbox(row) if row else None
+        finally:
+            conn.close()
+
+    def save_ehr_with_fhir_import(
+        self,
+        hospital_id: str,
+        record: Dict[str, Any],
+        bundle_fingerprint: str,
+        bundle_id: str,
+        source_patient_name: str,
+        observations: List[Dict[str, Any]],
+        change_note: str = "Imported from HL7 FHIR R4 Bundle",
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Atomically imports a validated FHIR Bundle once per (patient_id, bundle_fingerprint)."""
+        self.ensure_hospital_db(hospital_id)
+        now = record.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        enc_name = self.key_manager.encrypt_field(hospital_id, str(record.get("patient_name") or ""), "patient_name")
+        enc_diag = self.key_manager.encrypt_field(hospital_id, str(record["diagnosis"]), "diagnosis")
+        enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(record.get("clinical_metrics") or {}), "clinical_metrics")
+        enc_obs = self.key_manager.encrypt_field(hospital_id, json.dumps(observations or []), "fhir_observations")
+        conn = self._connect(hospital_id)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            dup = conn.execute(
+                "SELECT record_uuid FROM fhir_imports WHERE patient_id = ? AND bundle_fingerprint = ?;",
+                (int(record["patient_id"]), str(bundle_fingerprint)),
+            ).fetchone()
+            if dup:
+                existing = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (dup["record_uuid"],)).fetchone()
+                conn.rollback()
+                if existing:
+                    return self._row_to_ehr(existing), True
+            conn.execute("""
+                INSERT INTO ehr_records (
+                    record_uuid, patient_id, doctor_id, patient_name, doctor_name,
+                    doctor_specialty, doctor_license, hospital_id, hospital_name,
+                    diagnosis, clinical_metrics_json, record_hash, blockchain_tx_hash,
+                    qr_code_url, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?);
+            """, (
+                record["record_uuid"], int(record["patient_id"]), int(record["doctor_id"]),
+                enc_name, record.get("doctor_name"),
+                record.get("doctor_specialty", "General Medicine"), record.get("doctor_license"),
+                hospital_id, record.get("hospital_name", hospital_id),
+                enc_diag, enc_metrics, record["record_hash"], now, now,
+            ))
+            conn.execute("""
+                INSERT INTO ehr_versions (
+                    record_uuid, version, diagnosis, clinical_metrics_json, record_hash,
+                    blockchain_tx_hash, updated_by_doctor_id, updated_by_name, change_note, created_at
+                ) VALUES (?, 1, ?, ?, ?, NULL, ?, ?, ?, ?);
+            """, (
+                record["record_uuid"], enc_diag, enc_metrics,
+                record["record_hash"], int(record["doctor_id"]), record.get("doctor_name"), change_note, now,
+            ))
+            conn.execute("""
+                INSERT INTO fhir_imports (
+                    patient_id, bundle_fingerprint, bundle_id, record_uuid,
+                    source_patient_name, observations_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """, (
+                int(record["patient_id"]), str(bundle_fingerprint), str(bundle_id or ""),
+                record["record_uuid"], str(source_patient_name or ""), enc_obs, now,
+            ))
+            conn.commit()
+            return dict(record, version=1, updated_at=now, observations_count=len(observations or [])), False
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

@@ -71,3 +71,13 @@ backend/data/fl_jobs.db*
 backend/data/ganache_chain/
 backend/data/custodian_audit.log
 fl_core/pending_artifacts/
+
+# Private local runtime and deployment files
+backend/data/
+backend/static/qrcodes/
+mission-window/
+deploy/tls/
+*.key
+*.pem
+*.crt
+*.ctx

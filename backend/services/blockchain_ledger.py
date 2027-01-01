@@ -212,6 +212,10 @@ class BlockchainLedger:
                 return False
 
             self.contract_address = Web3.to_checksum_address(self.contract_address)
+            if not self.w3.eth.get_code(self.contract_address):
+                self.contract = None
+                self.last_rpc_error = "No registry deployed at the configured address."
+                return False
             self.contract = self.w3.eth.contract(address=self.contract_address, abi=self.contract_abi)
             self.last_rpc_error = None
             return True
@@ -625,8 +629,101 @@ class BlockchainLedger:
             self.register_doctor_on_chain(doc[0], doc[1], doc[2], doc[3], doc[4], doc[5], doc[6])
 
     # ==========================================
-    # 3. EHR RECORD ANCHORING & VERIFICATION
+    # 3. EHR RECORD ANCHORING & VERIFICATION (WITH BOUNDED TTL CACHE & BATCHING)
     # ==========================================
+    def _ensure_anchor_cache(self) -> None:
+        if not hasattr(self, "_anchor_cache_lock"):
+            import threading as _th
+            self._anchor_cache_lock = _th.Lock()
+            self._anchor_cache: Dict[tuple, tuple] = {}
+            self._anchor_cache_max = 4096
+
+    def invalidate_anchor_cache(self, tx_hash: Optional[str] = None) -> None:
+        self._ensure_anchor_cache()
+        with self._anchor_cache_lock:
+            if tx_hash is None:
+                self._anchor_cache.clear()
+            else:
+                low = str(tx_hash).lower()
+                for k in [k for k in self._anchor_cache if str(k[1]).lower() == low]:
+                    self._anchor_cache.pop(k, None)
+
+    def confirm_ehr_anchor(self, record: Dict[str, Any], allow_rpc: bool = True) -> bool | None:
+        """Older rows can have a local ledger hash. Check the receipt and its record version (TTL-cached)."""
+        tx = record.get("blockchain_tx_hash")
+        rec_hash = record.get("record_hash")
+        if not tx or not rec_hash or record.get("on_chain") is False:
+            return False
+        if not self.contract or not self.w3:
+            return None
+        key = record["record_uuid"]
+        version = int(record.get("version") or 1)
+        if version > 1:
+            key += f"-V{version}"
+
+        self._ensure_anchor_cache()
+        cache_key = (str(self.contract_address or "").lower(), str(tx).lower(), key, str(rec_hash).lower())
+        now = time.time()
+        with self._anchor_cache_lock:
+            cached = self._anchor_cache.get(cache_key)
+            if cached and cached[1] > now:
+                return cached[0]
+
+        if not allow_rpc:
+            return None
+
+        try:
+            receipt = self.w3.eth.get_transaction_receipt(tx)
+            if int(receipt.get("status", 0)) != 1 or receipt.get("to") != self.contract_address:
+                result: bool | None = False
+            else:
+                transaction = self.w3.eth.get_transaction(tx)
+                fn, args = self.contract.decode_function_input(transaction["input"])
+                result = (fn.fn_name == "registerEHR" and args["_recordUUID"] == key
+                          and args["_recordHash"] == to_bytes32(rec_hash))
+        except Exception:
+            result = None  # RPC or historical transaction unavailable
+
+        ttl = 3600.0 if result is True else (60.0 if result is False else 10.0)
+        with self._anchor_cache_lock:
+            if len(self._anchor_cache) >= self._anchor_cache_max:
+                # Evict oldest entry (dict preserves insertion order)
+                self._anchor_cache.pop(next(iter(self._anchor_cache)), None)
+            self._anchor_cache[cache_key] = (result, now + ttl)
+        return result
+
+    def confirm_ehr_anchors_batch(self, records: List[Dict[str, Any]], max_rpc: int = 10) -> List[bool | None]:
+        """Checks anchor status for a list of EHR records using the TTL cache and a bounded RPC budget."""
+        self._ensure_anchor_cache()
+        results: List[bool | None] = []
+        rpc_used = 0
+        now = time.time()
+        for record in records:
+            tx = record.get("blockchain_tx_hash")
+            rec_hash = record.get("record_hash")
+            if not tx or not rec_hash or record.get("on_chain") is False:
+                results.append(False)
+                continue
+            if not self.contract or not self.w3:
+                results.append(None)
+                continue
+            key = record["record_uuid"]
+            version = int(record.get("version") or 1)
+            if version > 1:
+                key += f"-V{version}"
+            cache_key = (str(self.contract_address or "").lower(), str(tx).lower(), key, str(rec_hash).lower())
+            with self._anchor_cache_lock:
+                cached = self._anchor_cache.get(cache_key)
+                if cached and cached[1] > now:
+                    results.append(cached[0])
+                    continue
+            if rpc_used >= max_rpc:
+                results.append(None)
+                continue
+            rpc_used += 1
+            results.append(self.confirm_ehr_anchor(record, allow_rpc=True))
+        return results
+
     def register_ehr_record(self, record_uuid: str, record_hash: str,
                             doctor_id: str = "DOC-METRO-01",
                             hospital_id: str = "HOSP-METRO-01",
@@ -673,6 +770,7 @@ class BlockchainLedger:
                     "consensus": "Ethereum EVM (Ganache Live)",
                     "storage_mode": "ethereum_smart_contract",
                     "contract_address": self.contract_address,
+                    "on_chain": True,
                     "is_live_ganache": True,
                     "gas_used": receipt.gasUsed
                 }
@@ -703,6 +801,7 @@ class BlockchainLedger:
             "tx_hash": tx.tx_hash,
             "block_number": mined_block.index,
             "block_hash": mined_block.hash,
+            "on_chain": False,
             "consensus": "In-memory demo ledger",
             "storage_mode": "in_memory",
             "contract_address": self.contract_address,
@@ -737,6 +836,7 @@ class BlockchainLedger:
                         "hospital_id": hosp_id,
                         "timestamp": datetime_from_timestamp(timestamp if timestamp > 0 else time.time()),
                         "tamper_status": "AUTHENTIC" if is_valid else "TAMPER_DETECTED",
+                        "on_chain": True,
                         "verification_engine": "Ethereum Smart Contract (Ganache)"
                     }
             except Exception as e:

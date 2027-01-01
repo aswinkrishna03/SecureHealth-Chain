@@ -251,15 +251,27 @@ def is_exact_allowed_origin(raw_url: str, port: int) -> bool:
 # BRUTE-FORCE RATE LIMITER
 # ==========================================
 class LoginRateLimiter:
-    """Thread-safe sliding-window limiter (complements DB-backed per-user lockout)."""
+    """Thread-safe sliding-window limiter with optional shared Redis backend (`REDIS_URL`)."""
 
-    def __init__(self, max_attempts: int = 5, window_seconds: int = 900, lockout_seconds: int = 900):
+    def __init__(self, max_attempts: int = 5, window_seconds: int = 900, lockout_seconds: int = 900, redis_store=None):
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
         self.lockout_seconds = lockout_seconds
         self._failures: Dict[str, List[float]] = {}
         self._locked_until: Dict[str, float] = {}
         self._lock = threading.Lock()
+        if redis_store is None:
+            try:
+                from .runtime_infra import RedisRateLimitStore
+                self._redis_store = RedisRateLimitStore()
+            except Exception:
+                self._redis_store = None
+        else:
+            self._redis_store = redis_store
+
+    @property
+    def backend_name(self) -> str:
+        return self._redis_store.backend_name if (self._redis_store and self._redis_store.active) else "memory"
 
     def _keys(self, ip: str, email: str) -> List[str]:
         clean_ip = (ip or "unknown").strip()
@@ -271,10 +283,16 @@ class LoginRateLimiter:
         return keys
 
     def is_locked(self, ip: str, email: str) -> Tuple[bool, int]:
+        keys = self._keys(ip, email)
+        if self._redis_store and self._redis_store.active:
+            try:
+                return self._redis_store.is_locked(keys)
+            except Exception:
+                pass
         now = time.time()
         with self._lock:
             max_retry = 0
-            for key in self._keys(ip, email):
+            for key in keys:
                 until = self._locked_until.get(key, 0.0)
                 if until > now:
                     max_retry = max(max_retry, int(until - now) + 1)
@@ -283,13 +301,19 @@ class LoginRateLimiter:
             return (max_retry > 0, max_retry)
 
     def record_failure(self, ip: str, email: str) -> Tuple[bool, int, int]:
+        keys = self._keys(ip, email)
+        if self._redis_store and self._redis_store.active:
+            try:
+                return self._redis_store.record_failure(keys, self.max_attempts, self.window_seconds, self.lockout_seconds)
+            except Exception:
+                pass
         now = time.time()
         cutoff = now - self.window_seconds
         with self._lock:
             locked = False
             retry_after = 0
             min_remaining = self.max_attempts
-            for key in self._keys(ip, email):
+            for key in keys:
                 limit = self.max_attempts * 4 if key.startswith("ip:") else self.max_attempts
                 recent = [t for t in self._failures.get(key, []) if t >= cutoff]
                 recent.append(now)
@@ -304,10 +328,17 @@ class LoginRateLimiter:
             return locked, retry_after, max(0, min_remaining)
 
     def record_success(self, ip: str, email: str) -> None:
+        clean_ip = (ip or "unknown").strip()
+        clean_email = (email or "").strip().lower()
+        target_keys = [f"pair:{clean_ip}:{clean_email}", f"email:{clean_email}"]
+        if self._redis_store and self._redis_store.active:
+            try:
+                self._redis_store.record_success(target_keys)
+                return
+            except Exception:
+                pass
         with self._lock:
-            clean_ip = (ip or "unknown").strip()
-            clean_email = (email or "").strip().lower()
-            for key in (f"pair:{clean_ip}:{clean_email}", f"email:{clean_email}"):
+            for key in target_keys:
                 self._failures.pop(key, None)
                 self._locked_until.pop(key, None)
 
