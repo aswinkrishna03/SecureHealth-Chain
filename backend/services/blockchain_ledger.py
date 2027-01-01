@@ -640,6 +640,8 @@ class BlockchainLedger:
                 tx_call = self.contract.functions.registerEHR(record_uuid, b32_hash, doctor_id, hospital_id)
                 tx_hash = tx_call.transact({'from': sender, 'gas': 2000000})
                 receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+                if int(receipt.get("status", 0)) != 1:
+                    raise RuntimeError(f"On-chain transaction reverted (status={receipt.get('status')}, tx=0x{receipt.transactionHash.hex().replace('0x', '')})")
                 tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
                 block_hex = "0x" + receipt.blockHash.hex().replace("0x", "")
 
@@ -888,6 +890,8 @@ class BlockchainLedger:
                 )
                 tx_hash = tx_call.transact({'from': sender, 'gas': 2000000})
                 receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+                if int(receipt.get("status", 0)) != 1:
+                    raise RuntimeError(f"On-chain transaction reverted (status={receipt.get('status')}, tx=0x{receipt.transactionHash.hex().replace('0x', '')})")
                 tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
                 block_hex = "0x" + receipt.blockHash.hex().replace("0x", "")
 
@@ -1055,6 +1059,8 @@ class BlockchainLedger:
                 tx_call = self.contract.functions.publishGlobalModel(round_num, b32_hash)
                 tx_hash = tx_call.transact({'from': sender, 'gas': 1000000})
                 receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
+                if int(receipt.get("status", 0)) != 1:
+                    raise RuntimeError(f"On-chain transaction reverted (status={receipt.get('status')}, tx=0x{receipt.transactionHash.hex().replace('0x', '')})")
                 tx_hex = "0x" + receipt.transactionHash.hex().replace("0x", "")
                 block_hex = "0x" + receipt.blockHash.hex().replace("0x", "")
 

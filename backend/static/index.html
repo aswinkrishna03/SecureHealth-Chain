@@ -338,11 +338,16 @@
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                     <h2 class="text-xl font-semibold tracking-tight text-white">Patient records</h2>
-                    <p class="text-xs text-slate-400 mt-0.5">Search records, open documents or review changes.</p>
+                    <p class="text-xs text-slate-400 mt-0.5">Search records, open documents, export/import HL7 FHIR R4, or review changes.</p>
                 </div>
-                <button data-click="openCreateModal1"  class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition self-start sm:self-auto">
-                    + New Record
-                </button>
+                <div class="flex items-center gap-2 self-start sm:self-auto">
+                    <button type="button" data-click="openFhirImportModal1" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold transition">
+                        Import FHIR R4
+                    </button>
+                    <button type="button" data-click="openCreateModal1" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg text-xs font-semibold transition">
+                        + New Record
+                    </button>
+                </div>
             </div>
 
             <!-- Quiet Physician Identity & Verification Strip -->
@@ -691,9 +696,15 @@
         <!-- TAB 2: AI DISEASE RISK PREDICTOR           -->
         <!-- ========================================== -->
         <section id="tab-predict" class="hidden space-y-5">
-            <div>
-                <h2 class="text-xl font-semibold tracking-tight text-white">Cardiovascular Risk Screening</h2>
-                <p class="text-xs text-slate-400 mt-0.5">Live inference on the CKKS + DP-SGD federated global model. Decision support only.</p>
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                    <h2 id="predict-heading" class="text-xl font-semibold tracking-tight text-white">Disease Risk Screening</h2>
+                    <p id="predict-subheading" class="text-xs text-slate-400 mt-0.5">Live inference on research screening models. Decision support only — not clinically validated.</p>
+                </div>
+                <div class="inline-flex rounded-xl bg-[#0B1120] border border-slate-800 p-1 gap-1 self-start sm:self-auto" role="tablist" aria-label="Disease model selector">
+                    <button type="button" id="btn-disease-cardio" data-click="selectDiseaseMode1" aria-pressed="true" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0381FE] text-white transition">Cardiovascular (FL)</button>
+                    <button type="button" id="btn-disease-diabetes" data-click="selectDiseaseMode2" aria-pressed="false" class="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white transition">Diabetes (Baseline)</button>
+                </div>
             </div>
 
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -705,12 +716,12 @@
                             <span id="predict-active-model-name" class="text-slate-200 font-medium">Federated Global Model</span>
                         </div>
                         <div class="flex items-center gap-3 text-[11px] text-slate-400">
-                            <span>Held-out accuracy <strong id="predict-active-acc" class="text-slate-200 font-mono">—</strong></span>
+                            <span id="predict-active-metric-wrap">Held-out accuracy <strong id="predict-active-acc" class="text-slate-200 font-mono">—</strong></span>
                             <span id="predict-growth-pill" class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono">ε = 1.0</span>
                         </div>
                     </div>
 
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                    <div id="predict-form-cardio" class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
                         <div>
                             <label class="block text-slate-400 mb-1">Age (years)</label>
                             <input type="number" id="pred-age" value="54" min="18" max="120" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
@@ -771,8 +782,57 @@
                         </div>
                     </div>
 
+                    <div id="predict-form-diabetes" class="hidden space-y-3.5 text-xs">
+                        <div class="rounded-lg border border-amber-800/80 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-300">
+                            Non-federated local research baseline trained on real Framingham complete cases (3,828 rows). Not clinically validated — confirm with lab HbA1c / fasting plasma glucose.
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                            <div>
+                                <label for="dm-age" class="block text-slate-400 mb-1">Age (years)</label>
+                                <input type="number" id="dm-age" value="52" min="18" max="120" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            </div>
+                            <div>
+                                <label for="dm-male" class="block text-slate-400 mb-1">Sex</label>
+                                <select id="dm-male" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                    <option value="0">Female</option>
+                                    <option value="1" selected>Male</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="dm-smoker" class="block text-slate-400 mb-1">Current Smoker</label>
+                                <select id="dm-smoker" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                    <option value="0" selected>No</option>
+                                    <option value="1">Yes</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="dm-hypertension" class="block text-slate-400 mb-1">Prevalent Hypertension</label>
+                                <select id="dm-hypertension" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                                    <option value="0" selected>No</option>
+                                    <option value="1">Yes</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="dm-chol" class="block text-slate-400 mb-1">Total Cholesterol (mg/dL)</label>
+                                <input type="number" id="dm-chol" value="220" min="80" max="700" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            </div>
+                            <div>
+                                <label for="dm-sysbp" class="block text-slate-400 mb-1">Systolic BP (mm Hg)</label>
+                                <input type="number" id="dm-sysbp" value="130" min="60" max="300" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            </div>
+                            <div>
+                                <label for="dm-bmi" class="block text-slate-400 mb-1">BMI (kg/m²)</label>
+                                <input type="number" step="0.1" id="dm-bmi" value="27.5" min="10" max="80" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            </div>
+                            <div>
+                                <label for="dm-glucose" class="block text-slate-400 mb-1">Glucose (mg/dL)</label>
+                                <input type="number" id="dm-glucose" value="95" min="30" max="600" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:border-[#0381FE] focus:outline-none">
+                            </div>
+                        </div>
+                    </div>
+
                     <button type="button" id="btn-run-predict" data-click="runRiskPrediction1"  class="w-full py-2.5 bg-[#0381FE] hover:bg-blue-600 text-white font-semibold rounded-lg flex items-center justify-center gap-2 transition text-sm">
-                        <span>Run Risk Inference</span>
+                        <span>Run Cardiovascular Screening</span>
                     </button>
                 </div>
 
@@ -788,7 +848,7 @@
                         </div>
 
                         <div id="risk-factors-box" class="hidden mt-5 pt-4 border-t border-slate-800/80 space-y-2">
-                            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 block">Top Model Factors</span>
+                            <span id="risk-factors-title" class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 block">Top Model Factors</span>
                             <div id="risk-factors-list" class="space-y-1.5 text-xs"></div>
                         </div>
                     </div>
@@ -796,8 +856,8 @@
                     <div id="recommendations-box" class="bg-[#0B1120] border border-slate-800 rounded-lg p-3.5 text-xs text-slate-400 space-y-1.5">
                         <span class="font-medium text-slate-300 block">Clinical Notes</span>
                         <ul id="recommendations-list" class="list-disc pl-4 space-y-1">
-                            <li>Enter patient vitals and click Run Risk Inference.</li>
-                            <li>Evaluated against the CKKS + DP-SGD global model (920 UCI patients across 4 hospitals).</li>
+                            <li>Enter patient vitals and click Run Screening.</li>
+                            <li>Choose Cardiovascular (FL Global) or Diabetes (Framingham Baseline) above.</li>
                         </ul>
                     </div>
                 </div>
@@ -1314,6 +1374,38 @@
                 <button data-click="closeEhrHistoryModal1"  class="text-xs text-slate-400 hover:text-white">Close</button>
             </div>
             <div id="hist-ehr-body" class="space-y-2 max-h-80 overflow-y-auto text-xs"></div>
+        </div>
+    </div>
+
+    <!-- HL7 FHIR R4 Import Modal (Doctor Only) -->
+    <div id="fhir-import-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div>
+                    <h3 class="text-sm font-semibold text-white">Import HL7 FHIR R4 Bundle</h3>
+                    <p class="text-[11px] text-slate-400 mt-0.5">Extracts Diagnosis &amp; LOINC-coded vitals into your hospital database.</p>
+                </div>
+                <button type="button" data-click="closeFhirImportModal1" class="text-xs text-slate-400 hover:text-white">Close</button>
+            </div>
+            <form data-submit="submitFhirImport1" class="space-y-3 text-xs">
+                <div>
+                    <label for="fhir-import-patient-id" class="block text-slate-400 mb-1">Registered Patient (this hospital)</label>
+                    <select id="fhir-import-patient-id" required class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none"></select>
+                </div>
+                <div>
+                    <label for="fhir-import-file" class="block text-slate-400 mb-1">Upload FHIR R4 JSON File (optional)</label>
+                    <input id="fhir-import-file" type="file" accept=".json,application/json" data-input="loadFhirImportFile1" class="w-full text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 text-xs" />
+                </div>
+                <div>
+                    <label for="fhir-import-json" class="block text-slate-400 mb-1">Or Paste FHIR R4 Bundle JSON</label>
+                    <textarea id="fhir-import-json" rows="7" placeholder='{"resourceType":"Bundle","entry":[...]}' class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono text-[11px] focus:border-[#0381FE] focus:outline-none"></textarea>
+                </div>
+                <p id="fhir-import-status" role="status" class="hidden text-xs rounded-lg p-2"></p>
+                <div class="flex justify-end gap-2 pt-1">
+                    <button type="button" data-click="closeFhirImportModal1" class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg">Cancel</button>
+                    <button type="submit" id="btn-submit-fhir-import" class="px-4 py-2 bg-[#0381FE] hover:bg-blue-600 text-white font-semibold rounded-lg">Import Bundle</button>
+                </div>
+            </form>
         </div>
     </div>
 

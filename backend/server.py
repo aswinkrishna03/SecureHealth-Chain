@@ -2115,7 +2115,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             new_uuid = f"EHR-FHIR-{secrets.token_hex(4).upper()}"
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            rec_hash = calculate_ehr_hash(new_uuid, patient_id, parsed_ehr["diagnosis"], parsed_ehr["clinical_metrics"])
+            rec_hash = calculate_ehr_hash(patient_id, user.get("hospital_name") or hid, parsed_ehr["diagnosis"], parsed_ehr["clinical_metrics"])
             record = {
                 "record_uuid": new_uuid,
                 "patient_id": patient_id,

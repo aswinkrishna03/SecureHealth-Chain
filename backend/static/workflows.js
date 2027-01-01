@@ -12,23 +12,25 @@
                 globalModelUpdateCache = data;
                 const banner = document.getElementById('doctor-model-update-banner');
 
-                // Update Predictor Badge
-                const actName = document.getElementById('predict-active-model-name');
-                const actAcc = document.getElementById('predict-active-acc');
-                const actPill = document.getElementById('predict-growth-pill');
-                const actDot = document.getElementById('predict-status-dot');
+                // Update Predictor Badge (only when Cardiovascular mode is selected)
+                if (activeScreeningDisease === 'cardiovascular') {
+                    const actName = document.getElementById('predict-active-model-name');
+                    const actAcc = document.getElementById('predict-active-acc');
+                    const actPill = document.getElementById('predict-growth-pill');
+                    const actDot = document.getElementById('predict-status-dot');
 
-                if (actName) actName.textContent = data.active_model?.model_name || 'Local Base Model';
-                if (actAcc) actAcc.textContent = formatAccuracy(data.active_model?.accuracy);
-                if (actPill) {
-                    if (data.active_model?.is_global) {
-                        actPill.textContent = `🟢 Global Synced (+${data.active_model.growth_boost}% Boost)`;
-                        actPill.className = 'text-[10px] font-bold text-emerald-300 bg-emerald-950 px-2.5 py-0.5 rounded border border-emerald-700';
-                        if (actDot) actDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse';
-                    } else {
-                        actPill.textContent = 'Local Silo Baseline';
-                        actPill.className = 'text-[10px] font-bold text-slate-400 bg-slate-900 px-2.5 py-0.5 rounded border border-slate-700';
-                        if (actDot) actDot.className = 'w-2.5 h-2.5 rounded-full bg-[#0381FE]';
+                    if (actName) actName.textContent = data.active_model?.model_name || 'Local Base Model';
+                    if (actAcc) actAcc.textContent = formatAccuracy(data.active_model?.accuracy);
+                    if (actPill) {
+                        if (data.active_model?.is_global) {
+                            actPill.textContent = `Global Synced (+${data.active_model.growth_boost}% Boost)`;
+                            actPill.className = 'text-[10px] font-bold text-emerald-300 bg-emerald-950 px-2.5 py-0.5 rounded border border-emerald-700';
+                            if (actDot) actDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse';
+                        } else {
+                            actPill.textContent = 'Local Silo Baseline';
+                            actPill.className = 'text-[10px] font-bold text-slate-400 bg-slate-900 px-2.5 py-0.5 rounded border border-slate-700';
+                            if (actDot) actDot.className = 'w-2.5 h-2.5 rounded-full bg-[#0381FE]';
+                        }
                     }
                 }
 
@@ -644,7 +646,7 @@
                 activeNavEl.classList.remove('border-transparent', 'text-slate-400');
             }
 
-            if (tabId === 'tab-predict') checkDoctorModelUpdateNotification();
+            if (tabId === 'tab-predict') { loadAvailableScreeningModels(); checkDoctorModelUpdateNotification(); }
             if (tabId === 'tab-doctor') checkDoctorModelUpdateNotification();
             if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); loadDoctorPendingReports(); loadHospitalModelHistory(); }
 
@@ -1112,6 +1114,11 @@
                         qrButton.addEventListener('click', () => viewQRCode(record.qr_code_url, record.record_uuid));
                         actions.appendChild(qrButton);
                     }
+                    const fhirButton = document.createElement('button');
+                    fhirButton.className = 'px-3.5 py-2 rounded-xl bg-[#0D1524] hover:bg-slate-800 text-sm text-emerald-300 border border-[#1E2C48] transition';
+                    fhirButton.textContent = 'Export FHIR R4';
+                    fhirButton.addEventListener('click', () => exportRecordFhir(record.record_uuid, result));
+                    actions.appendChild(fhirButton);
                     card.appendChild(actions);
                     container.appendChild(card);
                 });
@@ -1131,12 +1138,16 @@
                 });
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error(data.message || 'Verification was denied');
-                resultElement.textContent = data.is_authentic
-                    ? 'Verified: record contents match the sealed hash.'
-                    : 'Alert: record contents do not match the sealed hash.';
-                resultElement.className = data.is_authentic
-                    ? 'text-sm text-emerald-400'
-                    : 'text-sm text-rose-400';
+                if (data.is_authentic) {
+                    resultElement.textContent = 'Verified: record contents match the sealed hash.';
+                    resultElement.className = 'text-sm text-emerald-400';
+                } else if (data.blockchain_details && data.blockchain_details.exists === false) {
+                    resultElement.textContent = 'Not anchored on the blockchain yet (local record intact, awaiting verified on-chain registration).';
+                    resultElement.className = 'text-sm text-amber-400';
+                } else {
+                    resultElement.textContent = 'Alert: record contents do not match the sealed hash.';
+                    resultElement.className = 'text-sm text-rose-400';
+                }
             } catch (error) {
                 resultElement.textContent = error.message || 'Verification failed.';
                 resultElement.className = 'text-sm text-rose-400';
@@ -1177,6 +1188,7 @@
                             <button data-click="openEditEhrModal1" data-arg0="${escTxt(r.record_uuid)}" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-200 px-2 py-1 rounded border border-slate-700">Edit</button>
                             <button data-click="openEhrHistoryModal1" data-arg0="${escTxt(r.record_uuid)}" class="text-xs bg-slate-900 hover:bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">History</button>
                             <button data-click="openPatientDocsModal1" data-arg0="${escTxt(r.patient_name || 'Patient')}" data-arg1="${Number(r.patient_id)}" class="text-xs bg-slate-900 hover:bg-slate-800 text-emerald-300 px-2 py-1 rounded border border-slate-700">Reports</button>
+                            <button data-click="exportRecordFhir1" data-arg0="${escTxt(r.record_uuid)}" class="text-xs bg-slate-900 hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-slate-700" title="Download HL7 FHIR R4 Bundle JSON">FHIR</button>
                             <button data-click="viewQRCode1" data-arg0="${escTxt(r.qr_code_url || '')}" data-arg1="${escTxt(r.record_uuid)}" class="text-xs bg-[#0D1524] hover:bg-slate-800 text-blue-300 px-2 py-1 rounded border border-[#1E2C48]">QR</button>
                             <button data-click="verifyThisRecord1" data-arg0="${escTxt(r.record_uuid)}" class="text-xs bg-blue-950 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded border border-blue-800">Verify</button>
                         </td>
@@ -1225,7 +1237,103 @@
             }
         }
 
-        // AI Disease Risk Prediction
+        // Multi-Disease Risk Screening (Cardiovascular FL Global + Diabetes Framingham Baseline)
+        let activeScreeningDisease = 'cardiovascular';
+        let screeningModelsCache = null;
+
+        async function loadAvailableScreeningModels() {
+            try {
+                const res = await apiFetch(`${API_BASE}/api/ai/models`, { cache: 'no-store' });
+                const data = await res.json();
+                if (!res.ok || !data.success || !Array.isArray(data.models)) return;
+                screeningModelsCache = Object.create(null);
+                data.models.forEach(m => { screeningModelsCache[m.disease] = m; });
+                refreshScreeningModelBadge();
+            } catch (e) {
+                console.log('Could not load screening models:', e);
+            }
+        }
+
+        function refreshScreeningModelBadge() {
+            const actName = document.getElementById('predict-active-model-name');
+            const metricWrap = document.getElementById('predict-active-metric-wrap');
+            const actPill = document.getElementById('predict-growth-pill');
+            const actDot = document.getElementById('predict-status-dot');
+            const btn = document.getElementById('btn-run-predict');
+            if (activeScreeningDisease === 'diabetes') {
+                const dm = screeningModelsCache?.diabetes;
+                if (actName) actName.textContent = dm?.name || 'Diabetes Screening Baseline (Framingham)';
+                if (metricWrap) {
+                    const auc = dm?.metrics_5fold_cv?.roc_auc;
+                    metricWrap.innerHTML = auc != null
+                        ? `5-fold CV AUC <strong id="predict-active-acc" class="text-slate-200 font-mono">${escTxt(auc)}</strong>`
+                        : `Model <strong id="predict-active-acc" class="text-slate-200 font-mono">${dm?.available ? 'Ready' : 'Unavailable'}</strong>`;
+                }
+                if (actPill) {
+                    actPill.textContent = dm?.available ? 'Non-Federated · Research Only' : 'Unavailable';
+                    actPill.className = dm?.available
+                        ? 'text-[10px] font-bold text-amber-300 bg-amber-950 px-2.5 py-0.5 rounded border border-amber-800'
+                        : 'text-[10px] font-bold text-rose-300 bg-rose-950 px-2.5 py-0.5 rounded border border-rose-800';
+                }
+                if (actDot) actDot.className = `w-2 h-2 rounded-full ${dm?.available ? 'bg-amber-400' : 'bg-rose-400'}`;
+                if (btn) {
+                    btn.disabled = dm ? !dm.available : false;
+                    btn.textContent = 'Run Diabetes Screening';
+                }
+            } else {
+                const cv = screeningModelsCache?.cardiovascular;
+                if (actName) actName.textContent = cv?.name || 'Cardiovascular Risk Screening (FL Global)';
+                if (metricWrap) metricWrap.innerHTML = `Held-out accuracy <strong id="predict-active-acc" class="text-slate-200 font-mono">—</strong>`;
+                if (actPill) {
+                    actPill.textContent = 'Federated · Research Only';
+                    actPill.className = 'px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono';
+                }
+                if (actDot) actDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+                if (btn) {
+                    btn.disabled = cv ? !cv.available : false;
+                    btn.textContent = 'Run Cardiovascular Screening';
+                }
+            }
+        }
+
+        function selectDiseaseMode(disease) {
+            activeScreeningDisease = disease === 'diabetes' ? 'diabetes' : 'cardiovascular';
+            const isDm = activeScreeningDisease === 'diabetes';
+            document.getElementById('predict-form-cardio')?.classList.toggle('hidden', isDm);
+            document.getElementById('predict-form-diabetes')?.classList.toggle('hidden', !isDm);
+
+            const cardioBtn = document.getElementById('btn-disease-cardio');
+            const dmBtn = document.getElementById('btn-disease-diabetes');
+            if (cardioBtn) {
+                cardioBtn.setAttribute('aria-pressed', String(!isDm));
+                cardioBtn.className = !isDm
+                    ? 'px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0381FE] text-white transition'
+                    : 'px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white transition';
+            }
+            if (dmBtn) {
+                dmBtn.setAttribute('aria-pressed', String(isDm));
+                dmBtn.className = isDm
+                    ? 'px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0381FE] text-white transition'
+                    : 'px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white transition';
+            }
+
+            // Reset output panel cleanly so results from the other disease are never misread
+            const pctEl = document.getElementById('risk-percentage');
+            const badge = document.getElementById('risk-badge');
+            const factorsBox = document.getElementById('risk-factors-box');
+            const list = document.getElementById('recommendations-list');
+            if (pctEl) { pctEl.innerText = '--%'; pctEl.className = 'text-5xl font-semibold tracking-tight text-slate-200 font-mono'; }
+            if (badge) { badge.innerText = 'Awaiting Input'; badge.className = 'mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700'; }
+            if (factorsBox) factorsBox.classList.add('hidden');
+            if (list) {
+                list.innerHTML = isDm
+                    ? '<li>Enter all 8 Framingham clinical inputs and click Run Diabetes Screening.</li><li>Research baseline only (non-federated, not clinically validated).</li>'
+                    : '<li>Enter patient vitals and click Run Cardiovascular Screening.</li><li>Evaluated against the CKKS + DP-SGD global model (research only).</li>';
+            }
+            refreshScreeningModelBadge();
+            if (!isDm) checkDoctorModelUpdateNotification();
+        }
+
         async function runRiskPrediction() {
             const btn = document.getElementById('btn-run-predict');
             const pctEl = document.getElementById('risk-percentage');
@@ -1233,8 +1341,20 @@
             const list = document.getElementById('recommendations-list');
             const factorsBox = document.getElementById('risk-factors-box');
             const factorsList = document.getElementById('risk-factors-list');
+            const factorsTitle = document.getElementById('risk-factors-title');
+            const isDm = activeScreeningDisease === 'diabetes';
 
-            const payload = {
+            const endpoint = isDm ? `${API_BASE}/api/ai/predict-diabetes` : `${API_BASE}/api/ai/predict-risk`;
+            const payload = isDm ? {
+                male: document.getElementById('dm-male').value,
+                age: document.getElementById('dm-age').value,
+                currentSmoker: document.getElementById('dm-smoker').value,
+                prevalentHyp: document.getElementById('dm-hypertension').value,
+                totChol: document.getElementById('dm-chol').value,
+                sysBP: document.getElementById('dm-sysbp').value,
+                BMI: document.getElementById('dm-bmi').value,
+                glucose: document.getElementById('dm-glucose').value,
+            } : {
                 age: document.getElementById('pred-age').value,
                 sex: document.getElementById('pred-sex')?.value,
                 resting_bp: document.getElementById('pred-bp').value,
@@ -1253,7 +1373,7 @@
             }
 
             try {
-                const res = await apiFetch(`${API_BASE}/api/ai/predict-risk`, {
+                const res = await apiFetch(endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
@@ -1271,7 +1391,7 @@
                 pctEl.innerText = `${data.risk_probability}%`;
                 badge.innerText = data.risk_level;
 
-                if (data.risk_probability >= 65) {
+                if (data.risk_probability >= (isDm ? 70 : 65)) {
                     badge.className = "mt-3 inline-block text-xs font-medium px-3 py-1 rounded-full bg-rose-950 text-rose-400 border border-rose-800";
                     pctEl.className = "text-5xl font-semibold tracking-tight text-rose-400 font-mono";
                 } else if (data.risk_probability >= 40) {
@@ -1284,9 +1404,32 @@
 
                 if (factorsBox && factorsList) {
                     factorsList.innerHTML = '';
-                    const factors = data.top_factors || [];
-                    if (factors.length > 0) {
-                        factors.forEach(f => {
+                    if (isDm && data.cv_metrics) {
+                        if (factorsTitle) factorsTitle.textContent = '5-Fold CV Model Metrics';
+                        const m = data.cv_metrics;
+                        [
+                            ['ROC-AUC', String(m.roc_auc)],
+                            ['Sensitivity / Specificity', `${m.sensitivity}% / ${m.specificity}%`],
+                            ['Balanced Accuracy', `${m.balanced_accuracy}%`],
+                            ['Brier Score', String(m.brier_score)],
+                            ['Prevalence (Cohort)', `${m.prevalence_pct}%`],
+                            ['Model SHA-256', `${String(data.model_hash || '').slice(0, 18)}…`],
+                        ].forEach(([k, v]) => {
+                            const row = document.createElement('div');
+                            row.className = 'flex items-center justify-between bg-[#0B1120] border border-slate-800/80 rounded-md px-2.5 py-1.5';
+                            const nameEl = document.createElement('span');
+                            nameEl.className = 'text-slate-300';
+                            nameEl.textContent = k;
+                            const valEl = document.createElement('span');
+                            valEl.className = 'text-slate-200 font-mono text-[11px]';
+                            valEl.textContent = v;
+                            row.append(nameEl, valEl);
+                            factorsList.appendChild(row);
+                        });
+                        factorsBox.classList.remove('hidden');
+                    } else if ((data.top_factors || []).length > 0) {
+                        if (factorsTitle) factorsTitle.textContent = 'Top Model Factors';
+                        (data.top_factors || []).forEach(f => {
                             const row = document.createElement('div');
                             row.className = 'flex items-center justify-between bg-[#0B1120] border border-slate-800/80 rounded-md px-2.5 py-1.5';
                             const nameEl = document.createElement('span');
@@ -1305,24 +1448,36 @@
                 }
 
                 list.innerHTML = "";
-                if (data.model) {
+                if (isDm) {
                     const liModel = document.createElement('li');
                     liModel.className = 'text-slate-200 font-medium';
-                    const cvText = data.cv_accuracy ? `5-fold CV ${data.cv_accuracy}%, AUC ${data.cv_roc_auc}` : `Accuracy ${data.held_out_accuracy}%`;
-                    const epsText = data.privacy_epsilon ? `, ε=${data.privacy_epsilon}` : '';
-                    liModel.textContent = `${data.model} (${cvText}${epsText}).`;
+                    liModel.textContent = data.model_source || 'Framingham Balanced Logistic Baseline (Non-Federated, Research Only)';
                     list.appendChild(liModel);
-                }
-                (data.recommendations || []).forEach(rec => {
-                    const li = document.createElement('li');
-                    li.textContent = rec;
-                    list.appendChild(li);
-                });
-                if (data.warning) {
-                    const liWarn = document.createElement('li');
-                    liWarn.className = 'text-slate-500';
-                    liWarn.textContent = data.warning;
-                    list.appendChild(liWarn);
+                    (data.clinical_notes || []).forEach(rec => {
+                        const li = document.createElement('li');
+                        li.textContent = rec;
+                        list.appendChild(li);
+                    });
+                } else {
+                    if (data.model) {
+                        const liModel = document.createElement('li');
+                        liModel.className = 'text-slate-200 font-medium';
+                        const cvText = data.cv_accuracy ? `5-fold CV ${data.cv_accuracy}%, AUC ${data.cv_roc_auc}` : `Accuracy ${data.held_out_accuracy}%`;
+                        const epsText = data.privacy_epsilon ? `, ε=${data.privacy_epsilon}` : '';
+                        liModel.textContent = `${data.model} (${cvText}${epsText}).`;
+                        list.appendChild(liModel);
+                    }
+                    (data.recommendations || []).forEach(rec => {
+                        const li = document.createElement('li');
+                        li.textContent = rec;
+                        list.appendChild(li);
+                    });
+                    if (data.warning) {
+                        const liWarn = document.createElement('li');
+                        liWarn.className = 'text-slate-500';
+                        liWarn.textContent = data.warning;
+                        list.appendChild(liWarn);
+                    }
                 }
             } catch (err) {
                 pctEl.innerText = '--%';
@@ -1338,7 +1493,7 @@
             } finally {
                 if (btn) {
                     btn.disabled = false;
-                    btn.textContent = 'Run Risk Inference';
+                    btn.textContent = isDm ? 'Run Diabetes Screening' : 'Run Cardiovascular Screening';
                 }
             }
         }
@@ -2306,6 +2461,121 @@
             }
         }
 
+        // HL7 FHIR R4 Export & Import (Doctor + Patient)
+        async function exportRecordFhir(recordUuid, statusEl = null) {
+            if (statusEl) {
+                statusEl.textContent = 'Exporting HL7 FHIR R4 Bundle…';
+                statusEl.className = 'text-sm text-slate-300';
+            }
+            try {
+                const res = await apiFetch(`${API_BASE}/api/fhir/export/${encodeURIComponent(recordUuid)}`, { cache: 'no-store' });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || `Export failed (HTTP ${res.status})`);
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/fhir+json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${recordUuid}.fhir.json`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                if (statusEl) {
+                    statusEl.textContent = `Downloaded ${recordUuid}.fhir.json (${(data.entry || []).length} FHIR resources).`;
+                    statusEl.className = 'text-sm text-emerald-400';
+                }
+            } catch (e) {
+                if (statusEl) {
+                    statusEl.textContent = e.message || 'FHIR export failed.';
+                    statusEl.className = 'text-sm text-rose-400';
+                } else {
+                    alert(e.message || 'FHIR export failed.');
+                }
+            }
+        }
+
+        async function openFhirImportModal() {
+            const modal = document.getElementById('fhir-import-modal');
+            const status = document.getElementById('fhir-import-status');
+            if (status) status.classList.add('hidden');
+            const fileInput = document.getElementById('fhir-import-file');
+            if (fileInput) fileInput.value = '';
+            const jsonEl = document.getElementById('fhir-import-json');
+            if (jsonEl) jsonEl.value = '';
+            await fetchDoctorPatients();
+            const srcSelect = document.getElementById('modal-patient-id');
+            const dstSelect = document.getElementById('fhir-import-patient-id');
+            if (srcSelect && dstSelect) {
+                dstSelect.innerHTML = srcSelect.innerHTML;
+                dstSelect.disabled = srcSelect.disabled;
+            }
+            if (modal) modal.classList.remove('hidden');
+        }
+
+        function closeFhirImportModal() {
+            document.getElementById('fhir-import-modal')?.classList.add('hidden');
+        }
+
+        function loadFhirImportFile(inputEl) {
+            const file = inputEl?.files?.[0];
+            if (!file) return;
+            const status = document.getElementById('fhir-import-status');
+            const reader = new FileReader();
+            reader.onload = () => {
+                const ta = document.getElementById('fhir-import-json');
+                if (ta) ta.value = String(reader.result || '');
+                if (status) {
+                    status.textContent = `Loaded ${file.name}. Review JSON and click Import Bundle.`;
+                    status.className = 'text-xs rounded-lg p-2 bg-slate-900/80 text-blue-300 border border-slate-700';
+                }
+            };
+            reader.readAsText(file);
+        }
+
+        async function submitFhirImport(ev) {
+            ev.preventDefault();
+            const btn = document.getElementById('btn-submit-fhir-import');
+            const status = document.getElementById('fhir-import-status');
+            const showErr = msg => {
+                if (status) {
+                    status.textContent = msg;
+                    status.className = 'text-xs rounded-lg p-2 bg-rose-950/60 text-rose-300 border border-rose-800';
+                }
+            };
+            const patientId = Number(document.getElementById('fhir-import-patient-id')?.value);
+            if (!Number.isInteger(patientId) || patientId <= 0) {
+                showErr('Select a registered patient at this hospital.');
+                return;
+            }
+            let bundle;
+            try {
+                bundle = JSON.parse(document.getElementById('fhir-import-json')?.value || '');
+            } catch {
+                showErr('Invalid JSON. Paste or upload a valid HL7 FHIR R4 Bundle JSON file.');
+                return;
+            }
+            if (btn) { btn.disabled = true; btn.textContent = 'Importing…'; }
+            try {
+                const res = await apiFetch(`${API_BASE}/api/fhir/import`, {
+                    method: 'POST',
+                    body: JSON.stringify({ patient_id: patientId, bundle })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || `Import failed (HTTP ${res.status})`);
+                if (status) {
+                    const mCount = Object.keys(data.record?.clinical_metrics || {}).length;
+                    status.textContent = `Imported ${data.record?.record_uuid} (${mCount} LOINC observations saved).`;
+                    status.className = 'text-xs rounded-lg p-2 bg-emerald-950/60 text-emerald-300 border border-emerald-800';
+                }
+                await fetchRecords();
+                setTimeout(() => closeFhirImportModal(), 1200);
+            } catch (e) {
+                showErr(e.message || 'FHIR import failed.');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Import Bundle'; }
+            }
+        }
+
         function closeEhrHistoryModal() {
             document.getElementById('ehr-history-modal').classList.add('hidden');
         }
@@ -2602,6 +2872,11 @@ document.addEventListener("click", event => {
         case "applyGlobalModelUpdate1": applyGlobalModelUpdate(); break;
         case "savePatientConsent1": savePatientConsent(); break;
         case "openCreateModal1": openCreateModal(); break;
+        case "openFhirImportModal1": openFhirImportModal(); break;
+        case "closeFhirImportModal1": closeFhirImportModal(); break;
+        case "exportRecordFhir1": exportRecordFhir(el.dataset.arg0); break;
+        case "selectDiseaseMode1": selectDiseaseMode('cardiovascular'); break;
+        case "selectDiseaseMode2": selectDiseaseMode('diabetes'); break;
         case "verifyDoctorOnChain1": verifyDoctorOnChain(); break;
         case "fetchRecords1": fetchRecords(); break;
         case "runDoctorLocalTraining1": runDoctorLocalTraining(); break;
@@ -2659,6 +2934,7 @@ document.addEventListener("input", event => {
     switch (el.dataset.input) {
         case "updatePasswordStrength1": updatePasswordStrength(el.value); break;
         case "updateEpsilonPreview1": updateEpsilonPreview(); break;
+        case "loadFhirImportFile1": loadFhirImportFile(el); break;
     }
 });
 
@@ -2679,5 +2955,6 @@ document.addEventListener("submit", event => {
         case "submitChangePassword1": submitChangePassword(event); break;
         case "uploadDoctorPatientReport1": uploadDoctorPatientReport(event); break;
         case "submitEditEhr1": submitEditEhr(event); break;
+        case "submitFhirImport1": submitFhirImport(event); break;
     }
 });
