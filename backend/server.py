@@ -88,7 +88,7 @@ from services.abdm_service import (
     validate_abdm_bundle,
 )
 from services.anchor_outbox import AnchorOutboxWorker
-from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics
+from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics, session_idle_tracker
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -393,6 +393,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         token_hash = hash_session_token(token)
         session = db_service.get_session(token_hash)
         if not session:
+            session_idle_tracker.forget(token_hash)
+            return None
+        if not session_idle_tracker.touch_and_check(token_hash):
+            db_service.delete_session(token_hash)
             return None
         return self.current_identity(session["user"])
 
@@ -3090,7 +3094,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/change-password":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             current_password = body.get("current_password", "")
@@ -3108,16 +3112,23 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             db_service.update_user_password(user["id"], hash_password(new_password))
             db_service.clear_db_login_lockout(user["id"])
-            current_hash = hash_session_token(self.extract_session_token())
-            revoked = db_service.delete_other_sessions(user["id"], keep_token_hash=current_hash)
+            old_hash = hash_session_token(self.extract_session_token())
+            revoked = db_service.delete_other_sessions(user["id"], keep_token_hash=None)
+            session_idle_tracker.forget(old_hash)
+            # Rotate session token immediately to prevent session fixation
+            new_sess = self._issue_session(db_user)
             db_service.save_audit_log(
                 record_uuid=f"PWD-{secrets.token_hex(4).upper()}",
                 action="AUTH_PASSWORD_CHANGED",
                 status="VERIFIED_AUTHENTIC",
-                details=f"Password updated; revoked {revoked} other active session(s).",
+                details=f"Password updated; rotated session and revoked {revoked} active session(s).",
                 performed_by=user["id"],
             )
-            self.send_json(200, {"success": True, "message": f"Password updated. {revoked} other session(s) signed out."})
+            self.send_json(
+                200,
+                {"success": True, "message": f"Password updated. Session rotated and {revoked} previous session(s) signed out."},
+                extra_headers=[("Set-Cookie", new_sess["cookie"])],
+            )
             return
 
         if path == "/api/auth/forgot-password":

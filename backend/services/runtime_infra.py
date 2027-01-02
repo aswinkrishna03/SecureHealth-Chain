@@ -243,7 +243,43 @@ class APIRateLimiter:
             return True, 0
 
 
+class SessionIdleTracker:
+    """
+    Enforces bounded sliding idle timeout on authenticated sessions (default 30 min,
+    configurable via `SESSION_IDLE_TIMEOUT_SECONDS`). Zero PII stored — keyed only
+    by SHA-256 session token hash.
+    """
+
+    def __init__(self, idle_timeout_seconds: Optional[int] = None):
+        raw = os.getenv("SESSION_IDLE_TIMEOUT_SECONDS", "1800") if idle_timeout_seconds is None else str(idle_timeout_seconds)
+        try:
+            self.idle_timeout_seconds = max(60, int(raw))
+        except ValueError:
+            self.idle_timeout_seconds = 1800
+        self._lock = threading.Lock()
+        self._last_seen: Dict[str, float] = {}
+
+    def touch_and_check(self, token_hash: str, now: Optional[float] = None) -> bool:
+        """Returns True if session is still active; False if idle timeout exceeded."""
+        ts = float(now if now is not None else time.time())
+        with self._lock:
+            if len(self._last_seen) > 10_000:
+                cutoff = ts - self.idle_timeout_seconds
+                self._last_seen = {k: v for k, v in self._last_seen.items() if v >= cutoff}
+            prev = self._last_seen.get(token_hash)
+            if prev is not None and (ts - prev) > self.idle_timeout_seconds:
+                self._last_seen.pop(token_hash, None)
+                return False
+            self._last_seen[token_hash] = ts
+            return True
+
+    def forget(self, token_hash: str) -> None:
+        with self._lock:
+            self._last_seen.pop(token_hash, None)
+
+
 request_metrics = RequestMetrics()
 api_rate_limiter = APIRateLimiter(
     redis_store=RedisRateLimitStore() if os.getenv("REDIS_URL", "").strip() else None
 )
+session_idle_tracker = SessionIdleTracker()

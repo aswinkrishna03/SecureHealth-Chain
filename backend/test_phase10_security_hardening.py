@@ -18,10 +18,19 @@ for p in (ROOT, os.path.join(ROOT, "backend"), os.path.join(ROOT, "scripts")):
 
 import security_route_audit
 import ship_audit_checkpoint
-from services.runtime_infra import APIRateLimiter
+from services.runtime_infra import APIRateLimiter, SessionIdleTracker
 
 
 class Phase10SecurityHardeningTests(unittest.TestCase):
+    def test_session_idle_timeout_and_forget(self):
+        tr = SessionIdleTracker(idle_timeout_seconds=120)
+        self.assertTrue(tr.touch_and_check("hash-1", now=1000.0))
+        self.assertTrue(tr.touch_and_check("hash-1", now=1119.0))
+        # Idle gap > 120s expires session
+        self.assertFalse(tr.touch_and_check("hash-1", now=1250.0))
+        # After forget, a fresh token starts clean
+        tr.forget("hash-1")
+        self.assertTrue(tr.touch_and_check("hash-1", now=2000.0))
     def test_ast_security_audit_clean(self):
         report = security_route_audit.run_audit()
         self.assertTrue(report["clean"], json.dumps(report, indent=2))
