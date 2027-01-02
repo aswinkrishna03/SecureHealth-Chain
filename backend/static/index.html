@@ -1348,8 +1348,12 @@
                     </div>
                     <label class="flex items-center gap-2 text-xs text-amber-300">
                         <input type="checkbox" id="rx-allergy-override" class="rounded border-slate-600 bg-slate-900">
-                        <span>Explicitly override allergy warning (only when clinically reviewed)</span>
+                        <span>Explicitly override allergy/interaction warning (only when clinically reviewed)</span>
                     </label>
+                    <div>
+                        <label for="rx-override-reason" class="block text-xs text-slate-400 mb-1">Override justification (required only when overriding a warning)</label>
+                        <input type="text" id="rx-override-reason" maxlength="300" placeholder="e.g. Benefit outweighs mild rash history; monitored" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                    </div>
                     <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition">Sign &amp; issue prescription</button>
                 </form>
 

@@ -91,16 +91,31 @@ class Phase4ClinicalWorkflowsTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.status_code, 409)
 
-        # Explicit override succeeds and records warning
+        # Override without written justification rejected (400)
+        with self.assertRaises(ClinicalWorkflowError) as ctx:
+            self.svc.create_prescription(
+                "HOSP-A", DOC_A, PAT_A["id"], PAT_A["name"],
+                "Amoxicillin Clavulanate", "500 mg", "Twice daily",
+                patient_allergies="Penicillin, Amoxicillin",
+                allergy_override=True,
+                allergy_override_reason="ok",
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Explicit override with clinical reason succeeds and records warning + reason in audit chain
         rx, warning = self.svc.create_prescription(
             "HOSP-A", DOC_A, PAT_A["id"], PAT_A["name"],
             "Amoxicillin Clavulanate", "500 mg", "Twice daily",
             patient_allergies="Penicillin, Amoxicillin",
             allergy_override=True,
+            allergy_override_reason="Mild childhood intolerance; cleared by allergy consult",
         )
         self.assertIsNotNone(warning)
         self.assertTrue(rx["allergy_override"])
         self.assertTrue(rx["hash_valid"])
+        with closing(self.dbm._connect("HOSP-A")) as conn:
+            details = [r[0] for r in conn.execute("SELECT detail FROM clinical_events WHERE event='rx_created';").fetchall()]
+            self.assertTrue(any("allergy_override=1" in d and "allergy consult" in d and "safety_source=" in d for d in details))
 
         # Hospital B cannot see HOSP-A Rx
         self.assertEqual(self.svc.list_prescriptions("HOSP-B"), [])

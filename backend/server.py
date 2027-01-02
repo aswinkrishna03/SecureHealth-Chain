@@ -4656,6 +4656,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         ehr_record_uuid=body.get("ehr_record_uuid", ""),
                         patient_allergies=str(profile.get("allergies") or ""),
                         allergy_override=bool(body.get("allergy_override", False)),
+                        allergy_override_reason=str(body.get("allergy_override_reason") or ""),
                     )
                     self.send_json(201, {"success": True, "prescription": rx, "allergy_warning": warning})
                     return

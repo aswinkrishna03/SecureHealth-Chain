@@ -318,6 +318,7 @@
                         refills_allowed: Number(byId("rx-refills")?.value || 0),
                         instructions: byId("rx-instructions")?.value || "",
                         allergy_override: Boolean(byId("rx-allergy-override")?.checked),
+                        allergy_override_reason: byId("rx-override-reason")?.value || "",
                     }),
                 });
                 showBanner(res.allergy_warning ? `Prescription issued with override: ${res.allergy_warning}` : "Prescription issued and hash-sealed.", res.allergy_warning ? "warn" : "ok");

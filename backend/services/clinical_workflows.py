@@ -468,6 +468,7 @@ class ClinicalWorkflowsService:
         ehr_record_uuid: str = "",
         patient_allergies: str = "",
         allergy_override: bool = False,
+        allergy_override_reason: str = "",
     ) -> Tuple[Dict[str, Any], Optional[str]]:
         self.ensure_tables(hospital_id)
         med = str(medication_name or "").strip()[:160]
@@ -491,10 +492,6 @@ class ClinicalWorkflowsService:
         if not (0 <= refills <= 5):
             raise ClinicalWorkflowError("refills_allowed must be between 0 and 5.", 400)
 
-        warnings_list: List[str] = []
-        allergy_warn = check_allergy_match(med, patient_allergies)
-        if allergy_warn:
-            warnings_list.append(allergy_warn)
         with closing(self.db_manager._connect(hospital_id)) as _c:
             active_meds = [
                 r[0]
@@ -503,14 +500,21 @@ class ClinicalWorkflowsService:
                     (hospital_id, int(patient_id)),
                 ).fetchall()
             ]
-        inter_warn = check_active_interactions(med, active_meds)
-        if inter_warn:
-            warnings_list.append(inter_warn)
+        from services.drug_safety import evaluate_medication_safety
+        safety = evaluate_medication_safety(med, patient_allergies, active_meds)
+        warnings_list = list(safety.get("warnings") or [])
+        safety_source = str(safety.get("source") or "local_helper")
         warning = " ".join(warnings_list) if warnings_list else None
+        clean_override_reason = str(allergy_override_reason or "").strip()[:300]
         if warning and not allergy_override:
             raise ClinicalWorkflowError(
-                f"{warning} Review safety warnings or resubmit with explicit allergy_override=true.",
+                f"{warning} Review safety warnings or resubmit with explicit allergy_override=true and allergy_override_reason.",
                 409,
+            )
+        if warning and allergy_override and len(clean_override_reason) < 8:
+            raise ClinicalWorkflowError(
+                "A written clinical justification (allergy_override_reason, at least 8 characters) is required to override a safety warning.",
+                400,
             )
 
         now = _now_iso()
@@ -557,9 +561,9 @@ class ClinicalWorkflowsService:
                         now, now,
                     ),
                 )
-                detail = f"patient={int(patient_id)} med={med[:40]} rx_hash={rx_hash[:18]}"
+                detail = f"patient={int(patient_id)} med={med[:40]} rx_hash={rx_hash[:18]} safety_source={safety_source}"
                 if warning and allergy_override:
-                    detail += " allergy_override=1"
+                    detail += f" allergy_override=1 reason={clean_override_reason[:120]}"
                 clinical_journal.event(conn, "rx_created", rx_uuid, 1, int(doctor["id"]), detail)
                 row = conn.execute("SELECT * FROM prescriptions WHERE rx_uuid = ?;", (rx_uuid,)).fetchone()
                 conn.commit()
