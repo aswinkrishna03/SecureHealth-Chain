@@ -7,10 +7,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends mariadb-server-
 COPY backend/requirements-linux.lock ./backend/
 RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r backend/requirements-linux.lock \
     && python -m pip check
+RUN apt-get update && apt-get install -y --no-install-recommends mariadb-client-core \
+    && rm -rf /var/lib/apt/lists/*
 COPY backend ./backend
 COPY scripts/render_preview.py ./backend/render_preview.py
 COPY fl_core ./fl_core
 COPY blockchain/build ./blockchain/build
 RUN useradd -m -r preview
 USER preview
+RUN test -x /usr/bin/my_print_defaults \
+    && mariadb-install-db --no-defaults --datadir=/tmp/db-check --skip-test-db --auth-root-authentication-method=socket \
+    && rm -rf /tmp/db-check
 CMD ["python", "backend/render_preview.py"]
