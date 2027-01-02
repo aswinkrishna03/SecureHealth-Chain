@@ -91,6 +91,36 @@ class Phase10SecurityHardeningTests(unittest.TestCase):
         self.assertIn("REJECTED_CHAIN_MISMATCH", fc_src)
         self.assertIn("blockchain_ledger.get_global_model_hash_on_chain(server_round)", fc_src)
 
+    def test_upload_exif_stripping_and_pdf_polyglot_blocking(self):
+        import io
+        from PIL import Image
+        from services.malware_scanner import scan_document_bytes, strip_image_metadata
+
+        # Disguised Windows PE executable rejected
+        pe = scan_document_bytes(b"MZ\x90\x00fake-binary", ext=".pdf")
+        self.assertFalse(pe["clean"])
+        self.assertEqual(pe["signature"], "DISGUISED_EXECUTABLE")
+
+        # PDF with embedded JavaScript / EmbeddedFile rejected
+        js_pdf = scan_document_bytes(b"%PDF-1.4\n1 0 obj << /JavaScript (app.alert(1)) >> endobj", ext=".pdf")
+        self.assertFalse(js_pdf["clean"])
+        emb_pdf = scan_document_bytes(b"%PDF-1.4\n1 0 obj << /EmbeddedFile >> endobj", ext=".pdf")
+        self.assertFalse(emb_pdf["clean"])
+
+        # JPEG EXIF GPS/Make metadata stripped cleanly
+        img = Image.new("RGB", (16, 16), color=(100, 150, 200))
+        exif = img.getexif()
+        exif[271] = "SecretCameraMake"
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", exif=exif.tobytes())
+        raw_jpeg = buf.getvalue()
+        self.assertIn(b"SecretCameraMake", raw_jpeg)
+        cleaned = strip_image_metadata(raw_jpeg, ".jpg")
+        self.assertNotIn(b"SecretCameraMake", cleaned)
+        with Image.open(io.BytesIO(cleaned)) as check:
+            self.assertEqual(check.size, (16, 16))
+            self.assertEqual(len(check.getexif()), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -42,7 +42,12 @@ DEFAULT_RETENTION_DAYS = 2555  # 7-year default clinical retention policy (confi
 from .site_scope import Site
 from . import clinical_journal
 from .key_manager import ENVELOPE_MAGIC, HospitalKeyManager, hospital_key_manager
-from .malware_scanner import MalwareDetectedError, quarantine_file, scan_document_bytes
+from .malware_scanner import (
+    MalwareDetectedError,
+    quarantine_file,
+    scan_document_bytes,
+    strip_image_metadata,
+)
 
 
 def _encrypt_report_bytes(hospital_id: str, plaintext: bytes, km: Optional[HospitalKeyManager] = None, report_uuid: str = "") -> bytes:
@@ -953,6 +958,9 @@ class HospitalDatabaseManager:
                 key_manager=self.key_manager, hospital_id=hospital_id,
             )
             raise MalwareDetectedError(f"Document quarantined due to suspicious content ({scan.get('signature')}).")
+
+        if ext in (".png", ".jpg", ".jpeg"):
+            content_bytes = strip_image_metadata(content_bytes, ext)
 
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(original_filename))[:120]
         stored_name = f"{_safe_id(report_uuid)}{ext}.enc"
