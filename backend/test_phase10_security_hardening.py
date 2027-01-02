@@ -75,6 +75,12 @@ class Phase10SecurityHardeningTests(unittest.TestCase):
         self.assertIn('GLOBAL_MODEL_ADOPTED_BY_CMO', src)
         self.assertIn('"adoption_mode": "pending_cmo_approval"', src)
         self.assertNotIn('Persist redistributed global model in every participating hospital', src)
+        # Independent on-chain cross-check prevents dual weights+hash JSON tampering
+        self.assertIn("chain_verify = blockchain_ledger.get_global_model_hash_on_chain(latest_round)", src)
+        with open(os.path.join(ROOT, "fl_core", "flower_client.py"), "r", encoding="utf-8") as f:
+            fc_src = f.read()
+        self.assertIn("REJECTED_CHAIN_MISMATCH", fc_src)
+        self.assertIn("blockchain_ledger.get_global_model_hash_on_chain(server_round)", fc_src)
 
 
 if __name__ == "__main__":

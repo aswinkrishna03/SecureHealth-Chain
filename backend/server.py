@@ -1891,6 +1891,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
                 return
             latest_round = int(gm_meta.get("round") or 1)
+            chain_verify = blockchain_ledger.get_global_model_hash_on_chain(latest_round)
+            on_chain_hash = str(chain_verify.get("global_model_hash") or "")
+            if not chain_verify.get("on_chain") or not on_chain_hash or on_chain_hash.lower() != recomputed.lower():
+                self.send_json(409, {
+                    "success": False,
+                    "message": (
+                        "On-chain global model verification failed — file hash does not match the "
+                        "immutable blockchain record (or blockchain is unavailable). Refused to adopt."
+                    ),
+                })
+                return
             hospital_db_manager.save_adopted_global_model(
                 hid, latest_round, recomputed,
                 {"coefficients": gm_meta["coefficients"], "intercept": gm_meta.get("intercept", 0.0)},

@@ -362,6 +362,25 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         server_round = int(config.get("server_round", 1))
         expected_hash = str(config.get("global_model_hash", ""))
         vec = parameters_from_ndarrays(parameters)
+        # Independently verify Central's announced hash against the immutable blockchain record!
+        chain_verify = blockchain_ledger.get_global_model_hash_on_chain(server_round)
+        on_chain_hash = str(chain_verify.get("global_model_hash") or "")
+        computed_hash = hash_parameters(vec)
+        if (
+            not chain_verify.get("on_chain")
+            or not on_chain_hash
+            or on_chain_hash.lower() != expected_hash.lower()
+            or on_chain_hash.lower() != computed_hash.lower()
+        ):
+            metrics = evaluate_parameters(self.x_val, self.y_val, vec)
+            return float(metrics["loss"]), int(len(self.y_val)), {
+                "hospital_id": self.hospital_id,
+                "accuracy": float(metrics["accuracy"]),
+                "roc_auc": float(metrics["roc_auc"] or 0.0),
+                "f1_score": float(metrics["f1_score"]),
+                "global_hash_verified": False,
+                "adoption_decision": "REJECTED_CHAIN_MISMATCH",
+            }
         # Phase 16G: Evaluate candidate locally BEFORE promoting to active model!
         decision = hospital_db_manager.evaluate_and_promote_candidate_model(
             self.hospital_id,
