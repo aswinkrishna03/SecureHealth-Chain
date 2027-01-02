@@ -1,0 +1,93 @@
+# Single institution. Use a separate Compose project and host per hospital.
+# The portal and worker share the site's local disk, never a coordinator volume.
+name: shc-${SHC_SITE_STORE_ID:?Set a site store UUID}
+
+x-site: &site
+  SHC_ENV: staging
+  SECUREHEALTH_ENV: staging
+  SHC_SITE_ID: ${SHC_SITE_ID:?Set a hospital ID}
+  SHC_SITE_STORE_ID: ${SHC_SITE_STORE_ID:?Set a site store UUID}
+  HOSPITAL_ID: ${SHC_SITE_ID:?Set a hospital ID}
+  ENABLE_DEMO_SEED: "0"
+  DISABLE_DEMO_SEED: "1"
+  ALLOW_DEV_MNEMONIC: "0"
+  ALLOW_DEV_CMO_AUTOSIGN: "0"
+  KMS_MASTER_KEK: ${KMS_MASTER_KEK:?Set this site's KEK}
+  GANACHE_URL: ${GANACHE_URL:?Set the approved RPC endpoint}
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: shc_accounts
+      MYSQL_USER: shc_site
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the site database password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set an independent root password}
+    volumes:
+      - accounts:/var/lib/mysql
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  portal:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      <<: *site
+      SERVER_HOST: 0.0.0.0
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: shc_accounts
+      MYSQL_USER: shc_site
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the site database password}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set a separate MFA key}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set a public HTTPS origin}
+      FORCE_HTTPS: "1"
+      CLAMAV_HOST: ${CLAMAV_HOST:?Set an approved scanner host}
+      REQUIRE_CLAMAV: "1"
+    volumes:
+      - clinical:/app/backend/data
+      - qr:/app/backend/static/qrcodes
+    networks: [private, gateway]
+    ports:
+      - "127.0.0.1:${SHC_SITE_PORT:-5080}:5000"
+    security_opt: [no-new-privileges:true]
+
+  worker:
+    profiles: [federation]
+    build:
+      context: .
+      dockerfile: Dockerfile.hospital
+    environment:
+      <<: *site
+      FL_SERVER_ADDRESS: ${FL_SERVER_ADDRESS:-}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -n "$$FL_SERVER_ADDRESS"
+        exec python fl_core/flower_client.py --hospital-id "$$HOSPITAL_ID" --server "$$FL_SERVER_ADDRESS"
+    volumes:
+      - clinical:/app/backend/data
+      - type: bind
+        source: ${SHC_SITE_CLIENT_DIR:-./private-site-client}
+        target: /app/fl_core/certs
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [federation]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  private:
+    internal: true
+  gateway: {}
+  federation: {}
+
+volumes:
+  accounts: {}
+  clinical: {}
+  qr: {}

@@ -3,7 +3,12 @@ import re
 import unittest
 from pathlib import Path
 
-from services.deployment import check_deployment
+import os
+import tempfile
+from unittest.mock import Mock, patch
+from services.deployment import check_deployment, doctor_access_allowed, tls_credentials_valid
+from services.auth_security import get_allowed_origins, is_exact_allowed_origin
+from services.malware_scanner import clamd_ready
 
 
 class DeploymentTests(unittest.TestCase):
@@ -41,7 +46,48 @@ class DeploymentTests(unittest.TestCase):
                 check_deployment({**self.settings, **override})
 
 
+    def test_secure_origins_only(self):
+        for url in ("http://portal.test", "https://portal.test:invalid", "https://user@portal.test",
+                    "https://portal.test/path", "https://portal.test:0", "https://a.test?x"):
+            with self.subTest(url=url), self.assertRaises(RuntimeError):
+                check_deployment({**self.settings, "ALLOWED_ORIGINS": url})
+        with patch.dict(os.environ, self.settings, clear=True):
+            self.assertEqual(get_allowed_origins(5000), {"https://hospital.example"})
+            self.assertFalse(is_exact_allowed_origin("http://localhost:5000", 5000))
+            self.assertTrue(is_exact_allowed_origin("https://hospital.example/signin", 5000))
+
+    def test_current_clinical_privileges(self):
+        registry = Mock()
+        registry.discover_active_verified_hospitals.return_value = [{"hospital_id": "A"}]
+        registry.has_clinical_privileges.return_value = {"allowed": True}
+        self.assertTrue(doctor_access_allowed(registry, "A", "D"))
+        self.assertFalse(doctor_access_allowed(registry, "B", "D"))
+        registry.has_clinical_privileges.return_value = {"allowed": False}
+        self.assertFalse(doctor_access_allowed(registry, "A", "D"))
+
+    def test_no_silent_provisioning_or_heuristic_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(tls_credentials_valid(directory))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            for name in ("server.crt", "ca.crt", "server.key"):
+                (Path(directory) / name).write_text("invalid")
+            self.assertFalse(tls_credentials_valid(directory))
+        with patch.dict(os.environ, {"CLAMAV_HOST": ""}):
+            self.assertFalse(clamd_ready())
+
+
 class PortalTests(unittest.TestCase):
+    def test_responsive_dialog_semantics_and_registration_fields(self):
+        root = Path(__file__).parent / "static"
+        html = (root / "index.html").read_text(encoding="utf8")
+        js = (root / "workflows.js").read_text(encoding="utf8")
+        self.assertEqual(html.count('role="dialog" aria-modal="true"'), 8)
+        for name in ("reg-hosp-legal", "reg-hosp-licence", "reg-hosp-evidence", "reg-hosp-node",
+                     "asn-doc-evidence", "asn-doc-council"):
+            self.assertIn(f'id="{name}"', html)
+            self.assertIn(f"byId('{name}')", js)
+        self.assertNotIn("asn-doc-cmo", html + js)
+
     def test_scripts_and_events(self):
         root = Path(__file__).parent / "static"
         html = (root / "index.html").read_text(encoding="utf8")

@@ -1,0 +1,23 @@
+# Start from an empty build context. Only ship the active server, clients and public assets.
+**
+!backend/
+!backend/requirements.txt
+!backend/server.py
+!backend/manage_site.py
+!backend/site_recovery.py
+!backend/schema.sql
+!backend/services/
+!backend/services/*.py
+!backend/static/
+!backend/static/index.html
+!backend/static/*.js
+!backend/static/*.css
+!backend/static/*-LICENSE.txt
+!backend/static/campus.png
+!fl_core/
+!fl_core/*.py
+!blockchain/
+!blockchain/build/
+!blockchain/build/SecureHealthRegistry.abi
+!blockchain/build/SecureHealthRegistry.bin
+!blockchain/build/deployed_contract.json

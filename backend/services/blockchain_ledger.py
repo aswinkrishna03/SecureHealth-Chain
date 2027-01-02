@@ -648,8 +648,34 @@ class BlockchainLedger:
                 for k in [k for k in self._anchor_cache if str(k[1]).lower() == low]:
                     self._anchor_cache.pop(k, None)
 
+    @staticmethod
+    def ehr_target():
+        """Pin the deployment even if the node is offline during clinical care."""
+        try:
+            with open(DEPLOYED_CONTRACT_PATH, encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            chain = int(manifest["chainId"])
+            address = Web3.to_checksum_address(manifest["contractAddress"])
+            if chain > 0 and int(address, 16):
+                return chain, address
+        except (OSError, ValueError, TypeError, KeyError, NameError):
+            pass
+        return None, None
+
+    def _anchor_cache_key(self, record: Dict[str, Any], key: str, tx: str, rec_hash: str) -> tuple:
+        return (
+            str(self.contract_address or "").lower(),
+            str(tx).lower(),
+            key,
+            str(rec_hash).lower(),
+            str(record.get("chain_id") or ""),
+            str(record.get("contract") or "").lower(),
+            str(record.get("doctor_ref") or ""),
+            str(record.get("hospital_id") or ""),
+        )
+
     def confirm_ehr_anchor(self, record: Dict[str, Any], allow_rpc: bool = True) -> bool | None:
-        """Older rows can have a local ledger hash. Check the receipt and its record version (TTL-cached)."""
+        """Older rows can have a local ledger hash. Check the receipt, block, target and version (TTL-cached)."""
         tx = record.get("blockchain_tx_hash")
         rec_hash = record.get("record_hash")
         if not tx or not rec_hash or record.get("on_chain") is False:
@@ -660,9 +686,8 @@ class BlockchainLedger:
         version = int(record.get("version") or 1)
         if version > 1:
             key += f"-V{version}"
-
         self._ensure_anchor_cache()
-        cache_key = (str(self.contract_address or "").lower(), str(tx).lower(), key, str(rec_hash).lower())
+        cache_key = self._anchor_cache_key(record, key, tx, rec_hash)
         now = time.time()
         with self._anchor_cache_lock:
             cached = self._anchor_cache.get(cache_key)
@@ -673,21 +698,28 @@ class BlockchainLedger:
             return None
 
         try:
-            receipt = self.w3.eth.get_transaction_receipt(tx)
-            if int(receipt.get("status", 0)) != 1 or receipt.get("to") != self.contract_address:
+            if record.get("chain_id") and (self.w3.eth.chain_id != record["chain_id"]
+                                           or self.contract_address != record["contract"]):
                 result: bool | None = False
             else:
-                transaction = self.w3.eth.get_transaction(tx)
-                fn, args = self.contract.decode_function_input(transaction["input"])
-                result = (fn.fn_name == "registerEHR" and args["_recordUUID"] == key
-                          and args["_recordHash"] == to_bytes32(rec_hash))
+                receipt = self.w3.eth.get_transaction_receipt(tx)
+                if int(receipt.get("status", 0)) != 1 or receipt.get("to") != self.contract_address:
+                    result = False
+                elif record.get("chain_id") and self.w3.eth.get_block(receipt.blockNumber).hash != receipt.blockHash:
+                    result = False
+                else:
+                    transaction = self.w3.eth.get_transaction(tx)
+                    fn, args = self.contract.decode_function_input(transaction["input"])
+                    result = (fn.fn_name == "registerEHR" and args["_recordUUID"] == key
+                              and args["_recordHash"] == to_bytes32(rec_hash)
+                              and (not record.get("doctor_ref") or args["_doctorId"] == record["doctor_ref"])
+                              and (not record.get("hospital_id") or args["_hospitalId"] == record["hospital_id"]))
         except Exception:
             result = None  # RPC or historical transaction unavailable
 
         ttl = 3600.0 if result is True else (60.0 if result is False else 10.0)
         with self._anchor_cache_lock:
             if len(self._anchor_cache) >= self._anchor_cache_max:
-                # Evict oldest entry (dict preserves insertion order)
                 self._anchor_cache.pop(next(iter(self._anchor_cache)), None)
             self._anchor_cache[cache_key] = (result, now + ttl)
         return result
@@ -711,7 +743,7 @@ class BlockchainLedger:
             version = int(record.get("version") or 1)
             if version > 1:
                 key += f"-V{version}"
-            cache_key = (str(self.contract_address or "").lower(), str(tx).lower(), key, str(rec_hash).lower())
+            cache_key = self._anchor_cache_key(record, key, tx, rec_hash)
             with self._anchor_cache_lock:
                 cached = self._anchor_cache.get(cache_key)
                 if cached and cached[1] > now:

@@ -129,18 +129,63 @@ class PeerCertStore:
 
 class MutualTLSAuthInterceptor(grpc.ServerInterceptor):
     """
-    Validates EVERY incoming Flower RPC against the OpenSSL-verified X.509 client certificate
-    AND live IdentityTrustRegistry authorization (fail-closed on any error or outage).
+    Validates EVERY incoming Flower RPC against the OpenSSL-verified X.509 client certificate,
+    optional signed X.509 CRL (`crl_path` / `FL_CRL_PATH`), AND live IdentityTrustRegistry
+    authorization (fail-closed on any error, expired/tampered CRL, or outage).
     """
 
-    def __init__(self, identity_registry, peer_store: Optional[PeerCertStore] = None):
+    def __init__(
+        self,
+        identity_registry,
+        peer_store: Optional[PeerCertStore] = None,
+        crl_path: Optional[str] = None,
+        ca_cert_path: Optional[str] = None,
+        require_crl: Optional[bool] = None,
+    ):
         self.identity_registry = identity_registry
         self.peer_store = peer_store or PeerCertStore()
+        self.crl_path = (crl_path if crl_path is not None else os.getenv("FL_CRL_PATH", "")).strip() or None
+        self.ca_cert_path = (ca_cert_path if ca_cert_path is not None else os.getenv("FL_CA_CERT_PATH", "")).strip() or None
+        if require_crl is None:
+            self.require_crl = os.getenv("REQUIRE_CRL", "0").strip().lower() in ("1", "true", "yes")
+        else:
+            self.require_crl = bool(require_crl)
+
+    def _check_crl_bytes(self, pem_bytes: bytes) -> None:
+        if not self.crl_path:
+            if self.require_crl:
+                raise PermissionError("REQUIRE_CRL=1 but FL_CRL_PATH is not configured (fail-closed).")
+            return
+        if not self.ca_cert_path:
+            raise PermissionError("CRL enforcement requires FL_CA_CERT_PATH (fail-closed).")
+        import tempfile
+        from pki_crl import verify_cert_against_crl
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".crt", delete=False) as tf:
+                tf.write(pem_bytes)
+                tmp_path = tf.name
+            res = verify_cert_against_crl(tmp_path, self.ca_cert_path, self.crl_path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        if not res.get("valid"):
+            raise PermissionError(f"CRL check failed: {res.get('reason')}")
 
     def _authorize_context(self, context: grpc.ServicerContext) -> Dict[str, Any]:
         if self.identity_registry is None:
             raise PermissionError("IdentityTrustRegistry unavailable (fail-closed).")
         info = extract_verified_peer_cert_info(context)
+        if self.crl_path or self.require_crl:
+            pem_list = (context.auth_context() or {}).get("x509_pem_cert") or []
+            if not pem_list:
+                raise PermissionError("Missing TLS client certificate for CRL verification.")
+            pem_bytes = pem_list[0] if isinstance(pem_list[0], (bytes, bytearray)) else str(pem_list[0]).encode("utf-8")
+            self._check_crl_bytes(bytes(pem_bytes))
         res = self.identity_registry.is_certificate_authorized(info["hospital_id"], info["cert_serial"])
         if not res.get("authorized"):
             raise PermissionError(f"Client certificate rejected: {res.get('reason')}")

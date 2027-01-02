@@ -19,9 +19,12 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from Crypto.Cipher import AES
+from .site_scope import Site
 
 KEYSTORE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "keystore"))
 ENVELOPE_MAGIC = b"SHENV2"  # SHENV2 + uint8(len(key_id)) + key_id + 12B nonce + 16B tag + ciphertext
@@ -125,12 +128,23 @@ class HospitalKeyManager:
     """Manages independent, rotatable, envelope-encrypted AES-256-GCM DEKs per hospital."""
 
     def __init__(self, provider: Optional[KMSProvider] = None, keystore_dir: str = KEYSTORE_DIR):
+        self.site = Site.from_env(os.environ)
         self.keystore_dir = keystore_dir
         os.makedirs(self.keystore_dir, exist_ok=True)
-        self.provider: KMSProvider = provider or EnvKEKProvider(keystore_dir=self.keystore_dir)
+        if provider is not None:
+            self.provider: KMSProvider = provider
+        else:
+            kms_choice = (os.getenv("SHC_KMS_PROVIDER", "env") or "env").strip().lower()
+            if kms_choice != "env":
+                from .kms_providers import build_kms_provider_from_env
+                self.provider = build_kms_provider_from_env()
+            else:
+                self.provider = EnvKEKProvider(keystore_dir=self.keystore_dir)
         self._cache: Dict[Tuple[str, str], bytes] = {}
+        self._writer = threading.RLock()
 
     def _keystore_path(self, hospital_id: str) -> str:
+        self.site.require(hospital_id)
         safe = "".join(c for c in hospital_id if c.isalnum() or c in ("-", "_"))
         if not safe:
             raise ValueError("Invalid hospital_id")
@@ -145,12 +159,24 @@ class HospitalKeyManager:
 
     def _save_metadata(self, hospital_id: str, entries: List[Dict[str, Any]]) -> None:
         path = self._keystore_path(hospital_id)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2)
+        # Write the entire wrapped key set before replacing the current version.
+        fd, tmp = tempfile.mkstemp(dir=self.keystore_dir, prefix=".wrapped-")
         try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(entries, stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def provision_site_key(self, hospital_id: str):
+        """Only the offline provisioner can initialize a fresh site's key set."""
+        with self._writer:
+            if not self.site.hospital or os.path.exists(self._keystore_path(hospital_id)):
+                raise KMSConfigurationError("Provision a new hospital volume.")
+            self._mint_dek(hospital_id, [])
 
     def _mint_dek(self, hospital_id: str, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         for e in entries:
@@ -178,6 +204,8 @@ class HospitalKeyManager:
         entries = self._load_metadata(hospital_id)
         active = next((e for e in reversed(entries) if e.get("status") == "active"), None)
         if not active:
+            if self.site.hospital:
+                raise KMSConfigurationError("Restore the original wrapped key set for this hospital.")
             active = self._mint_dek(hospital_id, entries)
         key_id = active["key_id"]
         if (hospital_id, key_id) not in self._cache:
@@ -185,6 +213,7 @@ class HospitalKeyManager:
         return key_id, self._cache[(hospital_id, key_id)]
 
     def get_dek_by_id(self, hospital_id: str, key_id: str) -> bytes:
+        self.site.require(hospital_id)
         if not key_id.startswith(f"{hospital_id}:"):
             raise PermissionError("Cross-hospital key access denied.")
         if (hospital_id, key_id) in self._cache:
@@ -198,8 +227,11 @@ class HospitalKeyManager:
         return dek
 
     def rotate_hospital_dek(self, hospital_id: str) -> Dict[str, Any]:
-        entries = self._load_metadata(hospital_id)
-        new_entry = self._mint_dek(hospital_id, entries)
+        with self._writer:
+            if self.site.hospital:
+                self.get_active_dek(hospital_id)
+            entries = self._load_metadata(hospital_id)
+            new_entry = self._mint_dek(hospital_id, entries)
         return {k: new_entry[k] for k in ("key_id", "hospital_id", "version", "status", "provider_id", "created_at")}
 
     def list_key_metadata(self, hospital_id: str) -> List[Dict[str, Any]]:
@@ -254,7 +286,7 @@ class HospitalKeyManager:
     def encrypt_field(self, hospital_id: str, value: str, field_name: str = "") -> str:
         if value is None or value == "":
             return ""
-        if str(value).startswith("env2:"):
+        if not self.site.hospital and str(value).startswith("env2:"):
             return str(value)
         env = self.encrypt_envelope(hospital_id, str(value).encode("utf-8"), aad=field_name.encode("utf-8"))
         return "env2:" + base64.b64encode(env).decode("ascii")

@@ -121,3 +121,7 @@ if os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"):
         _shc_server.anchor_outbox_worker.start()
     except Exception:
         pass
+    try:
+        _shc_server.start_anchor_worker()
+    except Exception:
+        pass

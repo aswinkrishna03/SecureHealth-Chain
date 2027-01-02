@@ -76,7 +76,47 @@ def _derive_drill_key(env_key: Optional[str]) -> tuple:
     return secrets.token_bytes(32), "ephemeral-drill-key"
 
 
-def run_dr_drill(data_dir: Path = DATA_DIR, global_model_path: Optional[Path] = None, keep_archive: Optional[Path] = None) -> dict:
+def _optional_mysql_dump(dest_file: Path) -> dict:
+    """Runs read-only `mysqldump` when requested; passes password via MYSQL_PWD (never CLI args)."""
+    dump_bin = shutil.which("mysqldump")
+    if not dump_bin and os.name == "nt":
+        for candidate in (
+            r"C:\xampp\mysql\bin\mysqldump.exe",
+            r"C:\Program Files\MySQL\MySQL Server 8.4\bin\mysqldump.exe",
+            r"C:\Program Files\MySQL\MySQL Server 8.0\bin\mysqldump.exe",
+        ):
+            if os.path.isfile(candidate):
+                dump_bin = candidate
+                break
+    if not dump_bin:
+        return {"included": False, "reason": "mysqldump not found on PATH or standard install dirs"}
+    host = os.getenv("MYSQL_HOST", "127.0.0.1")
+    port = os.getenv("MYSQL_PORT", "3306")
+    user = os.getenv("MYSQL_USER", "root")
+    db_name = os.getenv("MYSQL_DATABASE", "securehealth_db")
+    password = os.getenv("MYSQL_PASSWORD", "")
+    env = dict(os.environ)
+    if password:
+        env["MYSQL_PWD"] = password
+    import subprocess
+    proc = subprocess.run(
+        [
+            dump_bin, f"--host={host}", f"--port={port}", f"--user={user}",
+            "--single-transaction", "--skip-lock-tables", "--no-tablespaces", db_name,
+        ],
+        env=env,
+        capture_output=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
+        return {"included": False, "reason": f"mysqldump failed: {err or proc.returncode}"}
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_bytes(proc.stdout)
+    return {"included": True, "database": db_name, "bytes": len(proc.stdout)}
+
+
+def run_dr_drill(data_dir: Path = DATA_DIR, global_model_path: Optional[Path] = None, keep_archive: Optional[Path] = None, include_mysql: bool = False) -> dict:
     t0 = time.perf_counter()
     key_bytes, key_source = _derive_drill_key(None)
 
@@ -115,6 +155,15 @@ def run_dr_drill(data_dir: Path = DATA_DIR, global_model_path: Optional[Path] = 
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
             manifest[rel] = {"sha256": _sha256_bytes(raw), "bytes": len(raw), "kind": "model"}
+
+        # 2b. Optional MySQL logical dump (read-only consistent snapshot)
+        mysql_status = {"included": False, "reason": "not requested (--include-mysql omitted)"}
+        if include_mysql:
+            dump_rel = "mysql/dump.sql"
+            mysql_status = _optional_mysql_dump(stage_dir / dump_rel)
+            if mysql_status.get("included"):
+                raw = (stage_dir / dump_rel).read_bytes()
+                manifest[dump_rel] = {"sha256": _sha256_bytes(raw), "bytes": len(raw), "kind": "mysql_dump"}
 
         manifest_bytes = json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8")
         (stage_dir / "manifest.json").write_bytes(manifest_bytes)
@@ -169,6 +218,7 @@ def run_dr_drill(data_dir: Path = DATA_DIR, global_model_path: Optional[Path] = 
             "total_rows_verified": total_rows_verified,
             "backup_ms": round((backup_done - t0) * 1000.0, 2),
             "restore_and_verify_rto_ms": round((restore_done - backup_done) * 1000.0, 2),
+            "mysql_dump": mysql_status,
             "mismatches": mismatches,
             "note": "MySQL logical dump and off-site KMS key custody must also be exercised in cloud staging.",
         }
@@ -178,8 +228,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--keep-archive", type=Path, default=None)
+    parser.add_argument("--include-mysql", action="store_true", help="Include read-only mysqldump if available on PATH.")
     args = parser.parse_args()
-    report = run_dr_drill(data_dir=args.data_dir, keep_archive=args.keep_archive)
+    report = run_dr_drill(data_dir=args.data_dir, keep_archive=args.keep_archive, include_mysql=args.include_mysql)
     print(json.dumps(report, indent=2))
     raise SystemExit(0 if report["success"] else 1)
 

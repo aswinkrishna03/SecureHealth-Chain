@@ -29,6 +29,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from eth_account import Account
+from .site_scope import Site
 
 _fl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "fl_core"))
 if _fl_dir not in sys.path:
@@ -180,6 +181,7 @@ class IdentityTrustRegistry:
     def __init__(self, db_path: str = REGISTRY_DB_PATH,
                  external_adapter: Optional[AuthoritativeRegistryAdapter] = None,
                  certs_dir: Optional[str] = None):
+        self.site = Site.from_env(os.environ)
         self.db_path = db_path
         self.external_adapter = external_adapter or UnconfiguredExternalRegistryAdapter()
         self.certs_dir = certs_dir or os.path.join(_fl_dir, "certs")
@@ -187,7 +189,7 @@ class IdentityTrustRegistry:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = self.site.open_sqlite(self.db_path, "registry")
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         return conn
@@ -448,6 +450,7 @@ class IdentityTrustRegistry:
         evidence_doc_ref: str = "",
         verification_source: str = "ONBOARDING_AWAITING_REVIEW",
     ) -> Dict[str, Any]:
+        self.site.require(hospital_id)
         hid = str(hospital_id).strip().upper()
         reg_no = str(legal_registration_no or "").strip().upper()
         lic_no = str(institutional_licence_no or "").strip().upper()
@@ -459,6 +462,9 @@ class IdentityTrustRegistry:
         if not re.fullmatch(r"(0x)?[0-9a-f]{64}", ev_hash):
             raise ValueError("Valid SHA-256 institutional evidence document hash is required.")
 
+        if self.site.hospital and (issue_cert or not isinstance(node_address, str)
+                or not re.fullmatch(r"0x[0-9a-fA-F]{40}", node_address) or int(node_address, 16) == 0):
+            raise ValueError("Use the hospital's public node address and externally provisioned certificate.")
         n_addr = node_address or Account.create().address
         cert_serial = cert_fp = cert_exp = None
         if issue_cert:
@@ -499,6 +505,7 @@ class IdentityTrustRegistry:
         evidence_doc_sha256: str, evidence_doc_ref: str, actor_id: str,
     ) -> Dict[str, Any]:
         """Replaces PENDING-* bootstrap placeholders with real legal credentials before review."""
+        self.site.require(hospital_id)
         hid = str(hospital_id).strip().upper()
         reg_no = str(legal_registration_no or "").strip().upper()
         lic_no = str(institutional_licence_no or "").strip().upper()
@@ -520,6 +527,14 @@ class IdentityTrustRegistry:
             """, (reg_no, lic_no, ev_hash, str(evidence_doc_ref or "")[:500], now, hid))
             if cur.rowcount == 0:
                 raise ValueError(f"Unknown hospital: {hid}")
+            if self.site.hospital:
+                existing = conn.execute("SELECT status FROM hospital_identities WHERE hospital_id=?", (hid,)).fetchone()
+                if existing["status"] in ("SUSPENDED", "REVOKED"):
+                    raise ValueError("Resolve institutional status before replacing credentials.")
+                conn.execute("""UPDATE hospital_identities SET status='PENDING_VERIFICATION', submitted_by=?,
+                                verified_by=NULL,verified_at=NULL,activated_by=NULL,activated_at=NULL,
+                                credential_expires_at=NULL,verification_source=NULL WHERE hospital_id=?""",
+                             (actor_id, hid))
             self._audit(conn, "HOSPITAL_CREDENTIALS_UPDATED", hid, "PENDING_VERIFICATION", {"reg_no": reg_no, "lic_no": lic_no, "evidence_doc_ref": str(evidence_doc_ref or "")[:200]}, actor_id)
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -539,6 +554,12 @@ class IdentityTrustRegistry:
         hosp = self.get_hospital(hid)
         if not hosp:
             raise ValueError(f"Unknown hospital: {hid}")
+        if self.site.hospital:
+            if hosp["status"] in ("SUSPENDED", "REVOKED"):
+                raise PermissionError("Resolve institutional status before review.")
+            if (verification_source not in ("manual_document_review", "authoritative_registry_api")
+                    or not review_reason.strip() or not evidence_doc_ref.strip()):
+                raise ValueError("Provide the verification method, review reason and evidence reference.")
         if verifier_id == hosp["submitted_by"]:
             raise PermissionError("Independent verification required: verifier cannot be the submitter.")
         if approve and (str(hosp["legal_registration_no"]).startswith("PENDING-") or str(hosp["institutional_licence_no"]).startswith("PENDING-")):
@@ -604,6 +625,8 @@ class IdentityTrustRegistry:
         return self.get_hospital(hid)
 
     def renew_hospital_credential(self, hospital_id: str, new_expires_at: str, reviewer_id: str) -> Dict[str, Any]:
+        if self.site.hospital:
+            raise ValueError("Use independent institutional verification and activation for renewal.")
         hid = str(hospital_id).strip().upper()
         exp_dt = _parse_iso(new_expires_at)
         if not exp_dt or exp_dt <= _utc_now():
@@ -666,6 +689,8 @@ class IdentityTrustRegistry:
             raise ValueError(f"Unknown hospital: {hid}")
         if hosp["status"] == "REVOKED" and reinstate:
             raise PermissionError("Revoked hospitals cannot be directly reinstated via appeal; full re-onboarding required.")
+        if self.site.hospital and reinstate and (hosp["status"] != "SUSPENDED" or not hosp["verified_by"]):
+            raise PermissionError("Only a previously verified suspended institution can be reinstated.")
         new_status = "VERIFIED" if reinstate else hosp["status"]
         appeal_st = "APPROVED" if reinstate else "REJECTED"
         now = _utc_now().isoformat()
@@ -899,6 +924,7 @@ class IdentityTrustRegistry:
         now = _utc_now()
         out = []
         for h in self.list_hospitals():
+            self.site.require(h["hospital_id"])
             if h["status"] != "ACTIVE":
                 continue
             exp_dt = _parse_iso(h["credential_expires_at"])
@@ -929,6 +955,7 @@ class IdentityTrustRegistry:
         medical_reg_no: str, registration_council: str, specialty: str,
         evidence_doc_sha256: str, submitted_by: str,
     ) -> Dict[str, Any]:
+        self.site.require(hospital_id)
         hid = str(hospital_id).strip().upper()
         if not self.get_hospital(hid):
             raise ValueError(f"Hospital '{hid}' does not exist in authoritative registry.")
@@ -976,6 +1003,14 @@ class IdentityTrustRegistry:
         if not exp_dt or exp_dt <= _utc_now():
             raise ValueError("credential_expires_at must be a future timestamp.")
 
+        self.site.require(doc["hospital_id"])
+        if self.site.hospital:
+            if verification_source not in ("manual_document_review", "authoritative_registry_api"):
+                raise ValueError("Choose a supported verification method.")
+            if not review_reason.strip() or not evidence_doc_ref.strip():
+                raise ValueError("A review reason and a protected evidence reference are required.")
+            if doc["status"] in ("REVOKED", "SUSPENDED"):
+                raise PermissionError("Suspended or revoked credentials require separate resolution.")
         ext_res = self.external_adapter.verify_doctor_registration(doc["doctor_name"], doc["medical_reg_no"], doc["registration_council"])
         if verification_source == "authoritative_registry_api" and not ext_res.get("verified"):
             raise RuntimeError(ext_res.get("message", "External medical council verification unavailable."))
@@ -1028,7 +1063,25 @@ class IdentityTrustRegistry:
             return {"allowed": False, "reason": "Medical licence expired (suspended automatically)."}
         return {"allowed": True, "is_cmo": bool(doc["is_cmo"])}
 
+    def _check_site_signer(self, address):
+        if not self.site.hospital:
+            return
+        if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address) or int(address, 16) == 0:
+            raise ValueError("Provide a valid nonzero public signer address.")
+        conn = self._connect()
+        try:
+            if conn.execute("""SELECT 1 FROM revoked_identities WHERE LOWER(target_value)=LOWER(?)
+                               UNION SELECT 1 FROM doctor_identities WHERE LOWER(cmo_signer_address)=LOWER(?)
+                               UNION SELECT 1 FROM hospital_identities WHERE LOWER(node_address)=LOWER(?)""",
+                            (address, address, address)).fetchone():
+                raise ValueError("Use a distinct, unrevoked signer address.")
+        finally:
+            conn.close()
+
     def authorize_cmo(self, doctor_id: str, hospital_id: str, signer_address: str, verifier_id: str) -> Dict[str, Any]:
+        self._check_site_signer(signer_address)
+        if self.site.hospital and any(d["is_cmo"] for d in self.list_doctors(hospital_id=hospital_id)):
+            raise ValueError("Revoke the existing CMO grant or rotate its signer first.")
         priv = self.has_clinical_privileges(doctor_id, hospital_id)
         if not priv["allowed"]:
             raise PermissionError(f"Cannot authorize CMO: {priv['reason']}")
@@ -1184,6 +1237,8 @@ class IdentityTrustRegistry:
         doc = self.get_doctor(doctor_id)
         if not doc:
             raise ValueError(f"Unknown doctor: {doctor_id}")
+        if self.site.hospital:
+            raise PermissionError("Use independent doctor verification with current evidence for renewal.")
         if doc["status"] == "REVOKED":
             raise PermissionError("Revoked doctor licences cannot be renewed.")
         if verifier_id == doctor_id:
@@ -1224,6 +1279,7 @@ class IdentityTrustRegistry:
         doc = self.get_doctor(doctor_id)
         if not doc or not doc["is_cmo"]:
             raise ValueError(f"Doctor '{doctor_id}' is not an active CMO.")
+        self._check_site_signer(new_signer_address)
         if actor_id == doctor_id:
             raise PermissionError("Independent approver required for CMO key rotation.")
         now = _utc_now().isoformat()

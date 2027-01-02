@@ -6,6 +6,12 @@
 
 ---
 
+## Single-hospital staging
+
+See [Phase 1 hospital isolation and enrollment](docs/SITE_DEPLOYMENT.md) for the opt-in, new-volume workflow, test commands and release limits. Existing installations stay in their current mode. Do not point site provisioning at an existing hospital or a shared schema.
+
+See [Phase 2 clinical writes and recovery](docs/PHASE2_RECOVERY.md) for retry-safe submissions, the administrator queue and encrypted backup drills. Restored sites remain quarantined pending independent review.
+
 ## 1. Grounding in Recent Research (The EPP-BCFL Paper)
 
 This project is directly designed and implemented around the breakthrough research publication:
@@ -98,13 +104,14 @@ This project is directly designed and implemented around the breakthrough resear
 
 ## 4. Fresh Device Quickstart
 
+Read the [production readiness review](docs/PRODUCTION_READINESS.md) for deployment prerequisites, tested device sizes and open release criteria.
+
 Use a clean clone and a private **development** database. Keep patient data out of this setup. Python serves the portal from `backend/static`.
 
 1. Install Python 3.11+ with pip, Node.js and npm, Ganache (`npm install -g ganache`), and a local MySQL server. Python 3.11 is the tested version. Check TenSEAL wheel availability for your OS and CPU.
 2. In a virtual environment at the repository root, run `python -m pip install -r backend/requirements.txt`. Preview setup and create your local configuration using one of these wrappers.
 
 **Windows PowerShell**
-
 ```powershell
 .\scripts\setup.ps1 --dry-run
 .\scripts\setup.ps1 --skip-mysql --skip-ganache

@@ -130,8 +130,8 @@
         let currentUser = null;
         let pendingMfaChallenge = "";
         const ROLE_TABS = {
-            doctor: ['tab-doctor', 'tab-doctor-edge-fl', 'tab-predict', 'tab-verify'],
-            patient: ['tab-patient'],
+            doctor: ['tab-doctor', 'tab-doctor-edge-fl', 'tab-clinic', 'tab-predict', 'tab-verify'],
+            patient: ['tab-patient', 'tab-clinic'],
             admin: ['tab-fl', 'tab-blockchain']
         };
         const ROLE_DEFAULT_TAB = {
@@ -141,12 +141,31 @@
         };
 
         // Uses HttpOnly SameSite=Strict cookie — session token is never stored in JS storage.
+        const unfinishedWrites = new Map();
+        function clinicalRequest(url, body) {
+            // Keep only this tab's outstanding forms. No patient details enter browser storage.
+            const previous = unfinishedWrites.get(url);
+            if (previous && previous.body === body) return previous;
+            const id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                                  n => n.toString(16).padStart(2,'0')).join('');
+            const request = {id, body};
+            unfinishedWrites.set(url, request);
+            return request;
+        }
+
         async function apiFetch(url, options = {}) {
             const headers = new Headers(options.headers || {});
             if (options.body && typeof options.body === 'string' && !headers.has('Content-Type')) {
                 headers.set('Content-Type', 'application/json');
             }
+            const write = options.method === 'POST' && ['/api/ehr/create', '/api/ehr/update', '/api/fhir/import', '/api/patient/reports/upload']
+                .some(path => url === API_BASE + path) ? clinicalRequest(url, options.body) : null;
+            if (write) headers.set('Idempotency-Key', write.id);
             const response = await window.fetch(url, { ...options, headers, credentials: 'same-origin' });
+            if (write && response.ok) {
+                const result = await response.clone().json();
+                if (result.success && unfinishedWrites.get(url) === write) unfinishedWrites.delete(url);
+            }
             if (currentUser && response.status === 401 && !url.includes('/api/auth/')) {
                 currentUser = null;
                 document.body.style.visibility = 'hidden';
@@ -191,10 +210,21 @@
         }
 
         async function loadPublicHospitalOptions() {
+            const status = byId('directory-status');
+            const submit = byId('reg-submit');
+            const select = byId('reg-hospital');
+            submit.disabled = select.disabled = true;
+            status.textContent = 'Checking hospital availability…';
             try {
                 const res = await fetch(`${API_BASE}/api/hospitals/public-list`);
                 const data = await res.json();
-                const list = data.hospitals || [];
+                if (!res.ok || !data.success || !Array.isArray(data.hospitals)) throw Error();
+                const list = data.hospitals;
+                const needsCode = data.invitation_required === true;
+                byId('invitation-field').classList.toggle('hidden', !needsCode);
+                byId('reg-invitation').required = needsCode;
+                submit.disabled = select.disabled = list.length === 0;
+                status.textContent = list.length ? '' : 'No hospitals are accepting registration here yet. Contact your hospital for access.';
                 const sel = document.getElementById('reg-hospital');
                 if (sel && sel.tagName === 'SELECT') {
                     const prev = sel.value;
@@ -208,7 +238,9 @@
                 if (dl) {
                     dl.innerHTML = list.map(h => `<option value="${escTxt(h.hospital_id)}">${escTxt(h.hospital_name)}</option>`).join('');
                 }
-            } catch (e) { /* keep form usable if offline */ }
+            } catch {
+                status.textContent = 'Hospital directory unavailable. Check your connection and select Register as patient again.';
+            }
         }
 
         function showAuthTab(mode) {
@@ -337,14 +369,16 @@
                 const response = await apiFetch(`${API_BASE}/api/auth/register`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, email, hospital_name, password })
+                    body: JSON.stringify({ name, email, hospital_name, password,
+                        invitation: byId('reg-invitation').value.trim() })
                 });
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error(data.message || 'Registration failed');
 
                 document.getElementById('reg-password').value = '';
+                byId('reg-invitation').value = '';
                 updatePasswordStrength('');
-                successBox.textContent = 'Account created. Sign in with your email and password.';
+                successBox.textContent = data.message || 'Registration received. Sign in if your account is available.';
                 successBox.classList.remove('hidden');
                 setTimeout(() => {
                     document.getElementById('login-email').value = email;
@@ -449,7 +483,7 @@
 
         async function restoreSession() {
             // Clear any legacy token left in sessionStorage by older builds
-            sessionStorage.removeItem('securehealth_token');
+            try { sessionStorage.removeItem('securehealth_token'); } catch { /* Storage may be disabled. */ }
             try {
                 const response = await apiFetch(`${API_BASE}/api/auth/me`);
                 if (!response.ok) return;
@@ -613,7 +647,7 @@
             const allowed = ROLE_TABS[currentUser?.role] || [];
             if (!currentUser || !allowed.includes(tabId)) return false;
 
-            ['tab-doctor', 'tab-doctor-edge-fl', 'tab-patient', 'tab-predict', 'tab-verify', 'tab-fl', 'tab-blockchain'].forEach(id => {
+            ['tab-doctor', 'tab-doctor-edge-fl', 'tab-patient', 'tab-clinic', 'tab-predict', 'tab-verify', 'tab-fl', 'tab-blockchain'].forEach(id => {
                 const panel = document.getElementById(id);
                 if (panel) {
                     panel.classList.add('hidden');
@@ -635,6 +669,7 @@
                 'tab-doctor': 'nav-doctor',
                 'tab-doctor-edge-fl': 'nav-doctor-edge-fl',
                 'tab-patient': 'nav-patient',
+                'tab-clinic': 'nav-clinic',
                 'tab-predict': 'nav-predict',
                 'tab-verify': 'nav-verify',
                 'tab-fl': 'nav-fl',
@@ -651,6 +686,7 @@
             if (tabId === 'tab-doctor-edge-fl') { fetchDoctorEdgeFLInfo(); fetchBlockchainStatus(); checkDoctorModelUpdateNotification(); fetchCmoPendingUpdates(); loadHospitalDatasetEligibilityStats('hospital-dataset-stats'); loadDoctorPendingReports(); loadHospitalModelHistory(); }
 
             if (tabId === 'tab-patient') { fetchPatientRecords(); loadPatientProfile(); loadPatientReports(); loadPatientConsent(); }
+            if (tabId === 'tab-clinic' && typeof window.refreshClinicWorkspace === 'function') { window.refreshClinicWorkspace(); }
             if (tabId === 'tab-fl') { fetchFLStatus(); loadAdminHospitalPanel(); refreshActiveFLJob(); loadReconciliationSummary(); }
             if (tabId === 'tab-fl') fetchBlockchainStatus();
             if (tabId === 'tab-blockchain') { fetchBlocks(); fetchBlockchainStatus(); }
@@ -762,7 +798,7 @@
             if (!user || !ROLE_TABS[user.role]) throw new Error('The signed-in account has no valid portal role.');
             currentUser = user;
             const allowed = new Set(ROLE_TABS[user.role]);
-            ['tab-doctor', 'tab-doctor-edge-fl', 'tab-patient', 'tab-predict', 'tab-verify', 'tab-fl', 'tab-blockchain'].forEach(tabId => {
+            ['tab-doctor', 'tab-doctor-edge-fl', 'tab-patient', 'tab-clinic', 'tab-predict', 'tab-verify', 'tab-fl', 'tab-blockchain'].forEach(tabId => {
                 const isAllowed = allowed.has(tabId);
                 const panel = document.getElementById(tabId);
                 const nav = document.getElementById('nav-' + tabId.slice(4));
@@ -816,6 +852,8 @@
             }
             showTab(ROLE_DEFAULT_TAB[user.role]);
             if (user.role === 'doctor') verifyDoctorOnChain();
+            byId('site-review').classList.toggle('hidden', !user.site_enrollment);
+            byId('patient-invites').classList.toggle('hidden', user.role !== 'admin' || !user.site_enrollment);
             if (user.role === 'admin') fetchDbStatus();
         }
 
@@ -834,7 +872,7 @@
                 return;
             }
             currentUser = null;
-            sessionStorage.removeItem('securehealth_token');
+            try { sessionStorage.removeItem('securehealth_token'); } catch { /* Storage may be disabled. */ }
             window.location.reload();
         }
 
@@ -1072,6 +1110,10 @@
                     meta.className = 'text-xs text-slate-400';
                     meta.textContent = `Record ${record.record_uuid} · ${recordDate(record.created_at, true)}`;
                     card.appendChild(meta);
+                    const sync = document.createElement('p');
+                    sync.className = 'text-xs text-slate-400';
+                    sync.textContent = ehrAnchorLabel(record);
+                    card.appendChild(sync);
 
                     const clinician = document.createElement('p');
                     clinician.className = 'text-sm text-slate-300';
@@ -2034,6 +2076,8 @@
         function ehrAnchorLabel(record) {
             if (record.record_hash && record.blockchain_tx_hash && record.on_chain === true) return 'Anchored';
             if (record.blockchain_tx_hash && record.on_chain == null) return 'Anchor unconfirmed';
+            if (record.anchor_state === 'queued' || record.anchor_state === 'running') return 'Saved locally · Anchor pending';
+            if (record.anchor_state === 'review') return 'Saved locally · Review needed';
             return 'Local only (unanchored)';
         }
 
@@ -2218,6 +2262,13 @@
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Verify failed');
+                if (['UNANCHORED', 'UNCONFIRMED'].includes(data.status)) {
+                    if (st) {
+                        st.textContent = 'Local file matches. Blockchain confirmation is pending.';
+                        st.className = 'text-xs text-amber-400';
+                    }
+                    return;
+                }
                 const msg = data.is_authentic ? `Verified authentic (${reportUuid}).` : `Integrity check failed (${reportUuid}).`;
                 if (st) { st.textContent = msg; st.className = data.is_authentic ? 'text-xs text-emerald-400' : 'text-xs text-rose-400'; }
                 else alert(msg);
@@ -2418,6 +2469,11 @@
             document.getElementById('edit-ehr-chol').value = m.cholesterol ?? '';
             document.getElementById('edit-ehr-hr').value = m.heart_rate ?? '';
             document.getElementById('edit-ehr-note').value = '';
+            byId('edit-ehr-note').required = Boolean(currentUser?.site_bound);
+            byId('confirm-revision-field').classList.toggle('hidden', !currentUser?.site_bound);
+            byId('confirm-revision').required = Boolean(currentUser?.site_bound);
+            byId('confirm-revision').checked = false;
+            byId('edit-ehr-uuid').dataset.version = String(rec.version || 1);
             document.getElementById('edit-ehr-status').textContent = '';
             document.getElementById('edit-ehr-modal').classList.remove('hidden');
         }
@@ -2447,7 +2503,9 @@
                         record_uuid: uuid,
                         diagnosis: document.getElementById('edit-ehr-diagnosis').value.trim(),
                         clinical_metrics: metrics,
-                        change_note: document.getElementById('edit-ehr-note').value.trim() || 'Clinical update'
+                        confirmed: byId('confirm-revision').checked,
+                        expected_version: Number(byId('edit-ehr-uuid').dataset.version),
+                        change_note: document.getElementById('edit-ehr-note').value.trim() || (currentUser?.site_bound ? '' : 'Clinical update')
                     })
                 });
                 const data = await res.json();
@@ -2756,7 +2814,152 @@
             } catch (e) { alert(e.message); }
         }
 
+        function configureReview() {
+            const kind = byId('review-action').value;
+            const doctor = kind === 'doctor' || kind === 'suspend';
+            byId('review-doctor-field').classList.toggle('hidden', !doctor);
+            byId('review-doctor').required = doctor;
+            for (const name of ['expiry', 'evidence', 'reason']) {
+                const field = byId('review-' + name);
+                field.required = kind === 'hospital' || kind === 'doctor' || (kind === 'suspend' && name === 'reason');
+                field.disabled = !field.required;
+                field.closest('label').classList.toggle('hidden', field.disabled);
+            }
+            const details = byId('review-details');
+            details.textContent = doctor ? (byId('review-doctor').selectedOptions[0]?.dataset.details || 'No clinician selected.')
+                                         : details.dataset.hospital || '';
+            byId('site-review').querySelector('[type=checkbox]').checked = false;
+        }
+
+        async function loadSiteReview() {
+            const summary = byId('review-summary');
+            const select = byId('review-doctor');
+            const details = byId('review-details');
+            const submit = byId('site-review').querySelector('button');
+            submit.disabled = true;
+            select.replaceChildren(new Option('Select clinician', ''));
+            details.dataset.hospital = '';
+            try {
+                const [h, d] = await Promise.all(['hospitals', 'doctors'].map(async part => {
+                    const res = await apiFetch(API_BASE + '/api/identity/' + part);
+                    if (!res.ok) throw Error();
+                    return res.json();
+                }));
+                const hospital = h.hospitals.find(item => item.hospital_id === currentUser.hospital_id);
+                summary.textContent = hospital ? hospital.hospital_name + ' · ' + hospital.status + ' · Manual document review'
+                                               : 'Register this hospital before requesting a review.';
+                if (hospital) {
+                    details.dataset.hospital = [hospital.legal_registration_no, hospital.institutional_licence_no,
+                        hospital.evidence_doc_sha256].join(' · ');
+                }
+                for (const doc of d.doctors) {
+                    const opt = new Option(doc.doctor_name + ' · ' + doc.status, doc.doctor_id);
+                    opt.dataset.details = [doc.medical_reg_no, doc.registration_council, doc.specialty,
+                        doc.evidence_doc_sha256].join(' · ');
+                    select.add(opt);
+                }
+                submit.disabled = !hospital;
+            } catch {
+                summary.textContent = 'Credential registry unavailable. Refresh to retry.';
+            }
+            configureReview();
+        }
+
+        async function submitSiteReview(ev) {
+            ev.preventDefault();
+            const kind = byId('review-action').value;
+            const status = byId('review-result');
+            const btn = byId('site-review').querySelector('button');
+            const reason = byId('review-reason').value.trim();
+            const body = { hospital_id: currentUser.hospital_id };
+            const actions = {hospital: 'hospitals/verify', activate: 'hospitals/activate',
+                             doctor: 'doctors/verify', suspend: 'doctors/status'};
+            if (kind === 'doctor' || kind === 'suspend') body.doctor_id = byId('review-doctor').value;
+            if (kind === 'suspend') Object.assign(body, {reason, status: 'SUSPENDED'});
+            if (kind === 'hospital' || kind === 'doctor') {
+                Object.assign(body, {review_reason: reason, evidence_doc_ref: byId('review-evidence').value.trim(),
+                    verification_source: 'manual_document_review',
+                    credential_expires_at: new Date(byId('review-expiry').value).toISOString()});
+                if (kind === 'hospital') body.approve = true;
+                else body.verify_affiliation = true;
+            }
+            btn.disabled = true;
+            try {
+                const res = await apiFetch(API_BASE + '/api/identity/' + actions[kind],
+                                           {method: 'POST', body: JSON.stringify(body)});
+                const data = await res.json();
+                if (!res.ok || !data.success) throw Error(data.message || 'Review not recorded.');
+                status.textContent = 'Decision recorded.';
+                byId('site-review').reset();
+                await loadSiteReview();
+                loadPublicHospitalOptions();
+            } catch (error) {
+                status.textContent = error.message;
+                btn.disabled = false;
+            }
+        }
+
+        document.addEventListener('change', event => {
+            if (['review-doctor', 'review-action'].includes(event.target.id)) configureReview();
+        });
+
+        let queueRequest = 0;
+        async function loadAnchorQueue(retry = null) {
+            const panel = byId('anchor-panel');
+            const hid = byId('anchor-site').value;
+            const status = byId('anchor-summary');
+            const list = byId('anchor-jobs');
+            const request = ++queueRequest;
+            list.replaceChildren();
+            panel.classList.toggle('hidden', !hid);
+            if (!hid) return;
+            status.textContent = 'Checking saved records…';
+            try {
+                const path = API_BASE + '/api/admin/anchors';
+                const res = retry
+                    ? await apiFetch(path + '/retry', {method:'POST', body:JSON.stringify({
+                        hospital_id:hid, record_uuid:retry.record_uuid, version:retry.version})})
+                    : await apiFetch(path + '?hospital_id=' + encodeURIComponent(hid));
+                const data = await res.json();
+                if (request !== queueRequest) return;
+                if (!res.ok || !data.success) throw Error(data.message || 'Queue unavailable.');
+                const counts = data.counts;
+                const pending = (counts.queued || 0) + (counts.running || 0);
+                status.textContent = [
+                    (counts.confirmed || 0) + ' confirmed', pending + ' pending',
+                    (counts.review || 0) + ' need review', (counts.local || 0) + ' local only',
+                    data.audit_valid ? 'Local audit chain intact' : 'Audit mismatch · Contact the operator'
+                ].join(' · ');
+                for (const job of data.jobs) {
+                    const row = document.createElement('li');
+                    const text = document.createElement('span');
+                    text.textContent = job.record_uuid + ' · v' + job.version + ' · ' +
+                        (job.reason || job.state).replaceAll('_', ' ') + ' · Attempts ' + job.attempts;
+                    row.appendChild(text);
+                    if (data.audit_valid && job.state === 'review' &&
+                            ['retry_limit','reverted','credentials_inactive','missing_target'].includes(job.reason)) {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.textContent = 'Retry';
+                        button.addEventListener('click', () => {
+                            if (window.confirm('Confirm the approved ledger deployment and retry this version?')) loadAnchorQueue(job);
+                        });
+                        row.appendChild(button);
+                    }
+                    list.appendChild(row);
+                }
+            } catch (err) {
+                if (request === queueRequest) status.textContent = err.message || 'Queue unavailable. Refresh to retry.';
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            byId('anchor-site').addEventListener('change', () => loadAnchorQueue());
+            byId('anchor-refresh').addEventListener('click', () => loadAnchorQueue());
+        });
+
         async function loadAdminHospitalPanel() {
+            if (currentUser?.site_enrollment) loadSiteReview();
             loadPublicHospitalOptions();
             const tbody = document.getElementById('admin-db-stats-body');
             if (!tbody) return;
@@ -2764,6 +2967,11 @@
                 const res = await apiFetch(`${API_BASE}/api/hospitals/databases`);
                 const data = await res.json();
                 if (!res.ok || !data.success || !Array.isArray(data.databases)) throw Error();
+                const picker = byId('anchor-site');
+                const previous = picker.value;
+                picker.replaceChildren(...data.databases.map(row => new Option(row.hospital_id, row.hospital_id)));
+                if (data.databases.some(row => row.hospital_id === previous)) picker.value = previous;
+                loadAnchorQueue();
                 byId('fl-hospital-count').textContent = data.databases.length;
                 const totals = data.databases.map(row => row.reports_count);
                 byId('fl-report-count').textContent = totals.every(Number.isSafeInteger)
@@ -2778,6 +2986,10 @@
                         <td class="px-3 py-2 text-slate-400">${escTxt(d.size_kb)} KB</td>
                     </tr>
                 `).join('');
+                const headers = tbody.closest('table').tHead.rows[0].cells;
+                for (const row of tbody.rows) {
+                    Array.from(row.cells).forEach((cell, i) => cell.dataset.label = headers[i].textContent);
+                }
             } catch {
                 byId('fl-hospital-count').textContent = byId('fl-report-count').textContent = '—';
                 tbody.innerHTML = '<tr><td colspan="6">Hospital inventory unavailable. Refresh to retry.</td></tr>';
@@ -2794,18 +3006,56 @@
                     body: JSON.stringify({
                         hospital_id: document.getElementById('reg-hosp-id').value.trim(),
                         hospital_name: document.getElementById('reg-hosp-name').value.trim(),
-                        city: document.getElementById('reg-hosp-city').value.trim()
+                        city: byId('reg-hosp-city').value.trim(),
+                        legal_registration_no: byId('reg-hosp-legal').value.trim(),
+                        institutional_licence_no: byId('reg-hosp-licence').value.trim(),
+                        evidence_doc_sha256: byId('reg-hosp-evidence').value.trim(),
+                        evidence_doc_ref: byId('reg-hosp-ref').value.trim(),
+                        node_address: byId('reg-hosp-node').value.trim()
                     })
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Registration failed');
-                st.textContent = `Registered ${data.hospital.hospital_id} (${data.isolated_db}).`;
+                st.textContent = 'Hospital submitted. Independent verification and activation are pending.';
                 st.className = 'text-xs text-emerald-400';
                 ev.target.reset();
                 loadAdminHospitalPanel();
             } catch (e) {
                 st.textContent = e.message;
                 st.className = 'text-xs text-rose-400';
+            }
+        }
+
+        let inviteTimer;
+        async function submitPatientInvite(ev) {
+            ev.preventDefault();
+            const form = byId('patient-invites');
+            const status = byId('invite-result');
+            const buttons = form.querySelectorAll('button');
+            clearTimeout(inviteTimer);
+            status.textContent = 'Checking enrollment…';
+            buttons.forEach(button => { button.disabled = true; });
+            try {
+                const result = await apiFetch(API_BASE + '/api/admin/patient-invitations', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        action: ev.submitter?.value || 'issue',
+                        identity_checked: byId('invite-checked').checked,
+                        email: byId('invite-email').value.trim(),
+                        chart_ref: byId('invite-chart').value.trim()
+                    })
+                });
+                const data = await result.json();
+                if (!result.ok || !data.success) throw Error(data.message || 'Enrollment unavailable.');
+                form.reset();
+                status.textContent = data.invitation
+                    ? 'Copy now. This code disappears in 60 seconds. ' + data.invitation
+                    : 'Invitation revoked.';
+                inviteTimer = setTimeout(() => { status.textContent = ''; }, 60000);
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                buttons.forEach(button => { button.disabled = false; });
             }
         }
 
@@ -2823,14 +3073,19 @@
                         password: document.getElementById('asn-doc-pw').value,
                         specialty: document.getElementById('asn-doc-spec').value.trim(),
                         license_number: document.getElementById('asn-doc-lic').value.trim(),
-                        is_head_doctor: document.getElementById('asn-doc-cmo').checked
+                        registration_council: byId('asn-doc-council').value.trim(),
+                        evidence_doc_sha256: byId('asn-doc-evidence').value.trim(),
+                        is_head_doctor: false
                     })
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Failed');
-                st.textContent = `Added ${data.doctor.name} to ${data.doctor.hospital_id}.`;
+                st.textContent = data.identity_status === 'PENDING_VERIFICATION'
+                    ? 'Account created. Clinical privileges are pending verification.'
+                    : 'Account created without clinical privileges. Submit credentials to the identity registry.';
                 st.className = 'text-xs text-emerald-400';
                 ev.target.reset();
+                if (currentUser?.site_enrollment) loadSiteReview();
             } catch (e) {
                 st.textContent = e.message;
                 st.className = 'text-xs text-rose-400';
@@ -2889,6 +3144,7 @@ document.addEventListener("click", event => {
         case "showTab5": showTab('tab-verify'); break;
         case "showTab6": showTab('tab-fl'); break;
         case "showTab7": showTab('tab-blockchain'); break;
+        case "showTab8": showTab('tab-clinic'); break;
         case "toggleMenu3": toggleMenu(false);openSecurityModal(); break;
         case "signOut1": signOut(); break;
         case "dismissGlobalUpdateNotification1": dismissGlobalUpdateNotification(); break;
@@ -2975,6 +3231,8 @@ document.addEventListener("submit", event => {
         case "savePatientProfile1": savePatientProfile(event); break;
         case "uploadPatientReport1": uploadPatientReport(event); break;
         case "submitRegisterHospital1": submitRegisterHospital(event); break;
+        case "siteReview": submitSiteReview(event); break;
+        case "patientInvite": submitPatientInvite(event); break;
         case "submitAssignDoctor1": submitAssignDoctor(event); break;
         case "submitChangePassword1": submitChangePassword(event); break;
         case "uploadDoctorPatientReport1": uploadDoctorPatientReport(event); break;

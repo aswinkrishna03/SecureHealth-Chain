@@ -77,6 +77,8 @@ backend/data/
 backend/static/qrcodes/
 mission-window/
 deploy/tls/
+private-site-client/
+*.site.env
 *.key
 *.pem
 *.crt

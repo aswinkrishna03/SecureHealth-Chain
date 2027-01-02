@@ -39,6 +39,8 @@ MAX_REPORT_BYTES = 5 * 1024 * 1024  # 5 MB
 REPORT_ENC_MAGIC = b"SHFILE1"  # legacy v1 format (read-only backward compatibility)
 DEFAULT_RETENTION_DAYS = 2555  # 7-year default clinical retention policy (configurable)
 
+from .site_scope import Site
+from . import clinical_journal
 from .key_manager import ENVELOPE_MAGIC, HospitalKeyManager, hospital_key_manager
 from .malware_scanner import MalwareDetectedError, quarantine_file, scan_document_bytes
 
@@ -104,8 +106,11 @@ def _safe_id(hospital_id: str) -> str:
 
 class HospitalDatabaseManager:
     def __init__(self, root_dir: str = DATA_ROOT, key_manager: Optional[HospitalKeyManager] = None):
+        self.site = Site.from_env(os.environ)
         self.root_dir = root_dir
         self.key_manager: HospitalKeyManager = key_manager or hospital_key_manager
+        if self.site.hospital:
+            self.key_manager.get_active_dek(self.site.hospital)
         os.makedirs(self.root_dir, exist_ok=True)
         # Non-demo portals initialize hospital stores on demand. Creating empty
         # cohort files on import would make dry-run discovery see phantom identities.
@@ -115,30 +120,35 @@ class HospitalDatabaseManager:
                 self.ensure_hospital_db(hid)
 
     def quarantine_dir(self, hospital_id: str) -> str:
+        self.site.require(hospital_id)
         d = os.path.join(self.root_dir, f"{_safe_id(hospital_id)}_quarantine")
         os.makedirs(d, exist_ok=True)
         return d
 
     def db_path(self, hospital_id: str) -> str:
+        self.site.require(hospital_id)
         return os.path.join(self.root_dir, f"{_safe_id(hospital_id)}.db")
 
     def uploads_dir(self, hospital_id: str) -> str:
+        self.site.require(hospital_id)
         d = os.path.join(self.root_dir, f"{_safe_id(hospital_id)}_uploads")
         os.makedirs(d, exist_ok=True)
         return d
 
     def _connect(self, hospital_id: str) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path(hospital_id))
+        conn = self.site.open_sqlite(self.db_path(hospital_id), "clinical")
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
     def ensure_hospital_db(self, hospital_id: str) -> str:
+        self.site.require(hospital_id)
         hid = _safe_id(hospital_id)
         path = self.db_path(hid)
         conn = self._connect(hid)
         try:
+            conn.executescript(clinical_journal.SCHEMA)
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS ehr_records (
                     record_uuid TEXT PRIMARY KEY,
@@ -351,7 +361,7 @@ class HospitalDatabaseManager:
                     conn.execute(f"ALTER TABLE adopted_global_models ADD COLUMN {col_def[0]} {col_def[1]};")
             # Seed real clinical cohort ONCE per isolated hospital DB (zero fabricated rows)
             cnt = conn.execute("SELECT COUNT(*) AS c FROM local_training_samples;").fetchone()["c"]
-            if cnt == 0:
+            if not self.site.hospital and cnt == 0:
                 real_rows = load_real_cohort_for_hospital(hid)
                 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 if real_rows:
@@ -392,13 +402,14 @@ class HospitalDatabaseManager:
             "updated_at": row["updated_at"],
         }
 
-    def save_ehr(self, hospital_id: str, record: Dict[str, Any], change_note: str = "Initial record") -> Dict[str, Any]:
-        self.ensure_hospital_db(hospital_id)
+    def save_ehr(self, hospital_id: str, record: Dict[str, Any], change_note: str = "Initial record", *, connection=None) -> Dict[str, Any]:
+        if connection is None:
+            self.ensure_hospital_db(hospital_id)
         now = record.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
         enc_name = self.key_manager.encrypt_field(hospital_id, str(record.get("patient_name") or ""), "patient_name")
         enc_diag = self.key_manager.encrypt_field(hospital_id, str(record["diagnosis"]), "diagnosis")
         enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(record.get("clinical_metrics") or {}), "clinical_metrics")
-        conn = self._connect(hospital_id)
+        conn = connection if connection is not None else self._connect(hospital_id)
         try:
             conn.execute("""
                 INSERT INTO ehr_records (
@@ -406,14 +417,7 @@ class HospitalDatabaseManager:
                     doctor_specialty, doctor_license, hospital_id, hospital_name,
                     diagnosis, clinical_metrics_json, record_hash, blockchain_tx_hash,
                     qr_code_url, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                ON CONFLICT(record_uuid) DO UPDATE SET
-                    diagnosis = excluded.diagnosis,
-                    clinical_metrics_json = excluded.clinical_metrics_json,
-                    record_hash = excluded.record_hash,
-                    blockchain_tx_hash = excluded.blockchain_tx_hash,
-                    qr_code_url = excluded.qr_code_url,
-                    updated_at = excluded.updated_at;
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);
             """, (
                 record["record_uuid"], int(record["patient_id"]), int(record["doctor_id"]),
                 enc_name, record.get("doctor_name"),
@@ -433,9 +437,11 @@ class HospitalDatabaseManager:
                 record["record_hash"], record.get("blockchain_tx_hash"),
                 int(record["doctor_id"]), record.get("doctor_name"), change_note, now,
             ))
-            conn.commit()
+            if connection is None:
+                conn.commit()
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
         record["version"] = 1
         record["updated_at"] = now
         return record
@@ -443,14 +449,21 @@ class HospitalDatabaseManager:
     def update_ehr(self, hospital_id: str, record_uuid: str, diagnosis: str,
                    clinical_metrics: Dict[str, Any], new_hash: str, tx_hash: str,
                    qr_url: str, updated_by_id: int, updated_by_name: str,
-                   change_note: str = "Updated by attending clinician") -> Optional[Dict[str, Any]]:
-        self.ensure_hospital_db(hospital_id)
+                   change_note: str = "Updated by attending clinician", expected_version: Optional[int] = None, *, connection=None) -> Optional[Dict[str, Any]]:
+        if connection is None:
+            self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        conn = self._connect(hospital_id)
+        conn = connection if connection is not None else self._connect(hospital_id)
         try:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (record_uuid,)).fetchone()
-            if not existing:
+            if not existing or (expected_version is not None and existing["version"] != expected_version):
                 return None
+            if self.site.hospital:
+                if expected_version is None:
+                    raise ValueError("Specify the version being corrected.")
+                change_note = self.key_manager.encrypt_field(hospital_id, change_note, "change_note")
             new_ver = int(existing["version"] or 1) + 1
             enc_diag = self.key_manager.encrypt_field(hospital_id, str(diagnosis), "diagnosis")
             enc_metrics = self.key_manager.encrypt_field(hospital_id, json.dumps(clinical_metrics), "clinical_metrics")
@@ -469,11 +482,13 @@ class HospitalDatabaseManager:
                 record_uuid, new_ver, enc_diag, enc_metrics, new_hash,
                 tx_hash, updated_by_id, updated_by_name, change_note, now,
             ))
-            conn.commit()
+            if connection is None:
+                conn.commit()
             updated = conn.execute("SELECT * FROM ehr_records WHERE record_uuid = ?;", (record_uuid,)).fetchone()
             return self._row_to_ehr(updated)
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
 
     def list_hospital_ids(self) -> List[str]:
         if not os.path.isdir(self.root_dir):
@@ -850,7 +865,9 @@ class HospitalDatabaseManager:
                 (record_uuid,)
             ).fetchall()
             return [
-                {**dict(r), "diagnosis": self.key_manager.decrypt_field(hospital_id, r["diagnosis"] or "", "diagnosis")}
+                {**dict(r), "diagnosis": self.key_manager.decrypt_field(hospital_id, r["diagnosis"] or "", "diagnosis"),
+                 "change_note": self.key_manager.decrypt_field(hospital_id, r["change_note"], "change_note")
+                 if self.site.hospital else r["change_note"]}
                 for r in rows
             ]
         finally:
@@ -919,7 +936,7 @@ class HospitalDatabaseManager:
     def save_report(self, hospital_id: str, report_uuid: str, patient_id: int,
                     original_filename: str, content_bytes: bytes, content_type: str,
                     report_type: str, notes: str, uploaded_by: int,
-                    blockchain_tx_hash: Optional[str] = None) -> Dict[str, Any]:
+                    blockchain_tx_hash: Optional[str] = None, *, delivery=None) -> Dict[str, Any]:
         self.ensure_hospital_db(hospital_id)
         if len(content_bytes) > MAX_REPORT_BYTES:
             raise ValueError("File exceeds the 5 MB limit.")
@@ -941,12 +958,33 @@ class HospitalDatabaseManager:
         stored_name = f"{_safe_id(report_uuid)}{ext}.enc"
         dest = os.path.join(self.uploads_dir(hospital_id), stored_name)
         encrypted_blob = _encrypt_report_bytes(hospital_id, content_bytes, km=self.key_manager, report_uuid=report_uuid)
-        with open(dest, "wb") as f:
-            f.write(encrypted_blob)
         file_hash = "0x" + hashlib.sha256(content_bytes).hexdigest()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         conn = self._connect(hospital_id)
+        created_file = False
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            if delivery:
+                (request_key, fingerprint), doctor_ref, (chain, contract) = delivery
+                if doctor_ref:
+                    clinical_journal.check_consent(conn, patient_id, uploaded_by, bool(self.site.hospital))
+                prior = conn.execute("SELECT * FROM clinical_writes WHERE request_key=?", (request_key,)).fetchone()
+                if prior:
+                    if prior["operation"] != "report" or prior["request_digest"] != fingerprint:
+                        raise clinical_journal.WriteConflict("This key was already used for a different write.")
+                    existing = conn.execute("SELECT * FROM patient_reports WHERE report_uuid=? AND patient_id=?",
+                                            (prior["record_uuid"], patient_id)).fetchone()
+                    if not existing:
+                        raise clinical_journal.WriteConflict("The original report is no longer available.")
+                    return {**{k: existing[k] for k in ("report_uuid","patient_id","hospital_id","original_filename",
+                              "content_type","size_bytes","file_hash","blockchain_tx_hash","report_type","created_at")},
+                            "notes": notes, "replayed": True, "encrypted_at_rest": True}
+            # Allocate a fresh name exclusively. SQLite visibility follows a durable file write.
+            with open(dest, "xb") as f:
+                created_file = True
+                f.write(encrypted_blob)
+                f.flush()
+                os.fsync(f.fileno())
             conn.execute("""
                 INSERT INTO patient_reports (
                     report_uuid, patient_id, hospital_id, original_filename, stored_filename,
@@ -960,7 +998,22 @@ class HospitalDatabaseManager:
                 self.key_manager.encrypt_field(hospital_id, str(notes or "")[:300], "report.notes"),
                 int(uploaded_by), now,
             ))
+            if delivery:
+                state = "local" if not doctor_ref else ("queued" if chain and contract else "review")
+                conn.execute("""INSERT INTO clinical_writes
+                    (record_uuid,version,operation,actor_id,request_key,request_digest,record_hash,hospital_id,
+                     doctor_ref,chain_id,contract,state,reason,created)
+                    VALUES(?,1,'report',?,?,?,?,?,?,?,?,?,?,strftime('%s','now'))""",
+                    (report_uuid, uploaded_by, request_key, fingerprint, file_hash, hospital_id, doctor_ref,
+                     chain, contract, state, "missing_target" if state == "review" else None))
+            clinical_journal.event(conn, "report_saved", report_uuid, 1, uploaded_by, file_hash)
             conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+                if created_file:
+                    os.unlink(dest)
+            raise
         finally:
             conn.close()
         return {
@@ -1069,16 +1122,20 @@ class HospitalDatabaseManager:
         review_notes: str = "",
         mark_under_review: bool = False,
         provenance_ehr_uuid: Optional[str] = None,
+        reviewer_user_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Phase 17E: Doctor reviews an encrypted report, saves validated features & confirmed outcome."""
         self.ensure_hospital_db(hospital_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         conn = self._connect(hospital_id)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM patient_reports WHERE report_uuid = ?;", (report_uuid,)).fetchone()
             if not row:
                 raise ValueError(f"Report '{report_uuid}' not found in hospital {hospital_id}.")
             pid = int(row["patient_id"])
+            if reviewer_user_id:
+                clinical_journal.check_consent(conn, pid, reviewer_user_id, bool(self.site.hospital))
             if mark_under_review and not structured_features and confirmed_target is None:
                 conn.execute(
                     "UPDATE patient_reports SET review_status = 'UNDER_REVIEW', reviewed_by_doctor_id = ?, reviewed_by_name = ?, reviewed_at = ? WHERE report_uuid = ?;",
@@ -1118,6 +1175,13 @@ class HospitalDatabaseManager:
                 elig, enc_sf, None if confirmed_target is None else int(confirmed_target),
                 str(doctor_id), str(doctor_name), enc_notes, now, c_ver, provenance_ehr_uuid, report_uuid,
             ))
+            if reviewer_user_id:
+                conn.execute("""UPDATE clinical_writes SET actor_id=?,doctor_ref=?,
+                                state=CASE WHEN chain_id IS NULL THEN 'review' ELSE 'queued' END,
+                                reason=CASE WHEN chain_id IS NULL THEN 'missing_target' ELSE NULL END
+                                WHERE record_uuid=? AND operation='report' AND state='local'""",
+                             (reviewer_user_id, doctor_id, report_uuid))
+                clinical_journal.event(conn, "report_reviewed", report_uuid, 1, reviewer_user_id, row["file_hash"])
             conn.commit()
             return {
                 "report_uuid": report_uuid,
@@ -1187,19 +1251,30 @@ class HospitalDatabaseManager:
             conn.close()
         return {"request_uuid": request_uuid, "patient_id": int(patient_id), "target_type": target_type, "target_uuid": target_uuid, "status": status, "policy_note": note, "created_at": now}
 
-    def delete_report(self, hospital_id: str, report_uuid: str) -> Optional[Dict[str, Any]]:
+    def delete_report(self, hospital_id: str, report_uuid: str, *, actor=None) -> Optional[Dict[str, Any]]:
         """Removes encrypted report file and DB row unless protected by an active legal hold."""
         if self.is_under_legal_hold(hospital_id, report_uuid):
             raise PermissionError("Report is under an active legal hold and cannot be deleted.")
         self.ensure_hospital_db(hospital_id)
         conn = self._connect(hospital_id)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM patient_reports WHERE report_uuid = ?;", (report_uuid,)).fetchone()
             if not row:
                 return None
             meta = dict(row)
+            if actor and actor["role"] == "doctor":
+                clinical_journal.check_consent(conn, row["patient_id"], actor["id"], bool(self.site.hospital))
+            if conn.execute("SELECT 1 FROM legal_holds WHERE target_uuid=? AND active=1", (report_uuid,)).fetchone():
+                raise PermissionError("Report is under legal hold.")
+            if conn.execute("SELECT 1 FROM clinical_writes WHERE record_uuid=? AND state='running'",
+                            (report_uuid,)).fetchone():
+                raise PermissionError("Report synchronization in progress. Retry later.")
             file_path = os.path.join(self.uploads_dir(hospital_id), os.path.basename(row["stored_filename"]))
             conn.execute("DELETE FROM patient_reports WHERE report_uuid = ?;", (report_uuid,))
+            conn.execute("""UPDATE clinical_writes SET state='deleted',lease=NULL
+                            WHERE record_uuid=? AND operation='report'""", (report_uuid,))
+            clinical_journal.event(conn, "report_deleted", report_uuid, 1, actor["id"] if actor else 0, meta["file_hash"])
             conn.commit()
         finally:
             conn.close()
@@ -1348,7 +1423,7 @@ class HospitalDatabaseManager:
                 if projected_eps > float(max_epsilon_budget):
                     conn.rollback()
                     raise PermissionError(
-                        f"Privacy budget exhausted for {hospital_id}: projected ε={projected_eps:.4f} exceeds max_epsilon_budget={float(max_epsilon_budget):.4f}."
+                        f"Privacy budget exhausted for {hospital_id}: projected Îµ={projected_eps:.4f} exceeds max_epsilon_budget={float(max_epsilon_budget):.4f}."
                     )
             conn.execute(
                 "INSERT INTO privacy_budget_log (round_label, epsilon_spent, noise_multiplier, steps, delta, rdp_vector_json, target_epsilon, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
@@ -1711,6 +1786,7 @@ class HospitalDatabaseManager:
                     purpose, action, hospital_id, recorded_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
             """, (int(patient_id), 1 if research_consent else 0, 1 if record_sharing_consent else 0, str(consent_version)[:20], str(purpose)[:120], action, hospital_id, now))
+            clinical_journal.event(conn, "consent", patient_id, 0, patient_id, f"research={int(research_consent)},sharing={int(record_sharing_consent)}")
             conn.commit()
             return self.get_patient_consent(hospital_id, patient_id)
         finally:
@@ -1728,7 +1804,7 @@ class HospitalDatabaseManager:
         finally:
             conn.close()
 
-    def filter_sharing_restricted_patients(self, hospital_id: str, doctor_id: int) -> set:
+    def filter_sharing_restricted_patients(self, hospital_id: str, doctor_id: int, patient_id=None, candidates=()) -> set:
         """
         Option A record-sharing consent enforcement:
         Returns patient_ids in `hospital_id` that explicitly set `record_sharing_consent = 0`
@@ -1743,6 +1819,20 @@ class HospitalDatabaseManager:
                 int(r["patient_id"])
                 for r in conn.execute("SELECT patient_id FROM patient_consents WHERE record_sharing_consent = 0;").fetchall()
             }
+            if self.site.hospital:
+                # Site accounts start private. Absence of a consent row is not a grant.
+                if candidates:
+                    granted = {int(r[0]) for r in conn.execute(
+                        "SELECT patient_id FROM patient_consents WHERE record_sharing_consent=1")}
+                    revoked.update(set(candidates) - granted)
+                revoked.update(int(r[0]) for r in conn.execute("""
+                    SELECT patient_id FROM (
+                        SELECT patient_id FROM patient_profiles UNION SELECT patient_id FROM patient_reports
+                        UNION SELECT patient_id FROM ehr_records UNION SELECT ? AS patient_id
+                    ) WHERE patient_id IS NOT NULL AND patient_id NOT IN (
+                        SELECT patient_id FROM patient_consents WHERE record_sharing_consent=1
+                    )
+                """, (patient_id,)))
             if not revoked:
                 return set()
             treating = {
@@ -1762,7 +1852,7 @@ class HospitalDatabaseManager:
 
     def doctor_can_access_patient(self, hospital_id: str, doctor_id: int, patient_id: int) -> bool:
         """Returns False iff Option A blocks `doctor_id` from reading `patient_id`'s records/reports."""
-        return int(patient_id) not in self.filter_sharing_restricted_patients(hospital_id, int(doctor_id))
+        return int(patient_id) not in self.filter_sharing_restricted_patients(hospital_id, int(doctor_id), int(patient_id))
 
     def log_break_glass_access(self, hospital_id: str, event_uuid: str, doctor_id: int,
                                doctor_name: str, patient_id: int, justification: str,
@@ -1779,6 +1869,7 @@ class HospitalDatabaseManager:
                 INSERT INTO break_glass_events (event_uuid, doctor_id, doctor_name, patient_id, hospital_id, justification, expires_at, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?);
             """, (event_uuid, int(doctor_id), str(doctor_name)[:100], int(patient_id), hospital_id, clean_just[:400], exp_dt.isoformat(), now_dt.isoformat()))
+            clinical_journal.event(conn, "break_glass", patient_id, 0, doctor_id, event_uuid)
             conn.commit()
         finally:
             conn.close()

@@ -1,12 +1,15 @@
 """
 SecureHealth Chain - Standalone Full-Featured REST API Server
-Runs using Python Standard Library (zero external dependencies required)
+Uses the standard library HTTP server and packages in backend/requirements.txt
 Provides complete API endpoints and serves the interactive Web Dashboard.
 """
 
 import http.server
 import http.cookies
 import socketserver
+import sqlite3
+from contextlib import closing
+import threading
 import json
 import csv
 import io
@@ -33,7 +36,8 @@ if _backend_dir not in sys.path:
 from typing import Dict, Any, List
 
 from dotenv import load_dotenv
-from services.deployment import check_deployment
+from services.deployment import check_deployment, doctor_access_allowed, tls_credentials_valid
+from services.malware_scanner import clamd_ready, ScannerUnavailableError
 
 # Match the DB service's search order, checking settings before any store opens.
 for _path in (os.path.join(_backend_dir, ".env"), os.path.join(_backend_dir, "..", ".env"), os.path.abspath(".env")):
@@ -41,11 +45,30 @@ for _path in (os.path.join(_backend_dir, ".env"), os.path.join(_backend_dir, "..
         load_dotenv(_path, override=False, interpolate=False)
         break
 DEPLOYMENT_MODE = check_deployment(os.environ)
+from services.site_scope import Site, StoreUnavailable, ScopeDenied
+from services import site_enrollment
+SITE = Site.from_env(os.environ)
+SITE.preflight()
+STRICT_SITE = bool(SITE.hospital)
+PERSISTENT = STRICT_SITE or DEPLOYMENT_MODE in {"staging", "production"}
+# One portal writer per site. Serialize competing changes to a chart before
+# generating a version-specific ledger request or updating the patient QR.
+REVISION_LOCKS = [threading.Lock() for _ in range(64)]
 if os.getenv("SHC_IDENTITY_AUDIT") == "1":
     raise RuntimeError("Read-only identity audit settings cannot start the portal.")
 
 from services.crypto_service import calculate_ehr_hash
-from services.qr_service import generate_ehr_qr_code
+from services.qr_service import generate_ehr_qr_code, render_ehr_qr
+from services import clinical_journal, anchor_worker
+from services.clinical_workflows import (
+    ClinicalWorkflowError,
+    ClinicalWorkflowsService,
+    LAB_ABNORMAL_FLAGS,
+    LAB_CATEGORIES,
+    LAB_PRIORITIES,
+    RX_ROUTES,
+    VISIT_TYPES,
+)
 from services.blockchain_ledger import blockchain_ledger
 from services.db_service import db_service, hash_password, verify_password, get_doctor_chain_id
 from services.hospital_db_manager import hospital_db_manager
@@ -55,6 +78,15 @@ from services.model_lifecycle import model_lifecycle
 from services.fl_job_manager import fl_job_manager
 from services.identity_reconciliation import identity_reconciliation
 from services.fhir_service import ehr_to_fhir_bundle, parse_fhir_bundle_to_ehr
+from services.abdm_service import (
+    build_abdm_diagnostic_report_bundle,
+    build_abdm_prescription_bundle,
+    export_care_context_manifest,
+    get_abdm_status,
+    validate_abha_address,
+    validate_abha_number,
+    validate_abdm_bundle,
+)
 from services.anchor_outbox import AnchorOutboxWorker
 from services.runtime_infra import emit_json_log, request_metrics
 from services.auth_security import (
@@ -138,6 +170,7 @@ anchor_outbox_worker = AnchorOutboxWorker(
     audit_callback=lambda **kw: db_service.save_audit_log(**kw),
     poll_interval_seconds=float(os.getenv("OUTBOX_POLL_SECONDS", "15")),
 )
+clinical_workflows = ClinicalWorkflowsService(hospital_db_manager)
 
 
 # An old demo row must never initiate a transaction during an unseeded startup.
@@ -223,7 +256,7 @@ def registered_patient(patient_id):
 
 
 def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system, recorded_at=None):
-    record_uuid = f"EHR-{str(uuid.uuid4())[:8].upper()}"
+    record_uuid = f"EHR-{uuid.uuid4().hex.upper()}"
     hospital_name = doctor["hospital_name"]
     clinical_metrics = dict(clinical_metrics)
     # Retain the latest raw IoMT observations in the sealed EHR snapshot.
@@ -240,26 +273,23 @@ def seal_ehr_record(doctor, patient, diagnosis, clinical_metrics, source_system,
         ]
 
     record_hash = calculate_ehr_hash(patient["id"], hospital_name, diagnosis, clinical_metrics)
-    ledger_receipt = blockchain_ledger.register_ehr_record(record_uuid, record_hash)
-    tx_hash = confirmed_ehr_tx(ledger_receipt)
-    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    hid = doctor["hospital_id"]
+    if patient.get("hospital_id") != hid:
+        raise ScopeDenied()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     record = {
         "record_uuid": record_uuid, "patient_id": patient["id"], "doctor_id": doctor["id"],
         "patient_name": patient["name"], "doctor_name": doctor["name"], "hospital_name": hospital_name,
-        "diagnosis": diagnosis, "clinical_metrics": clinical_metrics, "record_hash": record_hash,
-        "blockchain_tx_hash": tx_hash, "qr_code_url": generate_ehr_qr_code({
-            "record_uuid": record_uuid, "patient_id": patient["id"], "record_hash": record_hash,
-            "blockchain_tx_hash": tx_hash,
-        }), "created_at": created_at, "recorded_at": recorded_at or created_at,
+        "hospital_id": hid, "diagnosis": diagnosis, "clinical_metrics": clinical_metrics,
+        "record_hash": record_hash, "created_at": now, "recorded_at": recorded_at or now,
         "source_system": source_system,
     }
-    EHR_RECORDS_DB[record_uuid] = record
-    AUDIT_LOGS.append({
-        "id": len(AUDIT_LOGS) + 1, "record_uuid": record_uuid, "action": "EHR_HASH_SEALED_LOCAL",
-        "status": "VERIFIED_AUTHENTIC" if tx_hash else "UNANCHORED", "timestamp": created_at,
-        "details": f"Imported from {source_system}. " + ("Anchored" if tx_hash else "Local only (unanchored)"),
-    })
-    return record
+    saved, _ = clinical_journal.store(hospital_db_manager, hid, doctor, get_doctor_chain_id(doctor),
+                                      record, "create", (None, record_hash),
+                                      blockchain_ledger.ehr_target(), "Imported clinical observation")
+    if not STRICT_SITE:
+        EHR_RECORDS_DB[record_uuid] = saved
+    return saved
 
 def send_password_reset_email(to_email: str, reset_url: str, raw_token: str) -> str:
     """
@@ -364,7 +394,38 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         session = db_service.get_session(token_hash)
         if not session:
             return None
-        return session["user"]
+        return self.current_identity(session["user"])
+
+    def current_identity(self, account):
+        if not STRICT_SITE:
+            return account
+        user = dict(account)
+        user["site_enrollment"] = user["role"] == "admin"
+        user["site_bound"] = True
+        SITE.require(user.get("hospital_id"))
+        doctor_id = get_doctor_chain_id(user) if user.get("role") == "doctor" else None
+        if not site_enrollment.has_link(db_service, user, doctor_id):
+            raise ScopeDenied()
+        if doctor_id:
+            # Session snapshots and the historical MySQL head-doctor bit cannot grant privileges.
+            try:
+                doc = identity_registry.get_doctor(doctor_id)
+                user["is_verified"] = bool(
+                    doc and doc["medical_reg_no"] == user["license_number"]
+                    and doc["doctor_name"].strip().casefold() == user["name"].strip().casefold()
+                    and doc["specialty"].strip().casefold() == user["specialty"].strip().casefold()
+                    and doctor_access_allowed(identity_registry, SITE.hospital, doctor_id))
+                user["is_head_doctor"] = bool(user["is_verified"] and doc["is_cmo"]
+                    and identity_registry.is_cmo_authorized(doctor_id, SITE.hospital, doc["cmo_signer_address"]))
+            except Exception as exc:
+                raise StoreUnavailable() from exc
+        return user
+
+    @staticmethod
+    def check_patient_access(user, patient_id):
+        if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(
+                user["hospital_id"], int(user["id"]), int(patient_id)):
+            raise ScopeDenied()
 
     def build_session_cookie(self, token: str, max_age: int) -> str:
         is_https = self.is_https_request()
@@ -387,11 +448,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         safe_user["hospital_name"] = safe_user.get("hospital_name") or "Metro Health General Hospital"
         safe_user["specialty"] = safe_user.get("specialty") or "General Medicine"
 
+        safe_user["site_enrollment"] = STRICT_SITE and user.get("role") == "admin"
+        safe_user["site_bound"] = STRICT_SITE
         safe_user["mfa_enabled"] = bool(safe_user.get("mfa_enabled", False))
         return safe_user
 
     def _issue_session(self, user: Dict[str, Any]) -> Dict[str, Any]:
-        safe_user = self._safe_user_payload(user)
+        safe_user = self._safe_user_payload(self.current_identity(user))
         raw_token = generate_session_token()
         token_hash = hash_session_token(raw_token)
         expires_at = time.time() + SESSION_TTL_SECONDS
@@ -419,6 +482,20 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         if user.get("role") in ("doctor", "patient") and not user.get("hospital_id"):
             self.send_json(403, {"success": False, "message": "Hospital assignment required."})
             return None
+        if STRICT_SITE and user["role"] == "doctor" and not self.path.startswith("/api/auth/"):
+            if not user["is_verified"]:
+                self.send_json(403, {"success": False, "message": "Current clinical privileges and an active hospital are required."})
+                return None
+        elif (user["role"] == "doctor" and not self.path.startswith("/api/auth/")
+                and (DEPLOYMENT_MODE in {"staging", "production"} or not user.get("is_verified"))):
+            try:
+                allowed = doctor_access_allowed(identity_registry, user["hospital_id"], get_doctor_chain_id(user))
+            except Exception:
+                self.send_json(503, {"success": False, "message": "Clinical identity service unavailable."})
+                return None
+            if not allowed:
+                self.send_json(403, {"success": False, "message": "Current clinical privileges and an active hospital are required."})
+                return None
         if roles and user["role"] not in roles:
             self.send_json(403, {"success": False, "message": "Your account role cannot perform this action"})
             return None
@@ -514,11 +591,122 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object")
         return data
 
-    def do_GET(self):
-        self._request_id = (self.headers.get("X-Request-ID") or secrets.token_hex(8))[:64]
+    def write_identity(self, user, operation, body):
+        key = self.headers.get("Idempotency-Key", body.get("idempotency_key"))
+        return clinical_journal.request_identity(user["hospital_id"], user["id"], operation, body, key)
+
+    def save_chart(self, user, record, operation, identity, note, expected=None):
+        hid = user["hospital_id"]
+        saved, duplicate = clinical_journal.store(
+            hospital_db_manager, hid, user, get_doctor_chain_id(user), record, operation, identity,
+            blockchain_ledger.ehr_target(), note, expected)
+        if not duplicate:
+            if not STRICT_SITE:
+                EHR_RECORDS_DB[saved["record_uuid"]] = saved
+            # The hospital journal already contains the durable audit event.
+            action = {"create": "EHR_STORED_LOCALLY", "correct": "EHR_RECORD_UPDATED",
+                      "import": "FHIR_BUNDLE_IMPORTED"}[operation]
+            db_service.save_audit_log(record_uuid=saved["record_uuid"], action=action,
+                                      status="UNANCHORED", performed_by=user["id"],
+                                      details=f"Version {saved['version']} saved locally.")
+        self.send_json(200 if operation == "correct" else 201,
+                       {"success": True, "record": saved, "replayed": duplicate})
+
+    def anchor_admin(self, params):
+        admin = self.require_role("admin")
+        if not admin:
+            return
+        hid = params.get("hospital_id", SITE.hospital)
+        if not isinstance(hid, str) or not any(h["hospital_id"] == hid for h in db_service.get_all_hospitals()):
+            raise ScopeDenied()
+        if self.command == "POST":
+            if type(params.get("version")) is not int or not isinstance(params.get("record_uuid"), str):
+                raise clinical_journal.InvalidWrite("Choose a record and version.")
+            anchor_worker.retry(hospital_db_manager, hid, params["record_uuid"], params["version"],
+                                admin["id"], blockchain_ledger.ehr_target())
+        self.send_json(200, {"success": True, **anchor_worker.queue_info(hospital_db_manager, hid)})
+
+    def revise_chart(self, user, body):
+        hid = user.get("hospital_id") or "HOSP-METRO-01"
+        record_uuid = str(body.get("record_uuid", "")).strip()
+        existing = hospital_db_manager.get_ehr(hid, record_uuid)
+        if not existing:
+            self.send_json(404, {"success": False, "message": "Record not found in your hospital database."})
+            return
+        self.check_patient_access(user, existing["patient_id"])
+        identity = self.write_identity(user, "correct", body)
+        if identity[0]:
+            with closing(hospital_db_manager._connect(hid)) as conn:
+                prior = clinical_journal.replay(conn, hospital_db_manager, identity)
+            if prior:
+                self.send_json(200, {"success": True, "record": prior, "replayed": True})
+                return
+        if STRICT_SITE or "expected_version" in body:
+            if type(body.get("expected_version")) is not int or body["expected_version"] != existing["version"]:
+                self.send_json(409, {"success": False, "message": "The chart has changed. Reload and review the latest version."})
+                return
+            note = body.get("change_note")
+            if STRICT_SITE and (body.get("confirmed") is not True or not isinstance(note, str)
+                    or not 1 <= len(note.strip()) <= 500):
+                self.send_json(400, {"success": False, "message": "Confirm your correction and enter its reason."})
+                return
+        diagnosis = str(body.get("diagnosis", existing["diagnosis"])).strip()
+        clinical_metrics = body.get("clinical_metrics") if isinstance(body.get("clinical_metrics"), dict) else existing["clinical_metrics"]
+        change_note = str(body.get("change_note", "Updated clinical findings")).strip()
+        new_hash = calculate_ehr_hash(existing["patient_id"], existing["hospital_name"], diagnosis, clinical_metrics)
+        revised = dict(existing, diagnosis=diagnosis, clinical_metrics=clinical_metrics, record_hash=new_hash)
+        self.save_chart(user, revised, "correct", identity, change_note, expected=existing["version"])
+
+    def _assign_request_context(self):
+        raw_req_id = (self.headers.get("X-Request-ID") or "").strip()
+        if raw_req_id and re.fullmatch(r"[A-Za-z0-9._-]{8,64}", raw_req_id):
+            self._request_id = raw_req_id
+        else:
+            self._request_id = secrets.token_hex(8)
         self._request_started_at = time.perf_counter()
+
+    def do_GET(self):
+        self._assign_request_context()
+        self.dispatch_scoped(self.handle_get)
+
+    def do_POST(self):
+        self._assign_request_context()
+        self.dispatch_scoped(self.handle_post)
+
+    def dispatch_scoped(self, handler):
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            if STRICT_SITE and parsed.path.startswith("/api/") and parsed.path != "/api/health":
+                SITE.preflight()
+                SITE.check_request(urllib.parse.parse_qs(parsed.query, keep_blank_values=True), query=True)
+            handler()
+        except clinical_journal.WriteConflict as exc:
+            self.send_json(409, {"success": False, "message": str(exc)})
+        except clinical_journal.InvalidWrite as exc:
+            self.send_json(400, {"success": False, "message": str(exc)})
+        except ScannerUnavailableError:
+            self.send_json(503, {"success": False, "message": "Report scanning unavailable. Upload was blocked."})
+        except sqlite3.Error:
+            self.send_json(503, {"success": False, "message": "Clinical storage unavailable. Retry with the same request key."})
+        except ScopeDenied:
+            self.send_json(403, {"success": False, "message": "Hospital assignment, permissions or consent do not allow this action."})
+        except StoreUnavailable:
+            self.send_json(503, {"success": False, "message": "Required site services are unavailable."})
+        except site_enrollment.EnrollmentConflict:
+            self.send_json(409, {"success": False, "message": "Check enrollment details and reconcile any existing account."})
+
+    def handle_get(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if (PERSISTENT and path.startswith("/api/")
+                and path not in {"/api/health", "/api/readiness"} and not db_service.probe_database()):
+            self.send_json(503, {"success": False, "message": "Persistent storage unavailable."})
+            return
+
+        if path == "/api/admin/anchors":
+            self.anchor_admin({k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()})
+            return
 
         # API: Patient Consent History
         if path == "/api/patient/consent/history":
@@ -537,10 +725,12 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
                     return
                 pid = int(qpid)
+                if STRICT_SITE:
+                    self.check_patient_access(user, pid)
             self.send_json(200, {"success": True, "history": hospital_db_manager.get_patient_consent_history(hid, pid)})
             return
 
-        # API: KMS Key Metadata (Admin / CMO only — NEVER returns key bytes!)
+        # API: KMS Key Metadata (Admin / CMO only â€” NEVER returns key bytes!)
         if path == "/api/kms/keys":
             user = self.require_role("admin", "doctor")
             if not user:
@@ -719,10 +909,12 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             hid = user.get("hospital_id") or "HOSP-METRO-01"
             rstatus = urllib.parse.parse_qs(parsed.query).get("review_status", [None])[0]
+            restricted = hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
             self.send_json(200, {
                 "success": True,
                 "hospital_id": hid,
-                "reports": hospital_db_manager.list_reports(hid, review_status=rstatus),
+                "reports": [r for r in hospital_db_manager.list_reports(hid, review_status=rstatus)
+                            if int(r["patient_id"]) not in restricted],
             })
             return
 
@@ -730,7 +922,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             user = self.require_role("admin", "doctor")
             if not user:
                 return
-            hid = user.get("hospital_id") if user["role"] == "doctor" else urllib.parse.parse_qs(parsed.query).get("hospital_id", ["HOSP-METRO-01"])[0]
+            hid = user.get("hospital_id") if user["role"] == "doctor" else urllib.parse.parse_qs(parsed.query).get("hospital_id", [SITE.hospital or "HOSP-METRO-01"])[0]
             self.send_json(200, {
                 "success": True,
                 "hospital_id": hid,
@@ -760,6 +952,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
         # API: Public non-PHI Hospital Directory (names & IDs only, for registration dropdown)
         if path == "/api/hospitals/public-list":
+            active_ids = ({h["hospital_id"] for h in identity_registry.discover_active_verified_hospitals()}
+                          if PERSISTENT else None)
             hospitals = [
                 {
                     "hospital_id": h.get("hospital_id"),
@@ -768,18 +962,19 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 }
                 for h in db_service.get_all_hospitals()
                 if h.get("hospital_id") and h.get("hospital_name")
+                and (active_ids is None or h["hospital_id"] in active_ids)
             ]
             hospitals.sort(key=lambda x: str(x["hospital_name"]).lower())
-            self.send_json(200, {"success": True, "hospitals": hospitals})
+            self.send_json(200, {"success": True, "hospitals": hospitals, "invitation_required": STRICT_SITE})
             return
 
         # API: Health & Readiness Probes (no PHI, no auth required for orchestrators/load balancers)
         if path == "/api/health":
             self.send_json(200, {
                 "status": "ok",
-                "service": "securehealth-chain-central",
+                "service": "securehealth-chain-site" if STRICT_SITE else "securehealth-chain-central",
                 "rate_limit_backend": login_rate_limiter.backend_name,
-                "outbox_worker_enabled": os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"),
+                "anchor_worker_enabled": os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"),
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             })
             return
@@ -815,15 +1010,33 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             issue = model_issue(_load_real_global_model_meta()) if HAS_RISK_MODEL else "engine"
             tls_ok = all(os.path.isfile(os.path.join(os.path.dirname(__file__), "..", "fl_core", "certs", fn))
                          for fn in ("ca.crt", "server.crt", "server.key"))
-            ready = bool(db_ok and registry_ok and not issue and tls_ok)
+            tls_valid = tls_ok and tls_credentials_valid(os.path.join(_backend_dir, "..", "fl_core", "certs"))
+            scanner_required = DEPLOYMENT_MODE in {"staging", "production"} or os.getenv("REQUIRE_CLAMAV") == "1"
+            scanner_ok = clamd_ready() if scanner_required else None
+            site_ok = not STRICT_SITE or any(h["hospital_id"] == SITE.hospital
+                                            for h in identity_registry.discover_active_verified_hospitals())
+            ready = bool(db_ok and site_ok and registry_ok and not issue and tls_valid and scanner_ok is not False)
+            import importlib.util as _ilu
+            sqlcipher_ok = _ilu.find_spec("sqlcipher3") is not None
             self.send_json(200 if ready else 503, {
                 "ready": ready,
+                "deployment_mode": DEPLOYMENT_MODE,
+                "site_active": site_ok if STRICT_SITE else None,
                 "mysql_connected": db_ok,
                 "ganache_live": bc_ok,
                 "registry_abi_supported": registry_ok,
                 "global_model_hash_valid": issue is None,
                 "model_issue": issue,
                 "flower_tls_certs_present": tls_ok,
+                "flower_tls_valid": tls_valid,
+                "crl_configured": bool(os.getenv("FL_CRL_PATH", "").strip()),
+                "clamav_required": scanner_required,
+                "clamav_ready": scanner_ok,
+                "rate_limit_backend": login_rate_limiter.backend_name,
+                "redis_configured": bool(os.getenv("REDIS_URL", "").strip()),
+                "kms_provider": (os.getenv("SHC_KMS_PROVIDER") or "env").strip().lower(),
+                "sqlcipher_available": sqlcipher_ok,
+                "json_logs_enabled": os.getenv("SHC_JSON_LOGS", "0").strip().lower() in ("1", "true", "yes"),
                 "demo_seed_active": (
                     (os.environ.get("SHC_ENV") or os.environ.get("APP_ENV") or os.environ.get("FLASK_ENV") or "production").strip().lower() in {"development", "dev", "local"}
                     and os.environ.get("ENABLE_DEMO_SEED", "0") == "1"
@@ -849,6 +1062,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
                     return
                 pid = int(qpid)
+                if STRICT_SITE:
+                    self.check_patient_access(user, pid)
             self.send_json(200, {"success": True, "consent": hospital_db_manager.get_patient_consent(hid, pid)})
             return
 
@@ -901,6 +1116,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             "/static/utilities.css": "text/css",
             "/static/portal.css": "text/css",
             "/static/workflows.js": "text/javascript",
+            "/static/clinical_ops.js": "text/javascript",
             "/static/portal.js": "text/javascript",
             "/static/html5-qrcode.min.js": "text/javascript",
         }
@@ -916,7 +1132,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             file_name = os.path.basename(path)
             record_uuid = os.path.splitext(file_name)[0]
             hid = viewer.get("hospital_id") or "HOSP-METRO-01"
-            record = hospital_db_manager.get_ehr(hid, record_uuid) or EHR_RECORDS_DB.get(record_uuid)
+            record = hospital_db_manager.get_ehr(hid, record_uuid) or (None if STRICT_SITE else EHR_RECORDS_DB.get(record_uuid))
             if not record:
                 self.send_error(404, "QR record not found")
                 return
@@ -926,8 +1142,21 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if viewer["role"] == "doctor" and record.get("hospital_name") != viewer.get("hospital_name"):
                 self.send_json(403, {"success": False, "message": "You can only open QR codes from your hospital"})
                 return
+            self.check_patient_access(viewer, record["patient_id"])
             if not file_name.endswith((".png", ".svg")):
                 self.send_error(404, "QR file not found")
+                return
+            if file_name.endswith(".png"):
+                # Render the current version only after authorization. A failed render
+                # cannot roll back a visit or leave a stale transaction in the image.
+                buf = io.BytesIO()
+                render_ehr_qr(record).save(buf, format="PNG")
+                self.send_response(200)
+                self.send_security_headers("no-store")
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(buf.tell()))
+                self.end_headers()
+                self.wfile.write(buf.getvalue())
                 return
             file_path = os.path.join(os.path.dirname(__file__), "static", "qrcodes", file_name)
             mime = "image/svg+xml" if file_name.endswith(".svg") else "image/png"
@@ -943,7 +1172,12 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             for h in hospitals:
                 hid = h["hospital_id"]
                 docs = db_service.get_doctors_for_hospital(hid)
-                head_doc = db_service.get_head_doctor_for_hospital(hid)
+                if STRICT_SITE:
+                    docs = [self.current_identity(d) for d in docs]
+                    docs = [d for d in docs if d["is_verified"]]
+                    head_doc = next((d for d in docs if d["is_head_doctor"]), None)
+                else:
+                    head_doc = db_service.get_head_doctor_for_hospital(hid)
                 result.append({
                     "hospital_id": hid,
                     "hospital_name": h["hospital_name"],
@@ -1006,7 +1240,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        # API: Hospital Isolated Database Stats (Admin only — metadata only, zero raw EHR rows)
+        # API: Hospital Isolated Database Stats (Admin only â€” metadata only, zero raw EHR rows)
         if path == "/api/hospitals/databases":
             if not self.require_role("admin"):
                 return
@@ -1024,7 +1258,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 records = hospital_db_manager.list_ehrs(hid, patient_id=user["id"])
                 # Include legacy demo record if linked to this patient and not yet mirrored
                 known = {r["record_uuid"] for r in records}
-                for r in EHR_RECORDS_DB.values():
+                for r in (() if STRICT_SITE else EHR_RECORDS_DB.values()):
                     if str(r.get("patient_id")) == str(user["id"]) and r["record_uuid"] not in known:
                         records.append(r)
             else:
@@ -1038,16 +1272,20 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     records = hospital_db_manager.list_ehrs(hid)
                     known = {r["record_uuid"] for r in records}
-                    for r in EHR_RECORDS_DB.values():
+                    for r in (() if STRICT_SITE else EHR_RECORDS_DB.values()):
                         if r.get("hospital_name") == user.get("hospital_name") and r["record_uuid"] not in known:
                             records.append(r)
                 # Option A: Enforce patient record_sharing_consent for non-treating doctors
                 restricted = hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
                 if restricted:
                     records = [r for r in records if int(r.get("patient_id") or -1) not in restricted]
-            max_rpc = int(os.getenv("EHR_LIST_MAX_ANCHOR_RPC", "10"))
-            anchor_states = blockchain_ledger.confirm_ehr_anchors_batch(records, max_rpc=max_rpc)
-            records = [dict(record, on_chain=state) for record, state in zip(records, anchor_states)]
+            records = clinical_journal.annotate(hospital_db_manager, hid, [dict(r) for r in records])
+            pending_idx = [idx for idx, r in enumerate(records) if "anchor_state" not in r]
+            if pending_idx:
+                max_rpc = int(os.getenv("EHR_LIST_MAX_ANCHOR_RPC", "10"))
+                states = blockchain_ledger.confirm_ehr_anchors_batch([records[idx] for idx in pending_idx], max_rpc=max_rpc)
+                for idx, state in zip(pending_idx, states):
+                    records[idx]["on_chain"] = state
             self.send_json(200, {"success": True, "hospital_id": hid, "isolated_db": os.path.basename(hospital_db_manager.db_path(hid)), "records": records})
             return
 
@@ -1089,6 +1327,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
                     return
                 target_pid = pat["id"]
+            self.check_patient_access(user, target_pid)
             prof = hospital_db_manager.get_patient_profile(hid, target_pid)
             if not prof.get("full_name"):
                 p_user = db_service.get_user_by_id(target_pid)
@@ -1190,7 +1429,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not doctor:
                 return
             hosp_patients = db_service.get_all_patients(doctor.get("hospital_id", "HOSP-METRO-01"))
-            if not hosp_patients:
+            if not hosp_patients and not STRICT_SITE:
                 hosp_patients = [
                     {"id": patient["id"], "name": patient["name"]}
                     for patient in USERS_DB.values()
@@ -1199,6 +1438,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 ]
             else:
                 hosp_patients = [{"id": p["id"], "name": p["name"]} for p in hosp_patients]
+            if STRICT_SITE:
+                restricted = hospital_db_manager.filter_sharing_restricted_patients(
+                    SITE.hospital, doctor["id"], candidates=[int(p["id"]) for p in hosp_patients])
+                hosp_patients = [p for p in hosp_patients if int(p["id"]) not in restricted]
             self.send_json(200, {"success": True, "patients": hosp_patients})
             return
 
@@ -1416,12 +1659,136 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        # ==========================================
+        # PHASE 5: ABDM / NRCeS FHIR R4 (GET)
+        # ==========================================
+        if path == "/api/abdm/status":
+            if not self.require_role("admin", "doctor", "patient"):
+                return
+            self.send_json(200, {"success": True, **get_abdm_status()})
+            return
+
+        if path in ("/api/abdm/export/prescription", "/api/abdm/export/lab"):
+            user = self.require_role("doctor", "patient")
+            if not user:
+                return
+            hid = user.get("hospital_id")
+            if not hid:
+                self.send_json(403, {"success": False, "message": "Account is not bound to a hospital."})
+                return
+            q = urllib.parse.parse_qs(parsed.query)
+            hosp_info = {"hospital_id": hid, "hospital_name": user.get("hospital_name") or hid}
+            if path == "/api/abdm/export/prescription":
+                rx_uuid = (q.get("rx_uuid", [""])[0] or "").strip()
+                rxs = clinical_workflows.list_prescriptions(hid, patient_id=int(user["id"]) if user["role"] == "patient" else None)
+                rx = next((r for r in rxs if r["rx_uuid"] == rx_uuid), None)
+                if not rx:
+                    self.send_json(404, {"success": False, "message": "Prescription not found in your hospital."})
+                    return
+                if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(rx["patient_id"])):
+                    self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent."})
+                    return
+                bundle = build_abdm_prescription_bundle(
+                    {"id": rx["patient_id"], "name": rx["patient_name"]},
+                    rx,
+                    hosp_info,
+                    {"id": rx["doctor_id"], "name": rx["doctor_name"], "license_number": rx.get("doctor_license", "")},
+                )
+                manifest = export_care_context_manifest("Prescription", rx["rx_uuid"], f"Rx: {rx['medication_name']}", bundle)
+                self.send_json(200, {"success": True, "bundle": bundle, "care_context": manifest})
+                return
+
+            order_uuid = (q.get("order_uuid", [""])[0] or "").strip()
+            labs = clinical_workflows.list_lab_orders(hid, patient_id=int(user["id"]) if user["role"] == "patient" else None)
+            lab = next((l for l in labs if l["order_uuid"] == order_uuid), None)
+            if not lab:
+                self.send_json(404, {"success": False, "message": "Lab order not found in your hospital."})
+                return
+            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(lab["patient_id"])):
+                self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent."})
+                return
+            bundle = build_abdm_diagnostic_report_bundle(
+                {"id": lab["patient_id"], "name": lab["patient_name"]},
+                lab,
+                hosp_info,
+                {"id": lab["ordered_by_doctor_id"], "name": lab["ordered_by_doctor_name"]},
+            )
+            manifest = export_care_context_manifest("DiagnosticReport", lab["order_uuid"], f"Lab: {lab['test_name']}", bundle)
+            self.send_json(200, {"success": True, "bundle": bundle, "care_context": manifest})
+            return
+
+        # ==========================================
+        # PHASE 4: APPOINTMENTS, PRESCRIPTIONS & LABS (GET)
+        # ==========================================
+        if path in ("/api/clinical/summary", "/api/appointments", "/api/prescriptions", "/api/labs"):
+            user = self.require_role("doctor", "patient")
+            if not user:
+                return
+            hid = user.get("hospital_id")
+            if not hid:
+                self.send_json(403, {"success": False, "message": "Account is not bound to a hospital."})
+                return
+            pid_filter = int(user["id"]) if user["role"] == "patient" else None
+            restricted = (
+                hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
+                if user["role"] == "doctor"
+                else None
+            )
+            if path == "/api/clinical/summary":
+                summary = clinical_workflows.get_summary(hid, patient_id=pid_filter, restricted_patient_ids=restricted)
+                doctors = [
+                    {
+                        "id": d["id"],
+                        "name": d.get("name") or "Doctor",
+                        "specialty": d.get("specialty") or "General Medicine",
+                        "is_head_doctor": bool(d.get("is_head_doctor", False)),
+                    }
+                    for d in db_service.get_doctors_for_hospital(hid)
+                ]
+                patients = []
+                if user["role"] == "doctor":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        p_limit = int(qs.get("limit", ["200"])[0])
+                        p_offset = int(qs.get("offset", ["0"])[0])
+                    except ValueError:
+                        p_limit, p_offset = 200, 0
+                    p_query = (qs.get("q", [""])[0] or "").strip()
+                    rows_p = db_service.get_patients_for_hospital(hid, limit=p_limit, offset=p_offset, search=p_query)
+                    patients = [p for p in rows_p if not restricted or int(p["id"]) not in restricted]
+                self.send_json(200, {
+                    "success": True,
+                    "hospital_id": hid,
+                    "summary": summary,
+                    "doctors": doctors,
+                    "patients": patients,
+                    "options": {
+                        "visit_types": list(VISIT_TYPES),
+                        "rx_routes": list(RX_ROUTES),
+                        "lab_categories": list(LAB_CATEGORIES),
+                        "lab_priorities": list(LAB_PRIORITIES),
+                        "lab_abnormal_flags": list(LAB_ABNORMAL_FLAGS),
+                    },
+                })
+                return
+            if path == "/api/appointments":
+                st = urllib.parse.parse_qs(parsed.query).get("status", [None])[0]
+                rows = clinical_workflows.list_appointments(hid, patient_id=pid_filter, status=st, restricted_patient_ids=restricted)
+                self.send_json(200, {"success": True, "appointments": rows})
+                return
+            if path == "/api/prescriptions":
+                rows = clinical_workflows.list_prescriptions(hid, patient_id=pid_filter, restricted_patient_ids=restricted)
+                self.send_json(200, {"success": True, "prescriptions": rows})
+                return
+            if path == "/api/labs":
+                rows = clinical_workflows.list_lab_orders(hid, patient_id=pid_filter, restricted_patient_ids=restricted)
+                self.send_json(200, {"success": True, "labs": rows})
+                return
+
         self.send_error(404, "Endpoint not found")
 
-    def do_POST(self):
-        self._request_id = (self.headers.get("X-Request-ID") or secrets.token_hex(8))[:64]
-        self._request_started_at = time.perf_counter()
-        if DEPLOYMENT_MODE in {"staging", "production"} and not db_service.probe_database():
+    def handle_post(self):
+        if PERSISTENT and not db_service.probe_database():
             self.send_json(503, {"success": False, "message": "Persistent storage unavailable."})
             return
         parsed = urllib.parse.urlparse(self.path)
@@ -1441,6 +1808,28 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # ==========================================
+        SITE.check_request(body)
+        if path == "/api/admin/anchors/retry":
+            self.anchor_admin(body)
+            return
+        if STRICT_SITE and path in ("/api/fl/run-flower-network", "/api/fl/aggregate-verified", "/api/fl/trigger-round"):
+            self.send_json(403, {"success": False, "message": "Run federation from the separate coordinator."})
+            return
+        if STRICT_SITE and path in ("/api/identity/hospitals", "/api/identity/hospitals/cert/rotate"):
+            self.send_json(403, {"success": False, "message": "Use site registration and institutional PKI."})
+            return
+        if STRICT_SITE and path == "/api/identity/hospitals/credentials" and not self.require_role("admin"):
+            return
+        # Never coerce "false" or numeric values into an approval.
+        for field in ("approve", "reinstate", "verify_affiliation", "issue_cert", "activate",
+                      "mark_under_review", "active", "is_head_doctor"):
+            if field in body and type(body[field]) is not bool:
+                self.send_json(400, {"success": False, "message": f"{field} must be a JSON boolean."})
+                return
+        if path == "/api/identity/hospitals/verify" and "approve" not in body:
+            self.send_json(400, {"success": False, "message": "Provide an explicit approval decision."})
+            return
+
         # 1. AUTHENTICATION & ACCOUNT SECURITY (MODULE 1)
         # ==========================================
         # API: Doctor Apply Global Model (verifies SHA-256 & persists into hospital's own SQLite DB!)
@@ -1464,7 +1853,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             expected = str(gm_meta.get("global_model_hash") or "")
             hash_ok = bool(expected and recomputed.lower() == expected.lower())
             if not hash_ok:
-                self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
+                self.send_json(409, {"success": False, "message": "Global model hash mismatch â€” refused to adopt tampered weights."})
                 return
             latest_round = int(gm_meta.get("round") or 1)
             hospital_db_manager.save_adopted_global_model(
@@ -1651,6 +2040,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/identity/hospitals/verify":
+            if STRICT_SITE and any(not isinstance(body.get(k), str) or not body[k].strip()
+                                   for k in ("review_reason", "evidence_doc_ref", "credential_expires_at")):
+                self.send_json(400, {"success": False, "message": "Submit a complete verification review."})
+                return
             admin = self.require_role("admin")
             if not admin:
                 return
@@ -1660,7 +2053,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     verifier_id=str(admin["id"]),
                     verification_source=str(body.get("verification_source", "manual_document_review")),
                     credential_expires_at=str(body.get("credential_expires_at", "")),
-                    approve=bool(body.get("approve", True)),
+                    approve=body["approve"],
                     note=str(body.get("note", "")),
                     review_reason=str(body.get("review_reason", "")),
                     evidence_doc_ref=str(body.get("evidence_doc_ref", "")),
@@ -1766,6 +2159,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             user = self.require_role("admin", "doctor")
             if not user:
                 return
+            if STRICT_SITE:
+                matches = [d for d in db_service.get_doctors_for_hospital(SITE.hospital)
+                           if get_doctor_chain_id(d) == body.get("doctor_id")]
+                if (user["role"] != "admin" or len(matches) != 1
+                        or matches[0]["license_number"] != body.get("medical_reg_no")
+                        or matches[0]["name"] != body.get("doctor_name")
+                        or matches[0]["specialty"] != body.get("specialty")):
+                    raise ScopeDenied()
             try:
                 doc = identity_registry.submit_doctor_identity(
                     doctor_id=body.get("doctor_id", ""),
@@ -1785,11 +2186,16 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/identity/doctors/verify":
+            if STRICT_SITE and any(not isinstance(body.get(k), str) or not body[k].strip()
+                                   for k in ("doctor_id", "review_reason", "evidence_doc_ref", "credential_expires_at")):
+                self.send_json(400, {"success": False, "message": "Submit a complete verification review."})
+                return
             user = self.require_role("admin", "doctor")
             if not user:
                 return
-            if user["role"] == "doctor" and not user.get("is_head_doctor"):
-                self.send_json(403, {"success": False, "message": "Only admin or CMO may verify doctor identities."})
+            if user["role"] == "doctor" and (not user.get("is_head_doctor")
+                    or get_doctor_chain_id(user) == body.get("doctor_id")):
+                self.send_json(403, {"success": False, "message": "Independent admin or CMO verification required."})
                 return
             try:
                 doc = identity_registry.verify_doctor_identity(
@@ -1798,7 +2204,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     verification_source=str(body.get("verification_source", "manual_document_review")),
                     credential_expires_at=str(body.get("credential_expires_at", "")),
                     verify_affiliation=bool(body.get("verify_affiliation", False)),
-                    expected_hospital_id=user.get("hospital_id") if user["role"] == "doctor" else body.get("expected_hospital_id"),
+                    expected_hospital_id=user.get("hospital_id") if user["role"] == "doctor" else SITE.hospital or body.get("expected_hospital_id"),
+                    review_reason=body.get("review_reason") if isinstance(body.get("review_reason"), str) else "",
+                    evidence_doc_ref=body.get("evidence_doc_ref") if isinstance(body.get("evidence_doc_ref"), str) else "",
                 )
             except PermissionError as err:
                 self.send_json(403, {"success": False, "message": str(err)})
@@ -2085,6 +2493,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             hid = str(user.get("hospital_id") or "HOSP-METRO-01")
             try:
+                report = hospital_db_manager.get_report_file(hid, str(body.get("report_uuid", "")).strip())
+                if not report:
+                    self.send_json(404, {"success": False, "message": "Report unavailable."})
+                    return
+                self.check_patient_access(user, report[0]["patient_id"])
                 res = hospital_db_manager.review_patient_report(
                     hospital_id=hid,
                     report_uuid=str(body.get("report_uuid", "")).strip(),
@@ -2094,7 +2507,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                     confirmed_target=(None if body.get("confirmed_target") in (None, "") else int(body.get("confirmed_target"))),
                     review_notes=str(body.get("review_notes", "")),
                     mark_under_review=bool(body.get("mark_under_review", False)),
-                    provenance_ehr_uuid=body.get("provenance_ehr_uuid"),
+                    provenance_ehr_uuid=body.get("provenance_ehr_uuid"), reviewer_user_id=user["id"],
                 )
             except ValueError as err:
                 self.send_json(400, {"success": False, "message": str(err)})
@@ -2178,11 +2591,12 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(403, {"success": False, "message": "Patient outside your hospital."})
                 return
             try:
+                self.check_patient_access(user, patient_id)
                 parsed_ehr = parse_fhir_bundle_to_ehr(body.get("bundle") or body)
             except ValueError as err:
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
-            new_uuid = f"EHR-FHIR-{secrets.token_hex(4).upper()}"
+            new_uuid = f"EHR-FHIR-{uuid.uuid4().hex.upper()}"
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             # Keep the hospital's authoritative local patient name; never overwrite from external bundle.
             authoritative_name = pat.get("name")
@@ -2207,41 +2621,48 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "created_at": now_iso,
                 "updated_at": now_iso,
             }
-            saved_record, is_duplicate = hospital_db_manager.save_ehr_with_fhir_import(
-                hospital_id=hid,
-                record=record,
-                bundle_fingerprint=parsed_ehr["bundle_fingerprint"],
-                bundle_id=parsed_ehr.get("bundle_id") or "",
-                source_patient_name=parsed_ehr.get("source_patient_name") or "",
-                observations=parsed_ehr.get("observations") or [],
-                change_note="Imported from HL7 FHIR R4 Bundle (subject & UCUM validated)",
-            )
-            if is_duplicate:
-                self.send_json(200, {
+            if STRICT_SITE:
+                fhir_body = dict(body)
+                if not (fhir_body.get("idempotency_key") or self.headers.get("Idempotency-Key")):
+                    fhir_body["idempotency_key"] = "fhir-" + parsed_ehr["bundle_fingerprint"][:48]
+                self.save_chart(user, record, "import", self.write_identity(user, "import", fhir_body),
+                                "Imported from HL7 FHIR R4 Bundle (subject & UCUM validated)")
+            else:
+                saved_record, is_duplicate = hospital_db_manager.save_ehr_with_fhir_import(
+                    hospital_id=hid,
+                    record=record,
+                    bundle_fingerprint=parsed_ehr["bundle_fingerprint"],
+                    bundle_id=parsed_ehr.get("bundle_id") or "",
+                    source_patient_name=parsed_ehr.get("source_patient_name") or "",
+                    observations=parsed_ehr.get("observations") or [],
+                    change_note="Imported from HL7 FHIR R4 Bundle (subject & UCUM validated)",
+                )
+                if is_duplicate:
+                    self.send_json(200, {
+                        "success": True,
+                        "duplicate": True,
+                        "record": saved_record,
+                        "message": "Duplicate FHIR Bundle already imported for this patient; existing record returned.",
+                    })
+                    return
+                db_service.save_audit_log(
+                    record_uuid=saved_record["record_uuid"],
+                    action="FHIR_BUNDLE_IMPORTED",
+                    status="COMPLETED",
+                    details=(
+                        f"Imported FHIR R4 Bundle into {hid} "
+                        f"(observations={len(parsed_ehr.get('observations') or [])}, "
+                        f"fingerprint={parsed_ehr['bundle_fingerprint'][:16]})"
+                    ),
+                    performed_by=user["id"],
+                )
+                self.send_json(201, {
                     "success": True,
-                    "duplicate": True,
+                    "duplicate": False,
                     "record": saved_record,
-                    "message": "Duplicate FHIR Bundle already imported for this patient; existing record returned.",
+                    "observations": parsed_ehr.get("observations") or [],
+                    "source_patient_name": parsed_ehr.get("source_patient_name") or "",
                 })
-                return
-            db_service.save_audit_log(
-                record_uuid=saved_record["record_uuid"],
-                action="FHIR_BUNDLE_IMPORTED",
-                status="COMPLETED",
-                details=(
-                    f"Imported FHIR R4 Bundle into {hid} "
-                    f"(observations={len(parsed_ehr.get('observations') or [])}, "
-                    f"fingerprint={parsed_ehr['bundle_fingerprint'][:16]})"
-                ),
-                performed_by=user["id"],
-            )
-            self.send_json(201, {
-                "success": True,
-                "duplicate": False,
-                "record": saved_record,
-                "observations": parsed_ehr.get("observations") or [],
-                "source_patient_name": parsed_ehr.get("source_patient_name") or "",
-            })
             return
 
         # API: Patient Consent Update (grants/revokes research & sharing consent inside hospital DB)
@@ -2579,7 +3000,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             )
             self.send_json(200, {
                 "success": True,
-                "message": "Two-factor authentication enabled. Save your recovery codes now — they will not be shown again.",
+                "message": "Two-factor authentication enabled. Save your recovery codes now â€” they will not be shown again.",
                 "recovery_codes": recovery_plain,
             })
             return
@@ -2724,6 +3145,21 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, "revoked": revoked, "message": f"Signed out {revoked} other session(s)."})
             return
 
+        if path == "/api/admin/patient-invitations" and STRICT_SITE:
+            admin = self.require_role("admin")
+            if not admin:
+                return
+            action = body.get("action")
+            if action not in ("issue", "revoke") or body.get("identity_checked") is not True:
+                self.send_json(400, {"success": False, "message": "Confirm the patient's identity and local chart first."})
+                return
+            if action == "issue" and not identity_registry.discover_active_verified_hospitals():
+                raise ScopeDenied()
+            token = site_enrollment.issue_invitation(db_service, admin, body.get("email"),
+                                                    body.get("chart_ref"), revoke=action == "revoke")
+            self.send_json(200, {"success": True, "invitation": token})
+            return
+
         if path == "/api/auth/register":
             if not all(isinstance(body.get(field), str) for field in ('name', 'email', 'password', 'hospital_name')):
                 self.send_json(400, {"success": False, "message": "Complete the required fields."})
@@ -2739,7 +3175,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not ok:
                 self.send_json(400, {"success": False, "message": reason})
                 return
-            if db_service.get_user_by_email(email):
+            if not STRICT_SITE and db_service.get_user_by_email(email):
                 # Anti-enumeration: return identical 202 response without confirming account existence
                 db_service.save_audit_log(
                     record_uuid=f"REG-{secrets.token_hex(4).upper()}",
@@ -2751,10 +3187,24 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             matches = [h for h in db_service.get_all_hospitals()
                        if h["hospital_name"].strip().casefold() == hospital_name.casefold()]
+            if PERSISTENT:
+                active_ids = {h["hospital_id"] for h in identity_registry.discover_active_verified_hospitals()}
+                matches = [h for h in matches if h["hospital_id"] in active_ids]
             if len(matches) != 1 or not matches[0].get("hospital_id"):
                 self.send_json(400, {"success": False, "message": "Enter the registered hospital name or contact your hospital."})
                 return
             hospital = matches[0]
+            if STRICT_SITE:
+                if len(name) > 100 or len(email) > 120 or not body.get("invitation"):
+                    self.send_json(400, {"success": False, "message": "Provide a hospital invitation, name and email."})
+                    return
+                try:
+                    site_enrollment.accept_invitation(db_service, hospital, name, email,
+                                                      hash_password(password), body.get("invitation"))
+                except site_enrollment.EnrollmentConflict:
+                    pass
+                self.send_json(202, {"success": True, "message": "Registration received. If eligible, sign in. Contact your hospital if your invitation has expired."})
+                return
             created = db_service.create_user(name=name, email=email, password_hash=hash_password(password),
                                              role="patient", hospital_id=hospital["hospital_id"],
                                              hospital_name=hospital["hospital_name"])
@@ -2834,7 +3284,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         "blockchain_global_hash": hp["model_hash"],
                         "clinical_notes": [
                             f"Scored using {user_hid}'s verified active model (Round #{hp['model_round']}).",
-                            "Research/screening decision support only — not a clinical diagnosis.",
+                            "Research/screening decision support only â€” not a clinical diagnosis.",
                         ],
                     }
                 else:
@@ -2869,7 +3319,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {"success": True, **result})
             return
 
-        # API: Second Disease Pipeline — Diabetes Screening (Framingham, non-federated research baseline)
+        # API: Second Disease Pipeline â€” Diabetes Screening (Framingham, non-federated research baseline)
         if path == "/api/ai/predict-diabetes":
             user = self.require_role("doctor", "patient")
             if not user:
@@ -2910,8 +3360,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             ev_sha256 = str(body.get("evidence_doc_sha256", "")).strip()
             ev_ref = str(body.get("evidence_doc_ref", "")).strip()
             node_addr = str(body.get("node_address", "")).strip() or None
-            if not hid or not hname:
+            if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,63}", hid) or not hname:
                 self.send_json(400, {"success": False, "message": "hospital_id and hospital_name are required."})
+                return
+            if PERSISTENT and not node_addr:
+                self.send_json(400, {"success": False, "message": "An institutional node address is required."})
+                return
+            if node_addr and (not re.fullmatch(r"0x[0-9a-fA-F]{40}", node_addr) or int(node_addr, 16) == 0):
+                self.send_json(400, {"success": False, "message": "Invalid hospital node address."})
                 return
             if not legal_reg_no or not inst_lic_no or not ev_sha256:
                 self.send_json(400, {
@@ -2966,6 +3422,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             license_number = str(body.get("license_number", "")).strip().upper() or None
             reg_council = str(body.get("registration_council", "")).strip()
             ev_sha256 = str(body.get("evidence_doc_sha256", "")).strip()
+            if reg_council or ev_sha256 or PERSISTENT:
+                if (not re.fullmatch(r"[A-Z0-9][A-Z0-9/-]{4,30}", license_number or "")
+                        or not reg_council or not re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", ev_sha256)):
+                    self.send_json(400, {"success": False, "message": "Check medical registration, council and evidence hash."})
+                    return
+                if not identity_registry.get_hospital(hid):
+                    self.send_json(400, {"success": False, "message": "Submit hospital credentials to the identity registry first."})
+                    return
             if license_number:
                 # Reject duplicate (hospital_id, license_number) so two users can never collide on doctor_chain_id!
                 if db_service.get_status().get("connected"):
@@ -3089,18 +3553,22 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent. Use Emergency Break-Glass if clinically required."})
                 return
             recomputed = "0x" + hashlib.sha256(data).hexdigest()
-            bc_res = blockchain_ledger.verify_ehr_record(report_uuid, recomputed)
             hash_match = (recomputed.lower() == str(meta.get("file_hash") or "").lower())
-            is_ok = bool(hash_match and bc_res.get("is_valid", False))
+            receipt = clinical_journal.confirm_receipt(hospital_db_manager, blockchain_ledger, hid,
+                                                        dict(meta, record_uuid=report_uuid, record_hash=recomputed))
+            bc_res = blockchain_ledger.verify_ehr_record(report_uuid, recomputed) if receipt is True else {}
+            is_ok = bool(hash_match and receipt is True and bc_res.get("on_chain") and bc_res.get("is_valid"))
+            status = ("TAMPER_DETECTED" if not hash_match else "VERIFIED_AUTHENTIC" if is_ok
+                      else "UNANCHORED" if not meta.get("blockchain_tx_hash") else "UNCONFIRMED")
             self.send_json(200, {
                 "success": True,
                 "report_uuid": report_uuid,
                 "is_authentic": is_ok,
                 "stored_hash": meta.get("file_hash"),
                 "recomputed_hash": recomputed,
-                "on_chain_valid": bool(bc_res.get("is_valid", False)),
+                "on_chain_valid": is_ok,
                 "verification_engine": bc_res.get("verification_engine"),
-                "status": "VERIFIED_AUTHENTIC" if is_ok else "TAMPER_DETECTED",
+                "status": status,
             })
             return
 
@@ -3119,8 +3587,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if user["role"] == "patient" and str(meta["patient_id"]) != str(user["id"]):
                 self.send_json(403, {"success": False, "message": "Patients can only delete their own reports."})
                 return
+            self.check_patient_access(user, meta["patient_id"])
             try:
-                deleted = hospital_db_manager.delete_report(hid, report_uuid)
+                deleted = hospital_db_manager.delete_report(hid, report_uuid, actor=user)
             except PermissionError as err:
                 self.send_json(409, {"success": False, "message": str(err)})
                 return
@@ -3128,13 +3597,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 record_uuid=report_uuid,
                 action="PATIENT_REPORT_DELETED",
                 status="DELETED",
-                details=f"Deleted report '{meta.get('original_filename')}' from {hid} isolated storage.",
+                details="Report deletion recorded at the hospital.",
                 performed_by=user["id"],
             )
             self.send_json(200, {"success": True, "deleted": bool(deleted), "report_uuid": report_uuid})
             return
 
-        # API: Rotate Hospital DEK (Admin / CMO only — old documents keep decrypting!)
+        # API: Rotate Hospital DEK (Admin / CMO only â€” old documents keep decrypting!)
         if path == "/api/kms/rotate-key":
             user = self.require_role("admin", "doctor")
             if not user:
@@ -3243,35 +3712,27 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(400, {"success": False, "message": "Invalid base64 file content."})
                 return
-            report_uuid = f"RPT-{str(uuid.uuid4())[:8].upper()}"
-            file_hash = "0x" + hashlib.sha256(raw_bytes).hexdigest()
-            if user["role"] == "doctor":
-                anchor_doc_id = get_doctor_chain_id(user)
-            else:
-                h_cmo = db_service.get_head_doctor_for_hospital(hid)
-                anchor_doc_id = get_doctor_chain_id(h_cmo) if h_cmo else f"DOC-{hid}-PATIENT"
-            bc_res = blockchain_ledger.register_ehr_record(
-                report_uuid, file_hash,
-                doctor_id=anchor_doc_id,
-                hospital_id=hid,
-            )
-            report_tx = confirmed_ehr_tx(bc_res)
+            report_uuid = f"RPT-{uuid.uuid4().hex.upper()}"
+            self.check_patient_access(user, patient_id)
+            identity = self.write_identity(user, "report", body)
+            doctor_ref = get_doctor_chain_id(user) if user["role"] == "doctor" else ""
             try:
                 report = hospital_db_manager.save_report(
                     hospital_id=hid, report_uuid=report_uuid, patient_id=patient_id,
                     original_filename=filename, content_bytes=raw_bytes, content_type=content_type,
                     report_type=report_type, notes=notes, uploaded_by=user["id"],
-                    blockchain_tx_hash=report_tx,
+                    delivery=(identity, doctor_ref, blockchain_ledger.ehr_target()),
                 )
             except ValueError as err:
                 self.send_json(400, {"success": False, "message": str(err)})
                 return
-            db_service.save_audit_log(
-                record_uuid=report_uuid, action="PATIENT_REPORT_UPLOADED",
-                status="VERIFIED_AUTHENTIC" if report_tx else "UNANCHORED",
-                details=f"Stored in isolated hospital uploads ({hid}).",
-                performed_by=user["id"], tx_hash=report_tx,
-            )
+            except OSError:
+                self.send_json(503, {"success": False, "message": "Report storage unavailable. Retry this upload."})
+                return
+            if not report.get("replayed"):
+                db_service.save_audit_log(
+                    record_uuid=report_uuid, action="PATIENT_REPORT_UPLOADED", status="UNANCHORED",
+                    details=f"Stored in isolated hospital uploads ({hid}).", performed_by=user["id"])
             self.send_json(201, {"success": True, "report": report})
             return
 
@@ -3283,17 +3744,18 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not user:
                 return
             try:
-                patient_id = int(body.get("patient_id", 3))
+                patient_id = int(body.get("patient_id"))
             except (TypeError, ValueError):
                 self.send_json(400, {"success": False, "message": "Choose a valid patient"})
                 return
             patient = db_service.get_user_by_id(patient_id)
             if not patient or patient.get("role") != "patient":
-                patient = next((item for item in USERS_DB.values() if item.get("id") == patient_id and item.get("role") == "patient"), None)
+                patient = None if STRICT_SITE else next((item for item in USERS_DB.values() if item.get("id") == patient_id and item.get("role") == "patient"), None)
             if not patient:
                 self.send_json(400, {"success": False, "message": "Choose a registered patient"})
                 return
-            if patient.get("hospital_name") != user.get("hospital_name"):
+            self.check_patient_access(user, patient_id)
+            if patient.get("hospital_id") != user.get("hospital_id") or patient.get("hospital_name") != user.get("hospital_name"):
                 self.send_json(403, {"success": False, "message": "You can only create records for patients at your hospital"})
                 return
             doctor_id = user["id"]
@@ -3304,18 +3766,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             diagnosis = str(body.get("diagnosis", "Normal Health Checkup")).strip()
             clinical_metrics = body.get("clinical_metrics", {}) or {}
 
-            record_uuid = f"EHR-{str(uuid.uuid4())[:8].upper()}"
+            record_uuid = f"EHR-{uuid.uuid4().hex.upper()}"
             record_hash = calculate_ehr_hash(patient_id, hospital_name, diagnosis, clinical_metrics)
-            idem_key = str(body.get("idempotency_key") or self.headers.get("Idempotency-Key") or "").strip() or None
-            doctor_chain_id = get_doctor_chain_id(user)
-            qr_url = generate_ehr_qr_code({
-                "record_uuid": record_uuid,
-                "patient_id": patient_id,
-                "record_hash": record_hash,
-                "blockchain_tx_hash": None,
-            })
-
-            draft_record = {
+            new_record = {
                 "record_uuid": record_uuid,
                 "patient_id": patient_id,
                 "doctor_id": doctor_id,
@@ -3328,77 +3781,21 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "diagnosis": diagnosis,
                 "clinical_metrics": clinical_metrics,
                 "record_hash": record_hash,
-                "blockchain_tx_hash": None,
-                "on_chain": False,
-                "qr_code_url": qr_url,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
             }
-            # 1) Atomic local transaction: EHR v1 + version history + ehr_outbox entry
-            new_record, outbox_entry, replayed = hospital_db_manager.save_ehr_with_outbox(
-                hid, draft_record, doctor_chain_id=doctor_chain_id, idempotency_key=idem_key,
-            )
-            if replayed:
-                self.send_json(200, {"success": True, "replayed": True, "record": new_record, "outbox": outbox_entry})
-                return
-
-            # 2) Immediate best-effort dispatch (leaves PENDING/FAILED for retry worker if chain is down/reverted)
-            dispatched = anchor_outbox_worker.process_hospital(hid, limit=1, only_outbox_id=outbox_entry["id"])
-            ob_result = dispatched[0] if dispatched else outbox_entry
-            if ob_result.get("status") == "ANCHORED" and ob_result.get("tx_hash"):
-                new_record["blockchain_tx_hash"] = ob_result["tx_hash"]
-                new_record["on_chain"] = True
-            else:
-                new_record["blockchain_tx_hash"] = None
-                new_record["on_chain"] = False
-            EHR_RECORDS_DB[new_record["record_uuid"]] = new_record
-
-            self.send_json(201, {"success": True, "replayed": False, "record": new_record, "outbox": ob_result})
+            self.save_chart(user, new_record, "create", self.write_identity(user, "create", body), "Initial record")
             return
 
         if path == "/api/ehr/update":
             user = self.require_role("doctor")
             if not user:
                 return
-            hid = user.get("hospital_id") or "HOSP-METRO-01"
-            record_uuid = str(body.get("record_uuid", "")).strip()
-            existing = hospital_db_manager.get_ehr(hid, record_uuid)
-            if not existing:
-                self.send_json(404, {"success": False, "message": "Record not found in your hospital database."})
-                return
-            diagnosis = str(body.get("diagnosis", existing["diagnosis"])).strip()
-            clinical_metrics = body.get("clinical_metrics") if isinstance(body.get("clinical_metrics"), dict) else existing["clinical_metrics"]
-            change_note = str(body.get("change_note", "Updated clinical findings")).strip()
-            new_hash = calculate_ehr_hash(existing["patient_id"], existing["hospital_name"], diagnosis, clinical_metrics)
-            next_ver = int(existing.get("version") or 1) + 1
-            idem_key = str(body.get("idempotency_key") or self.headers.get("Idempotency-Key") or "").strip() or None
-            qr_url = generate_ehr_qr_code({
-                "record_uuid": record_uuid,
-                "version": next_ver,
-                "patient_id": existing["patient_id"],
-                "record_hash": new_hash,
-                "blockchain_tx_hash": None,
-            })
-            updated, outbox_entry, replayed = hospital_db_manager.update_ehr_with_outbox(
-                hid, record_uuid, diagnosis, clinical_metrics, new_hash, qr_url,
-                user["id"], user["name"], get_doctor_chain_id(user),
-                idempotency_key=idem_key, change_note=change_note,
-            )
-            if updated is None or outbox_entry is None:
-                self.send_json(404, {"success": False, "message": "Record not found in your hospital database."})
-                return
-            if replayed:
-                self.send_json(200, {"success": True, "replayed": True, "record": updated, "outbox": outbox_entry})
-                return
-            dispatched = anchor_outbox_worker.process_hospital(hid, limit=1, only_outbox_id=outbox_entry["id"])
-            ob_result = dispatched[0] if dispatched else outbox_entry
-            if ob_result.get("status") == "ANCHORED" and ob_result.get("tx_hash"):
-                updated["blockchain_tx_hash"] = ob_result["tx_hash"]
-                updated["on_chain"] = True
+            if STRICT_SITE:
+                lock = REVISION_LOCKS[hash(str(body.get("record_uuid", "")).strip()) % len(REVISION_LOCKS)]
+                with lock:
+                    self.revise_chart(user, body)
             else:
-                updated["blockchain_tx_hash"] = None
-                updated["on_chain"] = False
-            EHR_RECORDS_DB[record_uuid] = updated
-            self.send_json(200, {"success": True, "replayed": False, "record": updated, "outbox": ob_result})
+                self.revise_chart(user, body)
             return
 
         if path == "/api/ehr/outbox/retry":
@@ -3428,7 +3825,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 return
             record_uuid = str(body.get("record_uuid", "")).strip()
             hid = viewer.get("hospital_id") or "HOSP-METRO-01"
-            record = hospital_db_manager.get_ehr(hid, record_uuid) or EHR_RECORDS_DB.get(record_uuid)
+            record = hospital_db_manager.get_ehr(hid, record_uuid) or (None if STRICT_SITE else EHR_RECORDS_DB.get(record_uuid))
             if not record_uuid or not record:
                 self.send_json(404, {"success": False, "message": "Record ID not found on system"})
                 return
@@ -3451,8 +3848,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             )
             ver = int(record.get("version") or 1)
             chain_key = record_uuid if ver <= 1 else f"{record_uuid}-V{ver}"
-            bc_result = blockchain_ledger.verify_ehr_record(chain_key, recomputed_hash)
-            anchor = blockchain_ledger.confirm_ehr_anchor(record)
+            anchor = clinical_journal.confirm_receipt(hospital_db_manager, blockchain_ledger, hid, record)
+            bc_result = blockchain_ledger.verify_ehr_record(chain_key, recomputed_hash) if anchor is True else {}
             if anchor is not True or bc_result.get("on_chain") is not True:
                 status = "UNANCHORED" if anchor is False else "UNCONFIRMED"
                 db_service.save_audit_log(record_uuid=record_uuid, action="VERIFICATION_CHECK",
@@ -3640,7 +4037,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {
                 "success": True,
                 "result": training_result,
-                "message": f"Trained real canonical DP-SGD model on {len(y_tr)} train / {len(y_val)} held-out val records from {os.path.basename(hospital_db_manager.db_path(hid))} (val acc={val_metrics['accuracy']}%, cum ε={budget['cumulative_epsilon_basic']}). Awaiting CMO approval.",
+                "message": f"Trained real canonical DP-SGD model on {len(y_tr)} train / {len(y_val)} held-out val records from {os.path.basename(hospital_db_manager.db_path(hid))} (val acc={val_metrics['accuracy']}%, cum Îµ={budget['cumulative_epsilon_basic']}). Awaiting CMO approval.",
             })
             return
 
@@ -4066,11 +4463,218 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        # ==========================================
+        # PHASE 5: ABDM / NRCeS FHIR R4 (POST)
+        # ==========================================
+        if path == "/api/abdm/validate-abha":
+            if not self.require_role("admin", "doctor", "patient"):
+                return
+            out = {}
+            if body.get("abha_number") is not None:
+                out["abha_number"] = validate_abha_number(body.get("abha_number", ""))
+            if body.get("abha_address") is not None:
+                out["abha_address"] = validate_abha_address(body.get("abha_address", ""))
+            if not out:
+                self.send_json(400, {"success": False, "message": "Provide abha_number and/or abha_address."})
+                return
+            self.send_json(200, {"success": True, **out})
+            return
+
+        if path == "/api/abdm/validate-bundle":
+            if not self.require_role("admin", "doctor"):
+                return
+            bundle = body.get("bundle") if isinstance(body, dict) and "bundle" in body else body
+            res = validate_abdm_bundle(bundle)
+            self.send_json(200 if res["valid"] else 422, {"success": res["valid"], **res})
+            return
+
+        # ==========================================
+        # PHASE 4: APPOINTMENTS, PRESCRIPTIONS & LABS (POST)
+        # ==========================================
+        if path in (
+            "/api/appointments/create",
+            "/api/appointments/status",
+            "/api/prescriptions/create",
+            "/api/prescriptions/status",
+            "/api/labs/create",
+            "/api/labs/status",
+            "/api/labs/result",
+        ):
+            is_apt = path.startswith("/api/appointments/")
+            user = self.require_role("doctor", "patient") if is_apt else self.require_role("doctor")
+            if not user:
+                return
+            hid = user.get("hospital_id")
+            if not hid:
+                self.send_json(403, {"success": False, "message": "Account is not bound to a hospital."})
+                return
+            try:
+                if path == "/api/appointments/create":
+                    if user["role"] == "patient":
+                        pid = int(user["id"])
+                        patient_name = str(user.get("name") or f"Patient #{pid}")
+                        raw_did = body.get("doctor_id")
+                        if not raw_did or not str(raw_did).isdigit():
+                            raise ClinicalWorkflowError("Choose a valid doctor at your hospital.", 400)
+                        doc = db_service.get_user_by_id(int(raw_did))
+                        if not doc or doc.get("role") != "doctor" or doc.get("hospital_id") != hid:
+                            raise ClinicalWorkflowError("Selected doctor does not belong to your hospital.", 403)
+                        did = int(doc["id"])
+                        doctor_name = str(doc.get("name") or "Doctor")
+                    else:
+                        raw_pid = body.get("patient_id")
+                        if not raw_pid or not str(raw_pid).isdigit():
+                            raise ClinicalWorkflowError("Choose a valid patient at your hospital.", 400)
+                        pat = db_service.get_user_by_id(int(raw_pid))
+                        if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                            raise ClinicalWorkflowError("Selected patient does not belong to your hospital.", 403)
+                        pid = int(pat["id"])
+                        if STRICT_SITE or not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), pid):
+                            self.check_patient_access(user, pid)
+                        patient_name = str(pat.get("name") or f"Patient #{pid}")
+                        did = int(user["id"])
+                        doctor_name = str(user.get("name") or "Doctor")
+                    apt = clinical_workflows.create_appointment(
+                        hospital_id=hid,
+                        actor=user,
+                        patient_id=pid,
+                        patient_name=patient_name,
+                        doctor_id=did,
+                        doctor_name=doctor_name,
+                        scheduled_at=body.get("scheduled_at", ""),
+                        duration_minutes=body.get("duration_minutes", 30),
+                        visit_type=body.get("visit_type", "Consultation"),
+                        reason=body.get("reason", ""),
+                    )
+                    self.send_json(201, {"success": True, "appointment": apt})
+                    return
+
+                if path == "/api/appointments/status":
+                    apt = clinical_workflows.update_appointment_status(
+                        hospital_id=hid,
+                        actor=user,
+                        appointment_uuid=body.get("appointment_uuid", ""),
+                        new_status=body.get("status", ""),
+                        note=body.get("note", ""),
+                    )
+                    self.send_json(200, {"success": True, "appointment": apt})
+                    return
+
+                if path == "/api/prescriptions/create":
+                    raw_pid = body.get("patient_id")
+                    if not raw_pid or not str(raw_pid).isdigit():
+                        raise ClinicalWorkflowError("Choose a valid patient at your hospital.", 400)
+                    pat = db_service.get_user_by_id(int(raw_pid))
+                    if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                        raise ClinicalWorkflowError("Selected patient does not belong to your hospital.", 403)
+                    pid = int(pat["id"])
+                    if STRICT_SITE or not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), pid):
+                        self.check_patient_access(user, pid)
+                    profile = hospital_db_manager.get_patient_profile(hid, pid) or {}
+                    rx, warning = clinical_workflows.create_prescription(
+                        hospital_id=hid,
+                        doctor=user,
+                        patient_id=pid,
+                        patient_name=str(pat.get("name") or f"Patient #{pid}"),
+                        medication_name=body.get("medication_name", ""),
+                        dosage=body.get("dosage", ""),
+                        frequency=body.get("frequency", ""),
+                        route=body.get("route", "Oral"),
+                        duration_days=body.get("duration_days", 30),
+                        quantity=body.get("quantity", 30),
+                        refills_allowed=body.get("refills_allowed", 0),
+                        instructions=body.get("instructions", ""),
+                        ehr_record_uuid=body.get("ehr_record_uuid", ""),
+                        patient_allergies=str(profile.get("allergies") or ""),
+                        allergy_override=bool(body.get("allergy_override", False)),
+                    )
+                    self.send_json(201, {"success": True, "prescription": rx, "allergy_warning": warning})
+                    return
+
+                if path == "/api/prescriptions/status":
+                    rx = clinical_workflows.update_prescription_status(
+                        hospital_id=hid,
+                        doctor=user,
+                        rx_uuid=body.get("rx_uuid", ""),
+                        new_status=body.get("status", ""),
+                    )
+                    self.send_json(200, {"success": True, "prescription": rx})
+                    return
+
+                if path == "/api/labs/create":
+                    raw_pid = body.get("patient_id")
+                    if not raw_pid or not str(raw_pid).isdigit():
+                        raise ClinicalWorkflowError("Choose a valid patient at your hospital.", 400)
+                    pat = db_service.get_user_by_id(int(raw_pid))
+                    if not pat or pat.get("role") != "patient" or pat.get("hospital_id") != hid:
+                        raise ClinicalWorkflowError("Selected patient does not belong to your hospital.", 403)
+                    pid = int(pat["id"])
+                    if STRICT_SITE or not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), pid):
+                        self.check_patient_access(user, pid)
+                    order = clinical_workflows.create_lab_order(
+                        hospital_id=hid,
+                        doctor=user,
+                        patient_id=pid,
+                        patient_name=str(pat.get("name") or f"Patient #{pid}"),
+                        test_name=body.get("test_name", ""),
+                        test_code=body.get("test_code", ""),
+                        category=body.get("category", "Blood Panel"),
+                        priority=body.get("priority", "ROUTINE"),
+                        clinical_indication=body.get("clinical_indication", ""),
+                    )
+                    self.send_json(201, {"success": True, "lab_order": order})
+                    return
+
+                if path == "/api/labs/status":
+                    order = clinical_workflows.update_lab_status(
+                        hospital_id=hid,
+                        doctor=user,
+                        order_uuid=body.get("order_uuid", ""),
+                        new_status=body.get("status", ""),
+                    )
+                    self.send_json(200, {"success": True, "lab_order": order})
+                    return
+
+                if path == "/api/labs/result":
+                    order, critical_alert = clinical_workflows.record_lab_result(
+                        hospital_id=hid,
+                        doctor=user,
+                        order_uuid=body.get("order_uuid", ""),
+                        result_value=body.get("result_value", ""),
+                        result_unit=body.get("result_unit", ""),
+                        reference_range=body.get("reference_range", ""),
+                        abnormal_flag=body.get("abnormal_flag", "NORMAL"),
+                        result_notes=body.get("result_notes", ""),
+                    )
+                    self.send_json(200, {"success": True, "lab_order": order, "critical_alert": critical_alert})
+                    return
+            except ClinicalWorkflowError as exc:
+                self.send_json(exc.status_code, {"success": False, "message": exc.message})
+                return
+
         self.send_error(404, "Endpoint not found")
 
 class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+
+def start_anchor_worker():
+    def delivery_sites():
+        return [SITE.hospital] if STRICT_SITE else [h["hospital_id"] for h in db_service.get_all_hospitals()]
+
+    def delivery_allowed(job):
+        if not PERSISTENT:
+            return True
+        actor = db_service.get_user_by_id(job["actor_id"])
+        if (not actor or actor["role"] != "doctor" or actor["hospital_id"] != job["hospital_id"]
+                or get_doctor_chain_id(actor) != job["doctor_ref"]):
+            return False
+        if STRICT_SITE and not site_enrollment.has_link(db_service, actor, job["doctor_ref"]):
+            return False
+        return doctor_access_allowed(identity_registry, job["hospital_id"], job["doctor_ref"])
+
+    return anchor_worker.start(hospital_db_manager, blockchain_ledger, delivery_sites, delivery_allowed)
 
 
 def run_server():
@@ -4107,17 +4711,18 @@ def run_server():
         print(" [*] Demo Seed Mode ACTIVE (explicit local dev opt-in)")
     else:
         print(" [*] Demo accounts disabled.")
-    if os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"):
-        anchor_outbox_worker.start()
-        print(f" [*] Anchor Outbox Worker:      active (poll={anchor_outbox_worker.poll_interval_seconds}s)")
     print(f" [*] Rate Limit Backend:        {login_rate_limiter.backend_name}")
     print("=" * 70)
+    stop, delivery = start_anchor_worker()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] Server shutdown.")
     finally:
-        anchor_outbox_worker.stop()
+        stop.set()
+        delivery.join(timeout=5)
+        httpd.server_close()
 
 if __name__ == "__main__":
-    run_server()
+    with SITE.runtime_lock():
+        run_server()

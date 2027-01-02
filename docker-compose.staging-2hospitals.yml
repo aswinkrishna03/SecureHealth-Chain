@@ -3,15 +3,30 @@
 #   - Separate database & encrypted uploads volumes
 #   - Separate keystore volume (independent DEKs!)
 #   - Dedicated ClamAV malware scanner integration
+#   - Shared internal Redis for multi-replica rate limiting
+#   - Isolated authenticated CKKS aggregate custodian process
 #   - Isolated hospital FL client network
 # NOTE: Running all services on one laptop is STILL a local simulation of isolation;
 # for genuine institutional staging, deploy Hospital A and Hospital B on separate machines/VPCs.
 
 services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [redis_net]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   clamav:
     image: clamav/clamav:stable
     restart: unless-stopped
-    networks: [hospital_a_net, hospital_b_net]
+    networks: [hospital_a_net, hospital_b_net, scanner_net]
     healthcheck:
       test: ["CMD", "clamdcheck"]
       interval: 30s
@@ -23,6 +38,8 @@ services:
     restart: unless-stopped
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     volumes:
       - mysql_staging_data:/var/lib/mysql
@@ -36,10 +53,22 @@ services:
   central:
     build: { context: ., dockerfile: Dockerfile }
     restart: unless-stopped
-    env_file: .env
     environment:
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      GANACHE_URL: ${GANACHE_URL:?Set a container-reachable registry RPC URL}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      TRUST_PROXY: "1"
       SHC_ENV: staging
       SECUREHEALTH_ENV: staging
+      SHC_JSON_LOGS: "1"
       ENABLE_DEMO_SEED: "0"
       DISABLE_DEMO_SEED: "1"
       ALLOW_DEV_MNEMONIC: "0"
@@ -48,9 +77,15 @@ services:
       SERVER_HOST: "0.0.0.0"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
+      REDIS_URL: redis://redis:6379/0
+      REQUIRE_REDIS: "1"
       CLAMAV_HOST: clamav
       CLAMAV_PORT: 3310
       REQUIRE_CLAMAV: "1"
+      CUSTODIAN_URL: http://ckks-custodian:8090
+      REQUIRE_REMOTE_CUSTODIAN: "1"
+      ALLOW_INTERNAL_HTTP_CUSTODIAN: "1"
+      CUSTODIAN_API_TOKEN: ${CUSTODIAN_API_TOKEN:?Set 32+ char CUSTODIAN_API_TOKEN in .env}
       FORCE_HTTPS: "1"
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set HTTPS PUBLIC_BASE_URL in .env}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Set distinct 32+ char MFA_ENCRYPTION_KEY in .env}
@@ -58,27 +93,46 @@ services:
     depends_on:
       mysql: { condition: service_healthy }
       clamav: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      ckks-custodian: { condition: service_healthy }
     volumes:
       # Phase 16J: NO shared private-key volume! Central sees only its own TLS identity & public CA/CKKS context.
       - shared_ca_pub:/app/fl_core/public:ro
       - central_tls:/app/fl_core/certs:ro
       - global_models:/app/fl_core/models
+      - central_staging_data:/app/backend/data
+      - central_staging_data_qr:/app/backend/static/qrcodes
       - central_keystore:/app/backend/data/keystore
-    networks: [central_net, fl_net]
+    networks: [central_net, fl_net, scanner_net, redis_net]
     read_only: false
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 1024m
 
   ckks-custodian:
     build: { context: ., dockerfile: Dockerfile }
-    command: ["python", "-c", "print('CKKS custodian standby — attach HSM/KMS custodian endpoint in staging')"]
+    restart: unless-stopped
+    command: ["python", "fl_core/custodian_service.py"]
     environment:
       SHC_ENV: staging
       SECUREHEALTH_ENV: staging
       ENABLE_DEMO_SEED: "0"
+      CUSTODIAN_HOST: "0.0.0.0"
+      CUSTODIAN_PORT: "8090"
+      CUSTODIAN_API_TOKEN: ${CUSTODIAN_API_TOKEN:?Set 32+ char CUSTODIAN_API_TOKEN in .env}
+      CUSTODIAN_AUDIT_LOG: /app/backend/data/custodian_audit.log
     volumes:
       - custodian_secrets:/app/fl_core/custodian:ro
+      - custodian_audit:/app/backend/data
     networks: [fl_net]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
   hospital-a:
     build: { context: ., dockerfile: Dockerfile.hospital }
@@ -100,6 +154,8 @@ services:
       - shared_ca_pub:/app/fl_core/public:ro
     networks: [hospital_a_net, fl_net]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 768m
 
   hospital-b:
     build: { context: ., dockerfile: Dockerfile.hospital }
@@ -121,6 +177,8 @@ services:
       - shared_ca_pub:/app/fl_core/public:ro
     networks: [hospital_b_net, fl_net]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 768m
 
   nginx:
     image: nginx:1.27-alpine
@@ -135,10 +193,13 @@ services:
     networks: [central_net]
 
 volumes:
+  central_staging_data:
+  central_staging_data_qr:
   mysql_staging_data:
   central_keystore:
   central_tls:
   custodian_secrets:
+  custodian_audit:
   shared_ca_pub:
   global_models:
   hosp_a_db:
@@ -149,6 +210,10 @@ volumes:
   hosp_b_identity:
 
 networks:
+  redis_net:
+    internal: true
+  scanner_net:
+    internal: true
   central_net:
   fl_net:
   hospital_a_net:

@@ -46,6 +46,25 @@ from common import (
     verify_cmo_extended_approval,
 )
 from ckks_custodian import CKKSAggregateCustodian, aggregate_ciphertexts_homomorphic
+from custodian_service import RemoteCKKSCustodianClient
+
+
+def build_default_custodian(public_ctx=None, identity_registry=None):
+    """
+    Selects the isolated remote HTTP/HTTPS CKKS custodian whenever `CUSTODIAN_URL` is configured.
+    Fails closed when `REQUIRE_REMOTE_CUSTODIAN=1` and `CUSTODIAN_URL` is missing so staging/
+    production coordinators never fall back to local `ckks_secret.ctx` custody.
+    """
+    custodian_url = os.getenv("CUSTODIAN_URL", "").strip()
+    require_remote = os.getenv("REQUIRE_REMOTE_CUSTODIAN", "0").strip().lower() in ("1", "true", "yes")
+    if custodian_url:
+        token = os.getenv("CUSTODIAN_API_TOKEN", "").strip()
+        return RemoteCKKSCustodianClient(base_url=custodian_url, api_token=token)
+    if require_remote:
+        raise RuntimeError(
+            "REQUIRE_REMOTE_CUSTODIAN=1 but CUSTODIAN_URL is not configured (fail-closed)."
+        )
+    return CKKSAggregateCustodian(public_ctx=public_ctx, identity_registry=identity_registry)
 from mtls_transport import PeerCertStore, start_mtls_flower_server
 from services.blockchain_ledger import blockchain_ledger
 from services.identity_registry import IdentityTrustRegistry, identity_registry as default_identity_registry
@@ -106,7 +125,7 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
         self.verified_tls_peers = verified_tls_peers or PeerCertStore()
         # Coordinator holds ONLY the public CKKS context; decryption goes strictly through custodian!
         self.pub_ctx = load_ckks_public_context()
-        self.custodian = custodian or CKKSAggregateCustodian(
+        self.custodian = custodian or build_default_custodian(
             public_ctx=self.pub_ctx,
             identity_registry=self.identity_registry if self.require_identity_registry else None,
         )

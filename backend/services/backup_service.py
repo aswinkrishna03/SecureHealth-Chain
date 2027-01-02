@@ -13,6 +13,7 @@ import os
 import secrets
 import sqlite3
 import tempfile
+from pathlib import Path
 from typing import Dict, Optional
 
 from Crypto.Cipher import AES
@@ -36,7 +37,7 @@ def create_encrypted_backup(sqlite_db_path: str, output_path: str, key_secret: O
     fd, tmp_snap = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     try:
-        src = sqlite3.connect(f"file:{sqlite_db_path}?mode=ro", uri=True)
+        src = sqlite3.connect(Path(sqlite_db_path).resolve().as_uri() + "?mode=ro", uri=True)
         dst = sqlite3.connect(tmp_snap)
         try:
             src.backup(dst)

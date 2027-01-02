@@ -17,7 +17,8 @@ COPY fl_core ./fl_core
 COPY backend/services ./backend/services
 COPY blockchain/build ./blockchain/build
 
-RUN useradd -m -r hospitalnode && chown -R hospitalnode:hospitalnode /app
+RUN mkdir -p /app/backend/data/keystore /app/backend/data/hospitals /app/backend/static/qrcodes /app/fl_core/models /app/fl_core/certs \
+    && useradd -m -r hospitalnode && chown -R hospitalnode:hospitalnode /app
 USER hospitalnode
 
 CMD ["sh", "-c", "python fl_core/flower_client.py --hospital-id ${HOSPITAL_ID} --server ${FL_SERVER_ADDRESS} --epsilon ${FL_EPSILON} --rounds ${FL_ROUNDS}"]

@@ -39,6 +39,9 @@ def load_env_file():
 
 load_env_file()
 
+from .site_scope import Site, StoreUnavailable, ScopeDenied
+from . import site_enrollment
+
 # Password hashing utilities
 def hash_password(password: str, salt: bytes = None) -> str:
     salt = salt or secrets.token_bytes(16)
@@ -115,12 +118,15 @@ def get_doctor_chain_id(user: Dict[str, Any]) -> str:
 
 class DatabaseService:
     def __init__(self):
+        self.site = Site.from_env(os.environ)
         self.host = os.environ.get("MYSQL_HOST", "127.0.0.1")
         self.port = int(os.environ.get("MYSQL_PORT", 3306))
         self.user = os.environ.get("MYSQL_USER", "root")
         self.password = os.environ.get("MYSQL_PASSWORD", "")
         self.database = os.environ.get("MYSQL_DATABASE", "securehealth_db")
         
+        if self.site.hospital and (self.user.lower() == "root" or not self.password or not os.getenv("MYSQL_DATABASE")):
+            raise StoreUnavailable("Configure a dedicated MySQL account and schema.")
         self.driver = DB_DRIVER
         self.is_connected = False
         self.last_error = None
@@ -144,6 +150,7 @@ class DatabaseService:
             and os.environ.get("ENABLE_DEMO_SEED", "0") == "1"
             and os.environ.get("DISABLE_DEMO_SEED", "0") != "1"
         )
+        self._demo_seed_enabled = demo_seed_enabled
         if demo_seed_enabled:
             self._seed_in_memory_defaults()
         else:
@@ -153,7 +160,7 @@ class DatabaseService:
                 boot_user = {
                     "id": 1, "name": "System Administrator", "email": boot_email,
                     "password_hash": hash_password(boot_pw), "role": "admin",
-                    "hospital_id": "CENTRAL-HQ", "hospital_name": "Health Network Central Coordinator",
+                    "hospital_id": self.site.hospital or "CENTRAL-HQ", "hospital_name": self.site.hospital or "Health Network Central Coordinator",
                     "specialty": "Central FL Architecture", "license_number": None,
                     "is_head_doctor": False, "doctor_hash": None, "is_verified": True,
                     "eth_address": None, "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -162,7 +169,8 @@ class DatabaseService:
                 self.users_by_id[1] = boot_user
         
         # Attempt MySQL connection
-        self.init_database()
+        if not self.init_database() and self.site.hospital:
+            raise StoreUnavailable("Check account database binding and availability.")
 
     def _seed_in_memory_defaults(self):
         """Seed multi-hospital and multi-doctor network defaults."""
@@ -435,6 +443,16 @@ class DatabaseService:
         })
 
     def _get_raw_connection(self, include_db=True):
+        conn = self._open_connection(include_db)
+        if self.site.hospital:
+            try:
+                self.site.check_mysql(conn)
+            except Exception as exc:
+                conn.close()
+                raise StoreUnavailable("Cannot validate the account database.") from exc
+        return conn
+
+    def _open_connection(self, include_db):
         if not self.driver:
             raise RuntimeError("Neither pymysql nor mysql-connector-python is installed")
 
@@ -480,13 +498,20 @@ class DatabaseService:
             return False
 
         try:
-            raw_conn = self._get_raw_connection(include_db=False)
-            cursor = raw_conn.cursor()
-            cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{self.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;")
-            cursor.close()
-            raw_conn.close()
+            if not self.site.hospital:
+                raw_conn = self._get_raw_connection(include_db=False)
+                cursor = raw_conn.cursor()
+                cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{self.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;")
+                cursor.close()
+                raw_conn.close()
 
             conn = self._get_raw_connection(include_db=True)
+            if not self.site.hospital:
+                try:
+                    self.site.check_mysql(conn)
+                except Exception:
+                    conn.close()
+                    raise
             cursor = conn.cursor()
 
             # Table 1: hospitals
@@ -678,6 +703,14 @@ class DatabaseService:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
+            if self.site.hospital:
+                cursor.execute(site_enrollment.DOCTOR_DDL)
+                cursor.execute(site_enrollment.INVITE_DDL)
+                for table in ("users", "hospitals"):
+                    cursor.execute(f"SELECT DISTINCT hospital_id FROM {table}")
+                    for item in cursor.fetchall():
+                        self.site.require(item["hospital_id"])
+
             # Seed default hospitals
             cursor.execute("SELECT COUNT(*) AS cnt FROM hospitals;")
             h_count = cursor.fetchone()["cnt"]
@@ -688,25 +721,17 @@ class DatabaseService:
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
                     """, (h["id"], h["hospital_id"], h["hospital_name"], h["city"], h["node_id"], h["hospital_hash"], h["eth_address"], h["is_registered"]))
 
-            # Seed or update default accounts safely by email (never overwrite user accounts sharing an auto-increment id)
-            for u in self.users_cache.values():
-                cursor.execute("SELECT id FROM users WHERE email = %s LIMIT 1;", (u["email"],))
-                existing_row = cursor.fetchone()
-                if existing_row:
-                    cursor.execute("""
-                        UPDATE users
-                        SET name = %s, role = %s, hospital_id = %s, hospital_name = %s,
-                            specialty = %s, license_number = %s, is_head_doctor = %s,
-                            doctor_hash = %s, is_verified = %s
-                        WHERE email = %s;
-                    """, (
-                        u["name"], u["role"],
-                        u.get("hospital_id", "HOSP-METRO-01"), u.get("hospital_name", "Metro Health General Hospital"),
-                        u.get("specialty", "General Medicine"), u.get("license_number"),
-                        u.get("is_head_doctor", False), u.get("doctor_hash"), u.get("is_verified", True),
-                        u["email"]
-                    ))
-                else:
+            # Never update an existing identity on restart. A first administrator
+            # may only be provisioned on a new database with no user rows.
+            cursor.execute("SELECT COUNT(*) AS cnt FROM users;")
+            empty = cursor.fetchone()["cnt"] == 0
+            if self._demo_seed_enabled or empty:
+                for u in self.users_cache.values():
+                    if not self._demo_seed_enabled and u["role"] != "admin":
+                        continue
+                    cursor.execute("SELECT id FROM users WHERE email = %s LIMIT 1;", (u["email"],))
+                    if cursor.fetchone():
+                        continue
                     cursor.execute("""
                         INSERT INTO users (name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
@@ -718,7 +743,9 @@ class DatabaseService:
                         u.get("eth_address")
                     ))
 
-            # Sync from MySQL to in-memory cache
+            # Discard bootstrap-only accounts absent from the actual database.
+            self.users_cache.clear()
+            self.users_by_id.clear()
             self._sync_cache_from_db(cursor)
 
             cursor.close()
@@ -728,6 +755,8 @@ class DatabaseService:
             self.last_error = None
             return True
 
+        except (StoreUnavailable, ScopeDenied):
+            raise
         except Exception as e:
             self.is_connected = False
             self.last_error = str(e)
@@ -765,7 +794,7 @@ class DatabaseService:
                 self.users_by_id[user_dict["id"]] = user_dict
 
             # EHR Records
-            cursor.execute("SELECT * FROM ehr_records ORDER BY id DESC;")
+            cursor.execute("SELECT * FROM ehr_records WHERE 1=0" if self.site.hospital else "SELECT * FROM ehr_records ORDER BY id DESC;")
             for row in cursor.fetchall():
                 r = dict(row)
                 if isinstance(r.get("clinical_metrics"), str):
@@ -818,9 +847,11 @@ class DatabaseService:
                 rows = cursor.fetchall()
                 cursor.close()
                 conn.close()
-                return [dict(r) for r in rows]
+                return [dict(r) for r in rows if not self.site.hospital or r["hospital_id"] == self.site.hospital]
             except Exception as e:
                 self.last_error = str(e)
+                if self.site.hospital:
+                    raise StoreUnavailable() from e
         return list(self.hospitals_cache.values())
 
     def get_hospital(self, hospital_id: str) -> Optional[Dict[str, Any]]:
@@ -844,6 +875,7 @@ class DatabaseService:
 
     def create_hospital(self, hospital_id: str, hospital_name: str, city: str,
                         node_id: Optional[str] = None, eth_address: Optional[str] = None) -> Dict[str, Any]:
+        self.site.require(hospital_id)
         hid = hospital_id.strip().upper()
         node = node_id or f"Hospital-Edge-{hid.lower()}"
         h_hash = compute_hospital_hash(hid, hospital_name.strip(), node)
@@ -909,6 +941,62 @@ class DatabaseService:
                 seen_emails.add(em)
                 doctors.append(u)
         return doctors
+
+    def get_patients_for_hospital(
+        self,
+        hospital_id: str,
+        limit: int = 200,
+        offset: int = 0,
+        search: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Queries hospital patients directly from MySQL with pagination (fallback to cache offline)."""
+        safe_limit = max(1, min(int(limit or 200), 500))
+        safe_offset = max(0, int(offset or 0))
+        q = str(search or "").strip()
+        if self.is_connected:
+            try:
+                conn = self._get_raw_connection()
+                cursor = conn.cursor()
+                if q:
+                    like = f"%{q}%"
+                    cursor.execute(
+                        "SELECT id, name, hospital_id FROM users "
+                        "WHERE role = 'patient' AND hospital_id = %s AND name LIKE %s "
+                        "ORDER BY name ASC, id ASC LIMIT %s OFFSET %s;",
+                        (hospital_id, like, safe_limit, safe_offset),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT id, name, hospital_id FROM users "
+                        "WHERE role = 'patient' AND hospital_id = %s "
+                        "ORDER BY name ASC, id ASC LIMIT %s OFFSET %s;",
+                        (hospital_id, safe_limit, safe_offset),
+                    )
+                rows = cursor.fetchall()
+                cursor.close()
+                conn.close()
+                return [
+                    {"id": int(r["id"]), "name": r.get("name") or f"Patient #{r['id']}"}
+                    for r in rows
+                ]
+            except Exception as e:
+                self.last_error = str(e)
+        seen_p = set()
+        ql = q.lower()
+        out = []
+        for u in self.users_cache.values():
+            if u.get("role") != "patient" or u.get("hospital_id") != hospital_id:
+                continue
+            uid = int(u["id"])
+            if uid in seen_p:
+                continue
+            name = str(u.get("name") or f"Patient #{uid}")
+            if ql and ql not in name.lower():
+                continue
+            seen_p.add(uid)
+            out.append({"id": uid, "name": name})
+        out.sort(key=lambda x: (x["name"].lower(), x["id"]))
+        return out[safe_offset:safe_offset + safe_limit]
 
     def get_head_doctor_for_hospital(self, hospital_id: str) -> Optional[Dict[str, Any]]:
         # Strictly return ONLY a user flagged is_head_doctor = True (no fallback to regular doctors!)
@@ -985,7 +1073,7 @@ class DatabaseService:
                     return user_dict
             except Exception as e:
                 self.last_error = str(e)
-        return self.users_cache.get(email)
+        return self.users_cache.get(email) if self._local_sessions() else None
 
     def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
         if self.is_connected:
@@ -1028,8 +1116,6 @@ class DatabaseService:
             patients = [p for p in patients if p.get("hospital_id") == hospital_id]
         return patients
 
-    get_patients_for_hospital = get_all_patients
-
     def create_user(self, name: str, email: str, password_hash: str, role: str = "patient",
                     hospital_id: str = "HOSP-METRO-01", hospital_name: str = "Metro Health General Hospital",
                     specialty: str = "General Medicine", license_number: str = None, eth_address: str = None,
@@ -1039,6 +1125,9 @@ class DatabaseService:
         - NEVER generates fake medical licence numbers for doctors.
         - Doctors default to `is_verified=False` until independent verification succeeds.
         """
+        self.site.require(hospital_id)
+        if self.site.hospital and role != "doctor":
+            raise ScopeDenied("Use site enrollment for new accounts.")
         email = email.strip().lower()
         new_id = max(self.users_by_id.keys(), default=0) + 1
         created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -1069,20 +1158,29 @@ class DatabaseService:
             "created_at": created_at
         }
         
-        if self.is_connected:
+        def insert(cursor):
+            cursor.execute("""
+                INSERT INTO users (name, email, password_hash, role, hospital_id, hospital_name, specialty,
+                                   license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, (name, email, password_hash, role, hospital_id, hospital_name, specialty, clean_lic,
+                  False, doctor_hash, effective_verified, eth_address))
+            user_record["id"] = cursor.lastrowid
+
+        if self.site.hospital:
+            if not clean_lic:
+                raise ScopeDenied("Professional registration required.")
+            with site_enrollment.transaction(self) as cursor:
+                insert(cursor)
+                cursor.execute("INSERT INTO site_doctors(doctor_id,user_id) VALUES (%s,%s)",
+                               (get_doctor_chain_id(user_record), user_record["id"]))
+        elif self.is_connected:
+            from contextlib import closing
             try:
-                conn = self._get_raw_connection()
-                cursor = conn.cursor()
-                cursor.execute("""
-                    INSERT INTO users (name, email, password_hash, role, hospital_id, hospital_name, specialty, license_number, is_head_doctor, doctor_hash, is_verified, eth_address)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-                """, (name, email, password_hash, role, hospital_id, hospital_name, specialty, clean_lic, False, doctor_hash, effective_verified, eth_address))
-                user_record["id"] = cursor.lastrowid or new_id
-                cursor.close()
-                conn.close()
-            except Exception as e:
-                self.last_error = str(e)
-                print(f"[DB] Error creating user in MySQL: {e}")
+                with closing(self._get_raw_connection()) as conn, closing(conn.cursor()) as cursor:
+                    insert(cursor)
+            except Exception as exc:
+                raise StoreUnavailable("Account creation failed.") from exc
 
         self.users_cache[email] = user_record
         self.users_by_id[user_record["id"]] = user_record
@@ -1325,7 +1423,7 @@ class DatabaseService:
     # PERSISTENT SESSION & ACCOUNT SECURITY METHODS
     # ==========================================
     def _local_sessions(self):
-        return not self.is_connected and os.environ.get("SHC_ENV", "").lower() in {
+        return not self.site.hospital and not self.is_connected and os.environ.get("SHC_ENV", "").lower() in {
             "development", "dev", "local", "test", "testing"
         }
 

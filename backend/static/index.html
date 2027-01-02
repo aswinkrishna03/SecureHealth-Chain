@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <title>SecureHealth Chain - Federated Learning & Blockchain EHR Platform</title>
     <link rel="stylesheet" href="/static/utilities.css">
     <link rel="stylesheet" href="/static/portal.css">
@@ -10,6 +10,7 @@
     <script src="/static/portal.js"></script>
 
     <script defer src="/static/workflows.js"></script>
+    <script defer src="/static/clinical_ops.js"></script>
 </head>
 <body class="bg-[#0A0F1D] text-slate-100 min-h-screen flex flex-col antialiased selection:bg-[#0381FE] selection:text-white">
 
@@ -119,11 +120,17 @@
                 </div>
                 <div>
                     <label for="reg-hospital" class="block text-xs font-medium text-slate-300 mb-1">Hospital</label>
-                    <select id="reg-hospital" required class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition">
+                    <select id="reg-hospital" aria-describedby="directory-status" required class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition">
                         <option value="">Select your registered hospital…</option>
                     </select>
+                    <p id="directory-status" role="status" class="text-sm text-slate-400 mt-2"></p>
                 </div>
                 <div>
+                    <div id="invitation-field" class="hidden">
+                        <label for="reg-invitation" class="block text-xs font-medium mb-1">Hospital invitation code</label>
+                        <input id="reg-invitation" type="password" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="43" class="w-full rounded-xl px-3.5 py-2 text-sm">
+                        <p class="text-xs mt-1 mb-2">Use the code and email confirmed by your hospital.</p>
+                    </div>
                     <label for="reg-password" class="block text-xs font-medium text-slate-300 mb-1">Password</label>
                     <div class="relative">
                         <input id="reg-password" type="password" required minlength="10" data-input="updatePasswordStrength1"  autocomplete="new-password" placeholder="10+ chars, upper, lower & number" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl pl-3.5 pr-11 py-2 text-white text-sm focus:outline-none transition" />
@@ -151,7 +158,7 @@
         </div>
     </div>
     <button id="shade" aria-label="Close navigation" data-click="toggleMenu1" ></button>
-    <header class="appbar"><button class="icon menu" aria-label="Toggle navigation" aria-controls="rail" data-click="toggleMenu2" ><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-menu" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"></line><line x1="4" x2="20" y1="6" y2="6"></line><line x1="4" x2="20" y1="18" y2="18"></line></svg></button>
+    <header class="appbar"><button class="icon menu" aria-label="Toggle navigation" aria-controls="rail" aria-expanded="false" data-click="toggleMenu2" ><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-menu" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"></line><line x1="4" x2="20" y1="6" y2="6"></line><line x1="4" x2="20" y1="18" y2="18"></line></svg></button>
         <div class="location"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-hospital" aria-hidden="true"><path d="M12 6v4"></path><path d="M14 14h-4"></path><path d="M14 18h-4"></path><path d="M14 8h-4"></path><path d="M18 12h2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h2"></path><path d="M18 22V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v18"></path></svg><span id="facility"></span></div>
         <div class="telemetry">
                 <div id="db-status-pill" class="hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800" title="Database Status">
@@ -166,11 +173,12 @@
         <button class="icon" id="theme" aria-label="Switch color theme"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg></button>
         <button class="account" data-click="openSecurityModal1"  aria-label="Account security"><span id="initials"></span><span><strong id="signed-in-user"></strong><small id="role"></small></span></button>
     </header>
-    <nav id="rail" aria-label="Primary"><div class="brand"><svg viewBox="0 0 44 44" width="40" height="40" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#00786e"/><path d="M17 9h10v8h8v10h-8v8H17v-8H9V17h8Z" fill="white"/><path d="M6 22h10l3-5 5 11 3-6h11" stroke="#00786e" fill="none" stroke-width="2" stroke-linejoin="round"/></svg><span>SecureHealth <b>Chain</b></span></div>
+    <nav id="rail" tabindex="-1" aria-label="Primary"><div class="brand"><svg viewBox="0 0 44 44" width="40" height="40" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#00786e"/><path d="M17 9h10v8h8v10h-8v8H17v-8H9V17h8Z" fill="white"/><path d="M6 22h10l3-5 5 11 3-6h11" stroke="#00786e" fill="none" stroke-width="2" stroke-linejoin="round"/></svg><span>SecureHealth <b>Chain</b></span></div>
         <div class="links"><small>Workspace</small>
             <button data-click="showTab1"  id="nav-doctor" class="tab-btn py-3 border-b-2 border-[#0381FE] text-blue-400 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-folder-heart" aria-hidden="true"><path d="M11 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v1.5"></path><path d="M13.9 17.45c-1.2-1.2-1.14-2.8-.2-3.73a2.43 2.43 0 0 1 3.44 0l.36.34.34-.34a2.43 2.43 0 0 1 3.45-.01v0c.95.95 1 2.53-.2 3.74L17.5 21Z"></path></svg>Patient records</button>
             <button data-click="showTab2"  id="nav-doctor-edge-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-network" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"></rect><rect x="2" y="16" width="6" height="6" rx="1"></rect><rect x="9" y="2" width="6" height="6" rx="1"></rect><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"></path><path d="M12 12V8"></path></svg>Model training</button>
             <button data-click="showTab3"  id="nav-patient" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-folder-heart" aria-hidden="true"><path d="M11 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v1.5"></path><path d="M13.9 17.45c-1.2-1.2-1.14-2.8-.2-3.73a2.43 2.43 0 0 1 3.44 0l.36.34.34-.34a2.43 2.43 0 0 1 3.45-.01v0c.95.95 1 2.53-.2 3.74L17.5 21Z"></path></svg>My records</button>
+            <button data-click="showTab8"  id="nav-clinic" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-stethoscope" aria-hidden="true"><path d="M4.8 2.3A.3.3 0 1 0 5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6V4a2 2 0 0 0-2-2h-1a.2.2 0 1 0 .3.3"></path><path d="M8 15v1a6 6 0 0 0 6 6v0a6 6 0 0 0 6-6v-4"></path><circle cx="20" cy="10" r="2"></circle></svg>Clinic care</button>
             <button data-click="showTab4"  id="nav-predict" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-heart-pulse" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"></path><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"></path></svg>Risk screening</button>
             <button data-click="showTab5"  id="nav-verify" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-scan-line" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><path d="M7 12h10"></path></svg>Verify record</button>
             <button data-click="showTab6"  id="nav-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-brain-circuit" aria-hidden="true"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"></path><path d="M9 13a4.5 4.5 0 0 0 3-4"></path><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"></path><path d="M3.477 10.896a4 4 0 0 1 .585-.396"></path><path d="M6 18a4 4 0 0 1-1.967-.516"></path><path d="M12 13h4"></path><path d="M12 18h6a2 2 0 0 1 2 2v1"></path><path d="M12 8h8"></path><path d="M16 8V5a2 2 0 0 1 2-2"></path><circle cx="16" cy="13" r=".5"></circle><circle cx="18" cy="3" r=".5"></circle><circle cx="20" cy="21" r=".5"></circle><circle cx="20" cy="8" r=".5"></circle></svg>Federated learning</button>
@@ -1046,8 +1054,8 @@
                     <button data-click="loadAdminHospitalPanel1"  class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
                 </div>
 
-                <div class="overflow-x-auto">
-                    <table class="w-full text-left text-xs text-slate-300">
+                <div class="overflow-x-auto inventory">
+                    <table aria-label="Hospital storage" class="w-full text-left text-xs text-slate-300">
                         <thead class="bg-[#0B1120]/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-800/90">
                             <tr>
                                 <th class="px-3 py-2 font-medium">Hospital ID</th>
@@ -1063,17 +1071,71 @@
                 </div>
 
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-800/90">
+                    <section id="anchor-panel" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" aria-labelledby="anchor-title">
+                        <h5 id="anchor-title" class="font-semibold">Record synchronization</h5>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label for="anchor-site">Hospital</label>
+                            <select id="anchor-site"></select>
+                            <button id="anchor-refresh" type="button">Refresh</button>
+                        </div>
+                        <p id="anchor-summary" role="status"></p>
+                        <p>Showing up to 100 pending or flagged versions. Check the ledger configuration before retrying.</p>
+                        <ul id="anchor-jobs"></ul>
+                    </section>
+                    <form id="site-review" data-submit="siteReview" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" autocomplete="off">
+                        <h5 class="font-semibold">Independent credential review</h5>
+                        <p id="review-summary" role="status"></p>
+                        <div class="enrollment-fields">
+                            <label>Review action
+                                <select id="review-action" required>
+                                    <option value="hospital">Verify hospital documents</option>
+                                    <option value="activate">Activate verified hospital</option>
+                                    <option value="doctor">Verify clinician and affiliation</option>
+                                    <option value="suspend">Suspend clinician</option>
+                                </select>
+                            </label>
+                            <label id="review-doctor-field" class="hidden">Clinician<select id="review-doctor"></select></label>
+                            <label>Credential expiry, local time<input id="review-expiry" type="datetime-local"></label>
+                            <label>Protected evidence reference<input id="review-evidence" maxlength="200"></label>
+                            <label class="wide">Decision reason<input id="review-reason" maxlength="300"></label>
+                        </div>
+                        <p id="review-details" class="break-all"></p>
+                        <label class="flex items-center gap-2"><input type="checkbox" required>I independently checked the supporting documentation and the selected action.</label>
+                        <button type="submit" class="bg-[#0381FE] text-white rounded-xl px-4 py-2">Record decision</button>
+                        <p id="review-result" role="status"></p>
+                    </form>
+                    <form id="patient-invites" data-submit="patientInvite" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" autocomplete="off">
+                        <h5 class="font-semibold">Patient enrollment</h5>
+                        <p>Match the patient to a chart in your hospital system. Use its local reference only. Keep government IDs and medical information out of this form.</p>
+                        <div class="enrollment-fields">
+                            <label>Verified email<input id="invite-email" type="email" maxlength="120" required></label>
+                            <label>Local chart reference<input id="invite-chart" minlength="4" maxlength="80" pattern="[A-Za-z0-9_\-]{4,80}" required></label>
+                        </div>
+                        <label class="flex items-center gap-2"><input type="checkbox" id="invite-checked" required>I verified this patient's identity, email and chart.</label>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="submit" value="issue" class="bg-[#0381FE] text-white rounded-xl px-4 py-2">Issue 30-minute code</button>
+                            <button type="submit" value="revoke" class="rounded-xl px-4 py-2 border">Revoke code</button>
+                        </div>
+                        <p>Issuing a new code invalidates the previous code. Give it directly to the verified patient.</p>
+                        <p id="invite-result" role="status" class="break-all select-text"></p>
+                    </form>
                     <!-- Register Hospital -->
                     <form data-submit="submitRegisterHospital1"  class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
                         <h5 class="text-xs font-semibold text-white">Register New Hospital</h5>
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <input id="reg-hosp-id" aria-label="New hospital ID" type="text" required placeholder="HOSP-NEW-05" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-name" aria-label="New hospital name" type="text" required placeholder="Hospital Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-city" aria-label="New hospital city" type="text" placeholder="City" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        <p>Submit institutional evidence for independent review. Use only the hospital’s public node address.</p>
+                        <div class="enrollment-fields">
+                            <label>Hospital ID<input id="reg-hosp-id" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" maxlength="64"></label>
+                            <label>City<input id="reg-hosp-city" maxlength="100"></label>
+                            <label class="wide">Hospital name<input id="reg-hosp-name" required maxlength="150"></label>
+                            <label>Legal registration no.<input id="reg-hosp-legal" required minlength="5" maxlength="31"></label>
+                            <label>Institutional licence<input id="reg-hosp-licence" required minlength="5" maxlength="31"></label>
+                            <label class="wide">Evidence document SHA-256<input id="reg-hosp-evidence" required pattern="(0x)?[0-9a-fA-F]{64}" autocomplete="off"></label>
+                            <label class="wide">Evidence reference (optional)<input id="reg-hosp-ref" maxlength="256"></label>
+                            <label class="wide">Public node address<input id="reg-hosp-node" required pattern="0x[0-9a-fA-F]{40}" autocomplete="off"></label>
                         </div>
                         <div class="flex items-center justify-between">
-                            <span id="reg-hosp-status" class="text-xs text-slate-400"></span>
-                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Register Hospital</button>
+                            <span id="reg-hosp-status" role="status" class="text-xs text-slate-400"></span>
+                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Submit for review</button>
                         </div>
                     </form>
 
@@ -1096,16 +1158,17 @@
                                 <option value="Endocrinologist"></option>
                                 <option value="Chief Medical Officer"></option>
                             </datalist>
-                            <input id="asn-doc-lic" aria-label="Doctor medical license number" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-lic" required minlength="5" maxlength="31" aria-label="Medical registration number" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="enrollment-fields">
+                            <label class="wide">Registration council<input id="asn-doc-council" required maxlength="120"></label>
+                            <label class="wide">Credential evidence SHA-256<input id="asn-doc-evidence" required pattern="(0x)?[0-9a-fA-F]{64}" autocomplete="off"></label>
                         </div>
                         <div class="flex items-center justify-between gap-2">
-                            <label class="inline-flex items-center gap-2 text-slate-300">
-                                <input id="asn-doc-cmo" type="checkbox" class="rounded border-slate-700 bg-[#111827]" />
-                                Assign as Head Doctor (CMO)
-                            </label>
+                            <p>CMO authorization requires a separate review and signer registration.</p>
                             <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Add Doctor</button>
                         </div>
-                        <span id="asn-doc-status" class="block text-xs text-slate-400"></span>
+                        <span id="asn-doc-status" role="status" class="block text-xs text-slate-400"></span>
                     </form>
                 </div>
             </div>
@@ -1158,14 +1221,251 @@
             </div>
         </section>
 
+        <!-- PHASE 4: APPOINTMENTS, e-PRESCRIPTIONS & LAB ORDERS -->
+        <section id="tab-clinic" class="hidden space-y-5">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-4">
+                    <div class="text-xs text-slate-400 uppercase tracking-wide">Upcoming appointments</div>
+                    <div id="clinic-stat-apt" class="text-2xl font-bold text-white mt-1">0</div>
+                </div>
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-4">
+                    <div class="text-xs text-slate-400 uppercase tracking-wide">Active prescriptions</div>
+                    <div id="clinic-stat-rx" class="text-2xl font-bold text-emerald-400 mt-1">0</div>
+                </div>
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-4">
+                    <div class="text-xs text-slate-400 uppercase tracking-wide">Pending / critical labs</div>
+                    <div id="clinic-stat-lab" class="text-2xl font-bold text-amber-400 mt-1">0 / 0</div>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap gap-2" role="tablist" aria-label="Clinic workflow sections">
+                    <button type="button" id="clinic-subtab-apt" data-clinic-tab="appointments" class="px-4 py-2 rounded-lg text-sm font-medium bg-blue-600 text-white transition">Appointments</button>
+                    <button type="button" id="clinic-subtab-rx" data-clinic-tab="prescriptions" class="px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 transition">e-Prescriptions</button>
+                    <button type="button" id="clinic-subtab-lab" data-clinic-tab="labs" class="px-4 py-2 rounded-lg text-sm font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 transition">Lab orders</button>
+                </div>
+                <button type="button" id="clinic-refresh-btn" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">Refresh</button>
+            </div>
+
+            <div id="clinic-banner" class="hidden rounded-lg border px-4 py-2.5 text-sm"></div>
+
+            <!-- Appointments Panel -->
+            <div id="clinic-panel-appointments" class="space-y-4">
+                <form id="form-apt-create" class="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+                    <h2 class="text-base font-semibold text-white">Book appointment</h2>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div id="apt-patient-wrap">
+                            <label for="apt-patient-id" class="block text-xs text-slate-400 mb-1">Patient</label>
+                            <select id="apt-patient-id" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div id="apt-doctor-wrap" class="hidden">
+                            <label for="apt-doctor-id" class="block text-xs text-slate-400 mb-1">Doctor</label>
+                            <select id="apt-doctor-id" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="apt-scheduled-at" class="block text-xs text-slate-400 mb-1">Date &amp; time</label>
+                            <input type="datetime-local" id="apt-scheduled-at" required class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="apt-visit-type" class="block text-xs text-slate-400 mb-1">Visit type</label>
+                            <select id="apt-visit-type" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="apt-duration" class="block text-xs text-slate-400 mb-1">Duration (minutes)</label>
+                            <input type="number" id="apt-duration" min="10" max="180" value="30" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="apt-reason" class="block text-xs text-slate-400 mb-1">Reason for visit</label>
+                            <input type="text" id="apt-reason" maxlength="500" placeholder="e.g. Chest discomfort follow-up" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                    </div>
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition">Schedule appointment</button>
+                </form>
+
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-5">
+                    <h3 class="text-sm font-semibold text-white mb-3">Appointments list</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead class="text-xs text-slate-400 border-b border-slate-800">
+                                <tr>
+                                    <th class="py-2 pr-3">When</th>
+                                    <th class="py-2 pr-3">Patient</th>
+                                    <th class="py-2 pr-3">Doctor</th>
+                                    <th class="py-2 pr-3">Type</th>
+                                    <th class="py-2 pr-3">Status</th>
+                                    <th class="py-2">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="clinic-apt-tbody" class="divide-y divide-slate-800 text-slate-200"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- e-Prescriptions Panel -->
+            <div id="clinic-panel-prescriptions" class="hidden space-y-4">
+                <form id="form-rx-create" class="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+                    <h2 class="text-base font-semibold text-white">Issue e-Prescription</h2>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                            <label for="rx-patient-id" class="block text-xs text-slate-400 mb-1">Patient</label>
+                            <select id="rx-patient-id" required class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="rx-medication" class="block text-xs text-slate-400 mb-1">Medication name</label>
+                            <input type="text" id="rx-medication" required maxlength="160" placeholder="e.g. Atorvastatin" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="rx-dosage" class="block text-xs text-slate-400 mb-1">Dosage</label>
+                            <input type="text" id="rx-dosage" required maxlength="80" placeholder="e.g. 20 mg" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="rx-frequency" class="block text-xs text-slate-400 mb-1">Frequency</label>
+                            <input type="text" id="rx-frequency" required maxlength="80" placeholder="e.g. Once daily at night" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="rx-route" class="block text-xs text-slate-400 mb-1">Route</label>
+                            <select id="rx-route" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2">
+                            <div>
+                                <label for="rx-duration" class="block text-xs text-slate-400 mb-1">Days</label>
+                                <input type="number" id="rx-duration" min="1" max="365" value="30" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-sm text-white">
+                            </div>
+                            <div>
+                                <label for="rx-quantity" class="block text-xs text-slate-400 mb-1">Qty</label>
+                                <input type="number" id="rx-quantity" min="1" max="1000" value="30" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-sm text-white">
+                            </div>
+                            <div>
+                                <label for="rx-refills" class="block text-xs text-slate-400 mb-1">Refills</label>
+                                <input type="number" id="rx-refills" min="0" max="5" value="0" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-sm text-white">
+                            </div>
+                        </div>
+                        <div class="md:col-span-3">
+                            <label for="rx-instructions" class="block text-xs text-slate-400 mb-1">Directions / notes</label>
+                            <input type="text" id="rx-instructions" maxlength="600" placeholder="e.g. Take with water after dinner" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                    </div>
+                    <label class="flex items-center gap-2 text-xs text-amber-300">
+                        <input type="checkbox" id="rx-allergy-override" class="rounded border-slate-600 bg-slate-900">
+                        <span>Explicitly override allergy warning (only when clinically reviewed)</span>
+                    </label>
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition">Sign &amp; issue prescription</button>
+                </form>
+
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-5">
+                    <h3 class="text-sm font-semibold text-white mb-3">Prescriptions</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead class="text-xs text-slate-400 border-b border-slate-800">
+                                <tr>
+                                    <th class="py-2 pr-3">Medication</th>
+                                    <th class="py-2 pr-3">Patient / Doctor</th>
+                                    <th class="py-2 pr-3">Schedule</th>
+                                    <th class="py-2 pr-3">Integrity</th>
+                                    <th class="py-2 pr-3">Status</th>
+                                    <th class="py-2">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="clinic-rx-tbody" class="divide-y divide-slate-800 text-slate-200"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Lab Orders Panel -->
+            <div id="clinic-panel-labs" class="hidden space-y-4">
+                <form id="form-lab-create" class="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+                    <h2 class="text-base font-semibold text-white">Order laboratory test</h2>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                            <label for="lab-patient-id" class="block text-xs text-slate-400 mb-1">Patient</label>
+                            <select id="lab-patient-id" required class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="lab-test-name" class="block text-xs text-slate-400 mb-1">Test name</label>
+                            <input type="text" id="lab-test-name" required maxlength="160" placeholder="e.g. Troponin-I" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="lab-test-code" class="block text-xs text-slate-400 mb-1">Code (optional LOINC)</label>
+                            <input type="text" id="lab-test-code" maxlength="40" placeholder="e.g. 10839-9" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="lab-category" class="block text-xs text-slate-400 mb-1">Category</label>
+                            <select id="lab-category" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="lab-priority" class="block text-xs text-slate-400 mb-1">Priority</label>
+                            <select id="lab-priority" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div>
+                            <label for="lab-indication" class="block text-xs text-slate-400 mb-1">Clinical indication</label>
+                            <input type="text" id="lab-indication" maxlength="500" placeholder="e.g. Rule out acute ischemia" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                    </div>
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition">Create lab order</button>
+                </form>
+
+                <form id="form-lab-result" class="hidden bg-[#111827] border border-amber-500/40 rounded-xl p-5 space-y-4">
+                    <div class="flex items-center justify-between">
+                        <h3 class="text-sm font-semibold text-white">Record result for <span id="lab-result-label" class="font-mono text-amber-300"></span></h3>
+                        <button type="button" id="lab-result-cancel" class="text-xs text-slate-400 hover:text-white">Close</button>
+                    </div>
+                    <input type="hidden" id="lab-result-uuid">
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                        <div>
+                            <label for="lab-result-value" class="block text-xs text-slate-400 mb-1">Result value</label>
+                            <input type="text" id="lab-result-value" required maxlength="120" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="lab-result-unit" class="block text-xs text-slate-400 mb-1">Unit</label>
+                            <input type="text" id="lab-result-unit" maxlength="40" placeholder="e.g. ng/mL" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="lab-result-range" class="block text-xs text-slate-400 mb-1">Reference range</label>
+                            <input type="text" id="lab-result-range" maxlength="80" placeholder="e.g. 0.00-0.04" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                        <div>
+                            <label for="lab-result-flag" class="block text-xs text-slate-400 mb-1">Abnormal flag</label>
+                            <select id="lab-result-flag" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"></select>
+                        </div>
+                        <div class="md:col-span-4">
+                            <label for="lab-result-notes" class="block text-xs text-slate-400 mb-1">Lab notes</label>
+                            <input type="text" id="lab-result-notes" maxlength="500" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                    </div>
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition">Save completed result</button>
+                </form>
+
+                <div class="bg-[#111827] border border-slate-800 rounded-xl p-5">
+                    <h3 class="text-sm font-semibold text-white mb-3">Lab orders &amp; results</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead class="text-xs text-slate-400 border-b border-slate-800">
+                                <tr>
+                                    <th class="py-2 pr-3">Test</th>
+                                    <th class="py-2 pr-3">Patient</th>
+                                    <th class="py-2 pr-3">Priority</th>
+                                    <th class="py-2 pr-3">Status</th>
+                                    <th class="py-2 pr-3">Result</th>
+                                    <th class="py-2">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="clinic-lab-tbody" class="divide-y divide-slate-800 text-slate-200"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
+
     </main>
 
     <!-- Create EHR Modal -->
-    <div id="create-modal" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="create-modal" role="dialog" aria-modal="true" aria-label="Create health record" tabindex="-1" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h3 class="text-lg font-bold text-white">Create & Blockchain-Seal EHR</h3>
-                <button data-click="closeCreateModal1"  class="text-slate-400 hover:text-white">✕</button>
+                <button data-click="closeCreateModal1" aria-label="Close record form" class="text-slate-400 hover:text-white">✕</button>
             </div>
 
             <!-- Attending Doctor On-Chain Clearance Alert -->
@@ -1221,7 +1521,7 @@
     </div>
 
     <!-- QR Code Preview Modal -->
-    <div id="qr-modal" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="qr-modal" role="dialog" aria-modal="true" aria-label="Record QR code" tabindex="-1" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-sm w-full p-6 shadow-2xl text-center space-y-4">
             <h3 class="text-base font-bold text-white">Blockchain Cryptographic QR Code</h3>
             <div class="p-4 bg-white rounded-xl inline-block shadow-lg mx-auto">
@@ -1236,7 +1536,7 @@
     </div>
 
     <!-- Account Security Modal (Password, 2FA, Active Sessions) -->
-    <div id="security-modal" class="hidden fixed inset-0 z-[110] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+    <div id="security-modal" role="dialog" aria-modal="true" aria-label="Account security" tabindex="-1" class="hidden fixed inset-0 z-[110] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
         <div class="w-full max-w-lg bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-2xl space-y-5 my-auto">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h2 class="text-base font-bold text-white">Account Security</h2>
@@ -1299,7 +1599,7 @@
 
 
     <!-- Doctor Patient Documents Modal (Upload & Review) -->
-    <div id="patient-docs-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="patient-docs-modal" role="dialog" aria-modal="true" aria-label="Patient documents" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="pdocs-title" class="text-sm font-semibold text-white">Patient Documents</h3>
@@ -1327,7 +1627,7 @@
     </div>
 
     <!-- Edit EHR Record Modal -->
-    <div id="edit-ehr-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="edit-ehr-modal" role="dialog" aria-modal="true" aria-label="Edit health record" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-md bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="edit-ehr-title" class="text-sm font-semibold text-white">Update Record</h3>
@@ -1355,7 +1655,8 @@
                 </div>
                 <div>
                     <label for="edit-ehr-note" class="block text-slate-400 mb-1">Change Note</label>
-                    <input id="edit-ehr-note" type="text" placeholder="Reason for revision" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                    <label class="hidden" id="confirm-revision-field"><input id="confirm-revision" type="checkbox"> I reviewed this correction and its reason.</label>
+                    <input id="edit-ehr-note" type="text" maxlength="500" placeholder="Reason for revision" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                 </div>
                 <span id="edit-ehr-status" class="block text-xs text-slate-400"></span>
                 <div class="flex justify-end gap-2 pt-1">
@@ -1367,7 +1668,7 @@
     </div>
 
     <!-- EHR Version History Modal -->
-    <div id="ehr-history-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="ehr-history-modal" role="dialog" aria-modal="true" aria-label="Record history" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="hist-ehr-title" class="text-sm font-semibold text-white">Version History</h3>
@@ -1378,7 +1679,7 @@
     </div>
 
     <!-- HL7 FHIR R4 Import Modal (Doctor Only) -->
-    <div id="fhir-import-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="fhir-import-modal" role="dialog" aria-modal="true" aria-label="Import FHIR record" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <div>
@@ -1410,7 +1711,7 @@
     </div>
 
     <!-- Global Model Update Review Modal -->
-    <div id="modal-global-model-update" class="fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+    <div id="modal-global-model-update" role="dialog" aria-modal="true" aria-label="Research model update" tabindex="-1" class="fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-2xl w-full p-6 shadow-2xl space-y-5">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div class="flex items-center gap-2">
@@ -1420,7 +1721,7 @@
                         <p class="text-xs text-slate-400">Federated Intelligence Upgrade · EPP-BCFL Protocol</p>
                     </div>
                 </div>
-                <button data-click="closeGlobalModelModal1"  class="text-slate-400 hover:text-white text-xl font-bold">&times;</button>
+                <button data-click="closeGlobalModelModal1" aria-label="Close model update" class="text-slate-400 hover:text-white text-xl font-bold">&times;</button>
             </div>
 
             <!-- Before vs After Growth Grid -->

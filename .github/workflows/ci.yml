@@ -32,8 +32,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check backend/static/workflows.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check backend/static/clinical_ops.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python backend/test_portal_safety.py
 
+      - name: Check site boundaries
+        run: |
+          python -m py_compile backend/site_recovery.py backend/services/clinical_journal.py backend/services/anchor_worker.py scripts/test_clinical_journal.py scripts/test_anchor_ganache.py backend/manage_site.py backend/services/site_enrollment.py scripts/test_site_mysql.py backend/test_site_http.py backend/wsgi.py backend/services/runtime_infra.py backend/services/kms_providers.py fl_core/pki_crl.py fl_core/threshold_custodian.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_site_scope.py
+
+      - name: Check clinical transactions and ledger recovery controls
+        run: |
+          python scripts/test_clinical_journal.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/test_sync_ui.js
+
+      - name: Exercise site enrollment and review forms
+        run: node scripts/test_site_ui.js
+
+      - name: Run Phase 18 and 19 hardening and WCAG audit
+        run: |
+          python backend/test_phase18_hardening.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase19_laptop_infra.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase2_completion.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase3_infra.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase4_clinical.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase5_abdm_fhir.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase6_distributed_fl.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase7_validation.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase8_pilot.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/a11y_audit.py
       - name: Verify ledger and record labels
         run: node scripts/test_ledger_ui.js
 
@@ -64,13 +102,14 @@ jobs:
           ALLOW_DEV_MNEMONIC: "1"
         run: |
           python backend/test_phase16_end_to_end.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python backend/test_phase17_end_to_end.py
 
   compose:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate both Compose topologies without starting services
+      - name: Validate Compose topologies without starting services
         shell: bash
         run: |
           set -eu
@@ -80,8 +119,13 @@ jobs:
           fi
           cp .env.example .env
           export PUBLIC_BASE_URL=https://staging.example.invalid
-          for key in MYSQL_ROOT_PASSWORD MFA_ENCRYPTION_KEY KMS_MASTER_KEK HOSPITAL_A_KEK HOSPITAL_B_KEK; do
+          export GANACHE_URL=http://registry.example.invalid:7545
+          for key in MYSQL_PASSWORD MYSQL_ROOT_PASSWORD MFA_ENCRYPTION_KEY KMS_MASTER_KEK HOSPITAL_A_KEK HOSPITAL_B_KEK CUSTODIAN_API_TOKEN; do
             export "$key=$(openssl rand -hex 32)"
           done
           docker compose config --quiet
           docker compose -f docker-compose.staging-2hospitals.yml config --quiet
+          export SHC_SITE_ID=HOSP-CI
+          export SHC_SITE_STORE_ID=$(cat /proc/sys/kernel/random/uuid)
+          export CLAMAV_HOST=scanner.example.invalid
+          docker compose -f docker-compose.site.yml --profile federation config --quiet

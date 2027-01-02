@@ -224,11 +224,10 @@ def get_public_base_url(port: int) -> str:
 
 
 def get_allowed_origins(port: int) -> set:
-    origins = {
-        f"http://127.0.0.1:{port}",
-        f"http://localhost:{port}",
-        get_public_base_url(port),
-    }
+    origins = {get_public_base_url(port)}
+    protected = os.getenv("SHC_ENV", "").lower() in {"production", "prod", "staging"}
+    if not protected:
+        origins.update({f"http://127.0.0.1:{port}", f"http://localhost:{port}"})
     extra = os.environ.get("ALLOWED_ORIGINS", "").strip()
     if extra:
         for item in extra.split(","):
@@ -241,7 +240,10 @@ def get_allowed_origins(port: int) -> set:
 def is_exact_allowed_origin(raw_url: str, port: int) -> bool:
     if not raw_url:
         return False
-    parsed = urllib.parse.urlparse(raw_url.strip())
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     return f"{parsed.scheme}://{parsed.netloc}" in get_allowed_origins(port)

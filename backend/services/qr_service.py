@@ -17,6 +17,13 @@ def generate_ehr_qr_code(record_data: Dict[str, Any], output_dir: str = None) ->
     record_uuid = str(record_data.get("record_uuid", "record")).strip()
     file_path = os.path.join(output_dir, f"{record_uuid}.png")
 
+    image = render_ehr_qr(record_data)
+    image.save(file_path)
+    return f"/static/qrcodes/{record_uuid}.png"
+
+
+def render_ehr_qr(record_data):
+    record_uuid = str(record_data.get("record_uuid", "record")).strip()
     qr_payload = {
         "record_uuid": record_uuid,
         "record_hash": record_data.get("record_hash"),
@@ -33,5 +40,4 @@ def generate_ehr_qr_code(record_data: Dict[str, Any], output_dir: str = None) ->
     qr.add_data(json.dumps(qr_payload, separators=(",", ":")))
     qr.make(fit=True)
     img = qr.make_image(fill_color="black", back_color="white")
-    img.save(file_path)
-    return f"/static/qrcodes/{record_uuid}.png"
+    return img

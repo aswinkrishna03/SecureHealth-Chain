@@ -1,8 +1,12 @@
 // Presentation state only. Role permissions remain in the portal and API.
 function byId(id) { return document.getElementById(id); }
 function toggleMenu(open = !document.body.classList.contains('menu-open')) {
+    const toggle = document.querySelector('.menu');
+    const wasOpen = document.body.classList.contains('menu-open');
     document.body.classList.toggle('menu-open', open);
-    document.querySelector('.menu').setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) byId('rail').focus();
+    else if (wasOpen && toggle.getClientRects().length) toggle.focus();
 }
 function filterEntries() {
     const term = byId('find-record').value.trim().toLowerCase();
@@ -33,6 +37,7 @@ function selectWorkspace(tab, user) {
     const messages = {
         'tab-doctor':['Welcome, ' + name, 'Review your patients’ records and manage clinical entries.'],
         'tab-patient':['Welcome, ' + name, 'Your records, reports and privacy choices in one place.'],
+        'tab-clinic':['Clinic care','Appointments, e-prescriptions and laboratory orders for your hospital.'],
         'tab-fl':['Network overview','Monitor hospital participation and research model updates.'],
         'tab-blockchain':['Ledger activity','Review recorded transactions and registry status.'],
         'tab-predict':['Research screening','For research use only. Results cannot establish a diagnosis.'],
@@ -61,6 +66,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         for (const key of ['signin','register']) byId('tab-auth-'+key).setAttribute('aria-pressed',String(mode==='form-'+key));
     }
+    const syncAccess = () => document.body.classList.toggle('access-open', !overlay.classList.contains('hidden'));
+    new MutationObserver(syncAccess).observe(overlay, {attributes:true, attributeFilter:['class']});
+    syncAccess();
     const observer = new MutationObserver(updateAccess);
     overlay.querySelectorAll('form').forEach(form=>observer.observe(form,{attributes:true, attributeFilter:['class']}));
     updateAccess();
@@ -78,7 +86,11 @@ document.addEventListener('DOMContentLoaded', () => {
         card.tabIndex=-1;
         card.focus({preventScroll:true});
     });
-    document.addEventListener('keydown',e=>{if(e.key==='Escape') toggleMenu(false);});
+    const desktop = matchMedia('(min-width:1061px)');
+    const resetMenu = () => { if (desktop.matches) toggleMenu(false); };
+    if (desktop.addEventListener) desktop.addEventListener('change', resetMenu);
+    else desktop.addListener(resetMenu);
+    setupDialogNavigation();
 });
 
 // Display dates in the viewer's local time. Missing timestamps stay explicitly unknown.
@@ -130,7 +142,8 @@ function renderServiceChecks(info) {
     const checks = [
         ['Database',info.mysql_connected,'Connected','Offline','Check MySQL before saving records.'],
         ['Registry',info.ganache_live && info.registry_abi_supported,'Connected',info.ganache_live?'Update needed':'Offline','Check the ledger connection and contract.'],
-        ['Training certificates',info.flower_tls_certs_present,'Files present','Missing','Provision TLS files before training.'],
+        ['Training certificates',info.flower_tls_valid,'Valid',info.flower_tls_certs_present?'Invalid':'Missing','Check certificate expiry, trust and key pairing.'],
+        ...(info.clamav_required ? [['Malware scanner',info.clamav_ready,'Connected','Unavailable','File uploads require ClamAV.']] : []),
         ['Global model',info.global_model_hash_valid,'Local check passed',info.model_issue==='simulation'?'Simulation only':'Unavailable','Screening is paused. Review the model before use.']
     ];
     container.replaceChildren();
@@ -159,3 +172,48 @@ document.addEventListener('DOMContentLoaded',()=>{
         finally {refresh.disabled=false; refresh.textContent='Refresh status';}
     });
 });
+
+// Keep keyboard navigation inside the topmost visible dialog or mobile navigation.
+function setupDialogNavigation() {
+    const stack = [];
+    const selectable = 'button, a[href], input, select, textarea, [tabindex]';
+    const sync = dialog => {
+        const index = stack.findIndex(item => item.dialog === dialog);
+        if (dialog.classList.contains('hidden')) {
+            if (index === -1) return;
+            const [closed] = stack.splice(index, 1);
+            if (index === stack.length) {
+                const target = closed.trigger;
+                if (target?.isConnected && target.getClientRects().length) target.focus({preventScroll:true});
+                else stack[stack.length-1]?.dialog.focus();
+            }
+        } else if (index === -1) {
+            stack.push({dialog,trigger:document.activeElement});
+            dialog.scrollTop = 0;
+            dialog.focus({preventScroll:true});
+        }
+        document.body.classList.toggle('dialog-open', stack.length > 0);
+    };
+    document.querySelectorAll('body > [role=dialog]').forEach(dialog => {
+        new MutationObserver(()=>sync(dialog)).observe(dialog,{attributes:true,attributeFilter:['class']});
+        sync(dialog);
+    });
+    document.addEventListener('keydown', e => {
+        const active = stack[stack.length-1]?.dialog;
+        const region = active || (document.body.classList.contains('menu-open') && byId('rail'));
+        if (!region || e.defaultPrevented) return;
+        if (e.key === 'Escape') {
+            if (active) active.querySelector('button[data-click^="close"]')?.click();
+            else toggleMenu(false);
+            return;
+        }
+        if (e.key !== 'Tab') return;
+        const controls = [...region.querySelectorAll(selectable)].filter(el =>
+            el.tabIndex >= 0 && !el.disabled && el.getClientRects().length);
+        const current = controls.indexOf(document.activeElement);
+        if (current === -1 || (e.shiftKey ? current === 0 : current === controls.length-1)) {
+            e.preventDefault();
+            (controls[e.shiftKey ? controls.length-1 : 0] || region).focus();
+        }
+    });
+}
