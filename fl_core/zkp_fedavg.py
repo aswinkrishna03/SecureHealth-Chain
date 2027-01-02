@@ -43,6 +43,7 @@ G: Tuple[int, int] = (GX, GY)
 INF: Optional[Tuple[int, int]] = None
 
 DEFAULT_SCALE = 1_000_000  # 1e-6 fixed-point precision
+CKKS_ZKP_SCALE = 10_000    # 1e-4 precision: TenSEAL CKKS noise*N*scale < 0.05 (<< 0.5 exact rounding!)
 _DOMAIN_TAG = b"SecureHealth-Pedersen-Schnorr-FedAvg-v1"
 
 
@@ -267,6 +268,74 @@ def generate_fedavg_zkp(
         "aggregated_weights": aggregated_weights,
         "proofs": proofs,
     }
+
+
+def generate_zkp_from_aggregate_blinding(
+    round_number: int,
+    hospital_bundles: Sequence[Dict[str, Any]],
+    weighted_sums: Sequence[int],
+    aggregated_blindings: Sequence[int],
+    scale: int = CKKS_ZKP_SCALE,
+) -> Dict[str, Any]:
+    """
+    Custodian-side ZKP prover: generates a real Fiat-Shamir Schnorr ZKP using ONLY
+    public hospital commitments `C_{i,k}`, the decrypted exact integer aggregate `S_k`,
+    and the combined blinding sum `R_k = sum(n_i * r_{i,k}) mod N`.
+    Self-verifies before returning (raises ValueError on ANY mismatch or CKKS rounding drift).
+    """
+    if not hospital_bundles:
+        raise ValueError("hospital_bundles must be non-empty.")
+    num_params = int(hospital_bundles[0]["num_params"])
+    if len(weighted_sums) != num_params or len(aggregated_blindings) != num_params:
+        raise ValueError("weighted_sums and aggregated_blindings must match num_params.")
+
+    total_samples = 0
+    for hb in hospital_bundles:
+        n_i = int(hb["sample_count"])
+        if n_i <= 0 or int(hb["num_params"]) != num_params:
+            raise ValueError("Invalid hospital commitment bundle.")
+        total_samples += n_i
+
+    proofs: List[Dict[str, str]] = []
+    agg_weights: List[float] = []
+    w_sums_int = [int(v) for v in weighted_sums]
+
+    for k in range(num_params):
+        s_k = w_sums_int[k]
+        r_k = int(aggregated_blindings[k]) % N
+
+        c_sum: Optional[Tuple[int, int]] = INF
+        for hb in hospital_bundles:
+            c_i = decode_point(hb["commitments"][k])
+            c_sum = _point_add(c_sum, _scalar_mul(int(hb["sample_count"]), c_i))
+        if c_sum is None:
+            raise ValueError(f"Degenerate commitment sum at parameter {k}.")
+        c_sum_hex = encode_point(c_sum)
+
+        t_nonce = secrets.randbelow(N - 1) + 1
+        a_pt = _scalar_mul(t_nonce, H)
+        assert a_pt is not None
+        a_hex = encode_point(a_pt)
+        chal = _fiat_shamir_challenge(round_number, k, c_sum_hex, s_k, a_hex)
+        z = (t_nonce + chal * r_k) % N
+
+        agg_weights.append(float(s_k) / float(total_samples * scale))
+        proofs.append({"nonce_point": a_hex, "response": f"{z:064x}"})
+
+    proof_bundle = {
+        "scheme": "Pedersen-Schnorr-FiatShamir-secp256k1-v1",
+        "round_number": int(round_number),
+        "scale": int(scale),
+        "total_samples": int(total_samples),
+        "num_params": num_params,
+        "weighted_sums": w_sums_int,
+        "aggregated_weights": agg_weights,
+        "proofs": proofs,
+    }
+    check = verify_fedavg_zkp(proof_bundle, hospital_bundles)
+    if not check.get("valid"):
+        raise ValueError(f"ZKP self-verification failed: {check.get('reason')}")
+    return proof_bundle
 
 
 def verify_fedavg_zkp(

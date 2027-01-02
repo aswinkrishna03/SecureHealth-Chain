@@ -79,6 +79,10 @@ def make_custodian_handler(
 ):
     """Builds a ThreadingHTTPServer handler bound to a specific custodian and bearer token."""
     expected_token = api_token.encode("utf-8")
+    blinding_lock = threading.Lock()
+    # Ephemeral in-memory map: round_number -> { HOSPITAL_ID: (sample_count, [r_k]) }
+    # Wiped immediately after generating the round's ZKP proof (never written to disk!).
+    round_blindings: Dict[int, Dict[str, Tuple[int, List[int]]]] = {}
 
     class CustodianRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -131,7 +135,34 @@ def make_custodian_handler(
             self._send_json(404, {"success": False, "error": "Not found"})
 
         def do_POST(self) -> None:
-            if self.path.split("?", 1)[0] != "/decrypt-aggregate":
+            route = self.path.split("?", 1)[0]
+            if route == "/submit-blinding":
+                if not self._authorized():
+                    self._drain_unread_body()
+                    self._send_json(401, {"success": False, "error": "Unauthorized"})
+                    return
+                try:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    if clen <= 0 or clen > 262_144:
+                        raise ValueError("Invalid body size")
+                    b_body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                    rnd = int(b_body["round_number"])
+                    hid = str(b_body["hospital_id"]).strip().upper()
+                    n_i = int(b_body["sample_count"])
+                    raw_r = b_body["blindings"]
+                    if not hid or n_i <= 0 or not isinstance(raw_r, list) or not raw_r:
+                        raise ValueError("Invalid blinding payload")
+                    bl_ints = [int(v, 16) if isinstance(v, str) else int(v) for v in raw_r]
+                except Exception:
+                    self._send_json(400, {"success": False, "error": "Invalid blinding submission"})
+                    return
+                with blinding_lock:
+                    round_blindings.setdefault(rnd, {})[hid] = (n_i, bl_ints)
+                self._send_json(200, {"success": True, "round_number": rnd, "hospital_id": hid, "stored_count": len(bl_ints)})
+                return
+
+            if route != "/decrypt-aggregate":
+                self._drain_unread_body()
                 self._send_json(404, {"success": False, "error": "Not found"})
                 return
             if not self._authorized():
@@ -209,14 +240,44 @@ def make_custodian_handler(
                 self._send_json(500, {"success": False, "error": "Custodian decryption failed"})
                 return
 
-            self._send_json(
-                200,
-                {
-                    "success": True,
-                    "round_number": round_number,
-                    "weights": [float(v) for v in weights.tolist()],
-                },
-            )
+            zkp_proof = None
+            hospital_bundles = body.get("hospital_bundles")
+            if isinstance(hospital_bundles, list) and hospital_bundles:
+                try:
+                    from zkp_fedavg import CKKS_ZKP_SCALE, N as SECP_N, generate_zkp_from_aggregate_blinding
+                    with blinding_lock:
+                        stored = dict(round_blindings.get(round_number) or {})
+                    needed = [str(hb["hospital_id"]).strip().upper() for hb in hospital_bundles]
+                    if all(h in stored for h in needed):
+                        scale = int(hospital_bundles[0].get("scale") or CKKS_ZKP_SCALE)
+                        total_s = sum(int(hb["sample_count"]) for hb in hospital_bundles)
+                        num_p = int(hospital_bundles[0]["num_params"])
+                        agg_bl = [
+                            sum(int(hb["sample_count"]) * stored[str(hb["hospital_id"]).strip().upper()][1][k] for hb in hospital_bundles) % SECP_N
+                            for k in range(num_p)
+                        ]
+                        w_sums = [int(round(float(weights[k]) * total_s * scale)) for k in range(num_p)]
+                        zkp_proof = generate_zkp_from_aggregate_blinding(
+                            round_number=round_number,
+                            hospital_bundles=hospital_bundles,
+                            weighted_sums=w_sums,
+                            aggregated_blindings=agg_bl,
+                            scale=scale,
+                        )
+                        with blinding_lock:
+                            round_blindings.pop(round_number, None)
+                except Exception as exc:
+                    self._send_json(422, {"success": False, "error": f"ZKP proof generation failed: {exc}"})
+                    return
+
+            resp_payload: Dict[str, Any] = {
+                "success": True,
+                "round_number": round_number,
+                "weights": [float(v) for v in weights.tolist()],
+            }
+            if zkp_proof is not None:
+                resp_payload["zkp_proof"] = zkp_proof
+            self._send_json(200, resp_payload)
 
     return CustodianRequestHandler
 
@@ -289,6 +350,7 @@ class RemoteCKKSCustodianClient:
             raise ValueError("CUSTODIAN_URL must start with http:// or https://.")
         self.api_token = validate_custodian_token(api_token)
         self.timeout_seconds = float(timeout_seconds)
+        self.last_zkp_proof: Optional[Dict[str, Any]] = None
 
         ca_p = (tls_ca_path if tls_ca_path is not None else os.getenv("CUSTODIAN_TLS_CA", "")).strip()
         cert_p = (tls_client_cert_path if tls_client_cert_path is not None else os.getenv("CUSTODIAN_CLIENT_CERT", "")).strip()
@@ -312,6 +374,29 @@ class RemoteCKKSCustodianClient:
         ) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def submit_blinding(
+        self,
+        round_number: int,
+        hospital_id: str,
+        sample_count: int,
+        blindings: List[int],
+    ) -> Dict[str, Any]:
+        import urllib.request
+        payload = {
+            "round_number": int(round_number),
+            "hospital_id": str(hospital_id),
+            "sample_count": int(sample_count),
+            "blindings": [f"{int(v):x}" for v in blindings],
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/submit-blinding",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds, context=self._ssl_ctx) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def decrypt_verified_aggregate(
         self,
         aggregate_ct_bytes: bytes,
@@ -320,6 +405,7 @@ class RemoteCKKSCustodianClient:
         min_quorum: int,
         requester_id: str = "flower-coordinator",
         participant_commitments: Optional[Dict[str, str]] = None,
+        hospital_bundles: Optional[List[Dict[str, Any]]] = None,
     ):
         import urllib.error
         import urllib.request
@@ -335,6 +421,8 @@ class RemoteCKKSCustodianClient:
         }
         if participant_commitments is not None:
             payload["participant_commitments"] = dict(participant_commitments)
+        if hospital_bundles is not None:
+            payload["hospital_bundles"] = list(hospital_bundles)
 
         req = urllib.request.Request(
             f"{self.base_url}/decrypt-aggregate",
@@ -365,6 +453,7 @@ class RemoteCKKSCustodianClient:
         arr = np.asarray(body["weights"], dtype=np.float64)
         if arr.shape[0] != NUM_PARAMS or not np.all(np.isfinite(arr)):
             raise ValueError("Remote CKKS custodian returned invalid parameter vector.")
+        self.last_zkp_proof = body.get("zkp_proof") if isinstance(body.get("zkp_proof"), dict) else None
         return arr
 
 
