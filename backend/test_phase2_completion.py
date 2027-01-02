@@ -156,7 +156,11 @@ class TestKMSWiringAndDRMySQLOption(unittest.TestCase):
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
             conn.commit()
             conn.close()
-            with patch.object(dr_restore_drill.shutil, "which", return_value=None):
+            real_isfile = os.path.isfile
+            def _no_mysqldump(p):
+                return False if "mysqldump" in str(p).lower() else real_isfile(p)
+            with patch.object(dr_restore_drill.shutil, "which", return_value=None), \
+                 patch.object(dr_restore_drill.os.path, "isfile", side_effect=_no_mysqldump):
                 rep = dr_restore_drill.run_dr_drill(data_dir=data_dir, global_model_path=d / "none.json", include_mysql=True)
             self.assertTrue(rep["success"])
             self.assertFalse(rep["mysql_dump"]["included"])

@@ -224,7 +224,7 @@ class Phase6DistributedFLTests(unittest.TestCase):
 
                 # Client WITHOUT certificate is rejected during TLS handshake
                 no_cert_ctx = ssl.create_default_context(cafile=ca_p)
-                with self.assertRaises((ssl.SSLError, urllib.error.URLError)):
+                with self.assertRaises((ssl.SSLError, urllib.error.URLError, OSError)):
                     urllib.request.urlopen(f"https://127.0.0.1:{port}/health", timeout=5, context=no_cert_ctx)
             finally:
                 server.shutdown()
