@@ -1,0 +1,78 @@
+"""
+Phase 11 Real Elliptic-Curve ZKP (Pedersen + Fiat-Shamir Schnorr on secp256k1)
+Proves that ANY tampering by the Central Server — even changing ONE weight by 0.001
+or shifting 1 sample count — causes cryptographic verification to FAIL.
+"""
+
+import copy
+import os
+import sys
+import unittest
+
+import numpy as np
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+FL_CORE = os.path.join(ROOT, "fl_core")
+if FL_CORE not in sys.path:
+    sys.path.insert(0, FL_CORE)
+
+import zkp_fedavg
+
+
+class Phase11ZKPTests(unittest.TestCase):
+    def _make_round(self, round_num=1):
+        w_a = [0.123456, -0.045678, 0.089123, -0.210000, 0.005500, 0.012345, -0.077777,
+               0.034567, 0.011111, -0.022222, 0.044444, -0.055555, 0.066666, 0.042429]
+        w_b = [0.076544, -0.014322, 0.030877, -0.190000, 0.014500, 0.007655, -0.022223,
+               0.015433, 0.008889, -0.017778, 0.035556, -0.024445, 0.033334, 0.057571]
+        b_a, r_a = zkp_fedavg.commit_hospital_update("HOSP-APOLLO-02", w_a, sample_count=120)
+        b_b, r_b = zkp_fedavg.commit_hospital_update("HOSP-ASTER-03", w_b, sample_count=80)
+        proof = zkp_fedavg.generate_fedavg_zkp(round_num, [b_a, b_b], [w_a, w_b], [r_a, r_b])
+        expected = (120.0 * np.asarray(w_a) + 80.0 * np.asarray(w_b)) / 200.0
+        return [b_a, b_b], proof, expected
+
+    def test_valid_zkp_passes_and_matches_exact_weighted_average(self):
+        bundles, proof, expected = self._make_round(round_num=7)
+        res = zkp_fedavg.verify_fedavg_zkp(proof, bundles, candidate_weights=expected)
+        self.assertTrue(res["valid"], res)
+        self.assertTrue(res["proof_digest"].startswith("0x"))
+        self.assertEqual(res["total_samples"], 200)
+        self.assertEqual(res["num_params"], 14)
+
+    def test_central_tampering_even_by_1_scaled_unit_is_rejected(self):
+        bundles, proof, expected = self._make_round(round_num=8)
+
+        # 1. Poison a SINGLE weighted sum by 1 scaled unit (1e-6!)
+        bad_sum = copy.deepcopy(proof)
+        bad_sum["weighted_sums"][3] += 1
+        r1 = zkp_fedavg.verify_fedavg_zkp(bad_sum, bundles)
+        self.assertFalse(r1["valid"])
+
+        # 2. Poison candidate weights by 0.001 while keeping valid proof
+        bad_cand = expected.copy()
+        bad_cand[0] += 0.001
+        r2 = zkp_fedavg.verify_fedavg_zkp(proof, bundles, candidate_weights=bad_cand)
+        self.assertFalse(r2["valid"])
+
+        # 3. Forge Schnorr response z
+        bad_z = copy.deepcopy(proof)
+        z_int = int(bad_z["proofs"][0]["response"], 16)
+        bad_z["proofs"][0]["response"] = f"{(z_int + 1) % zkp_fedavg.N:064x}"
+        r3 = zkp_fedavg.verify_fedavg_zkp(bad_z, bundles)
+        self.assertFalse(r3["valid"])
+
+        # 4. Replay proof against a different round number (Fiat-Shamir binds round!)
+        bad_round = copy.deepcopy(proof)
+        bad_round["round_number"] = 999
+        r4 = zkp_fedavg.verify_fedavg_zkp(bad_round, bundles)
+        self.assertFalse(r4["valid"])
+
+        # 5. Tamper with hospital sample weight n_i
+        bad_bundles = copy.deepcopy(bundles)
+        bad_bundles[0]["sample_count"] = 121
+        r5 = zkp_fedavg.verify_fedavg_zkp(proof, bad_bundles)
+        self.assertFalse(r5["valid"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
