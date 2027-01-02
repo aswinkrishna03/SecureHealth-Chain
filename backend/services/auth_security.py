@@ -262,14 +262,13 @@ class LoginRateLimiter:
         self._failures: Dict[str, List[float]] = {}
         self._locked_until: Dict[str, float] = {}
         self._lock = threading.Lock()
-        if redis_store is None:
-            try:
-                from .runtime_infra import RedisRateLimitStore
-                self._redis_store = RedisRateLimitStore()
-            except Exception:
-                self._redis_store = None
-        else:
-            self._redis_store = redis_store
+        from .runtime_infra import shared_rate_store
+        self._redis_store = shared_rate_store if redis_store is None else redis_store
+
+    @staticmethod
+    def _allow_memory_fallback():
+        from .runtime_infra import require_rate_store
+        require_rate_store()
 
     @property
     def backend_name(self) -> str:
@@ -290,7 +289,8 @@ class LoginRateLimiter:
             try:
                 return self._redis_store.is_locked(keys)
             except Exception:
-                pass
+                self._allow_memory_fallback()
+        self._allow_memory_fallback()
         now = time.time()
         with self._lock:
             max_retry = 0
@@ -308,7 +308,8 @@ class LoginRateLimiter:
             try:
                 return self._redis_store.record_failure(keys, self.max_attempts, self.window_seconds, self.lockout_seconds)
             except Exception:
-                pass
+                self._allow_memory_fallback()
+        self._allow_memory_fallback()
         now = time.time()
         cutoff = now - self.window_seconds
         with self._lock:
@@ -338,7 +339,8 @@ class LoginRateLimiter:
                 self._redis_store.record_success(target_keys)
                 return
             except Exception:
-                pass
+                self._allow_memory_fallback()
+        self._allow_memory_fallback()
         with self._lock:
             for key in target_keys:
                 self._failures.pop(key, None)

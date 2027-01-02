@@ -1,0 +1,132 @@
+# One bound hospital per Compose project on a Linux amd64 host.
+name: shc-${SHC_SITE_STORE_ID:?Set the existing store UUID}
+
+services:
+  mysql:
+    image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+    platform: linux/amd64
+    environment:
+      MYSQL_DATABASE: shc_accounts
+      MYSQL_USER: shc_site
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
+    secrets: [mysql_password, mysql_root_password]
+    volumes: [accounts:/var/lib/mysql]
+    networks: [accounts]
+    command: ["--mysqlx=OFF", "--local-infile=OFF", "--secure-file-priv=NULL"]
+    restart: unless-stopped
+    stop_grace_period: 90s
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    logging: &logs
+      driver: local
+      options: {max-size: "10m", max-file: "4"}
+
+  portal:
+    image: ${SHC_IMAGE_REPO:?Set an approved portal image repository}@sha256:${SHC_IMAGE_SHA256:?Set the portal image digest without a prefix}
+    platform: linux/amd64
+    entrypoint: ["python", "backend/production_entry.py"]
+    command: ["serve"]
+    depends_on:
+      mysql: {condition: service_healthy}
+    environment:
+      SHC_ENV: production
+      SHC_MANIFEST_SHA256: "${SHC_MANIFEST_SHA256:?Set the approved deployment manifest checksum}"
+      SECUREHEALTH_ENV: production
+      SHC_SITE_ID: ${SHC_SITE_ID:?Set the hospital ID}
+      SHC_SITE_STORE_ID: ${SHC_SITE_STORE_ID:?Set the existing store UUID}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set a public HTTPS origin}
+      FORCE_HTTPS: "1"
+      TRUST_PROXY: "1"
+      CLAMAV_HOST: ${CLAMAV_HOST:?Set the managed scanner host}
+      CLAMAV_PORT: "${CLAMAV_PORT:-3310}"
+      REQUIRE_CLAMAV: "1"
+      REQUIRE_REDIS: "1"
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: shc_accounts
+      MYSQL_USER: shc_site
+      SHC_JSON_LOGS: "1"
+      ENABLE_DEMO_SEED: "0"
+      DISABLE_DEMO_SEED: "1"
+      ALLOW_DEV_MNEMONIC: "0"
+      ALLOW_DEV_CMO_AUTOSIGN: "0"
+      SECUREHEALTH_ENABLE_TAMPER_DEMO: "false"
+    secrets: [mysql_password, mfa_encryption_key, kms_master_kek, redis_url, ganache_url]
+    volumes:
+      - clinical:/app/backend/data
+      - qr:/app/backend/static/qrcodes
+      - models:/app/fl_core/models
+      - pending:/app/fl_core/pending_artifacts
+      - type: bind
+        source: ${SHC_REGISTRY_MANIFEST:?Set an approved registry manifest}
+        target: /app/blockchain/build/deployed_contract.json
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [accounts, upstream, services]
+    restart: unless-stopped
+    stop_grace_period: 45s
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"]
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/api/health',timeout=3).close()"]
+      start_period: 60s
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    logging: *logs
+
+  gateway:
+    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    platform: linux/amd64
+    depends_on:
+      portal: {condition: service_healthy}
+    entrypoint: ["nginx"]
+    command: ["-g", "daemon off;"]
+    user: nginx
+    ports: ["${SHC_BIND_IP:-127.0.0.1}:${SHC_HTTPS_PORT:-8443}:8443"]
+    networks: [upstream, edge]
+    secrets: [tls_chain, tls_key]
+    volumes:
+      - type: bind
+        source: ./deploy/nginx/site-production.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"]
+    pids_limit: 64
+    restart: unless-stopped
+    logging: *logs
+
+networks:
+  accounts: {internal: true}
+  upstream: {internal: true}
+  services: {}
+  edge: {}
+
+volumes:
+  accounts: {}
+  clinical: {}
+  qr: {}
+  models: {}
+  pending: {}
+
+secrets:
+  mysql_password: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/mysql_password"}
+  mysql_root_password: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/mysql_root_password"}
+  kms_master_kek: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/kms_master_kek"}
+  mfa_encryption_key: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/mfa_encryption_key"}
+  redis_url: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/redis_url"}
+  ganache_url: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/ganache_url"}
+  tls_chain: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/tls_chain"}
+  tls_key: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/tls_key"}

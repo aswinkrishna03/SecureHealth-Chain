@@ -36,6 +36,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python backend/test_portal_safety.py
 
+      - name: Verify production launch and outage controls
+        run: python backend/test_production.py
+
       - name: Check site boundaries
         run: |
           python -m py_compile backend/site_recovery.py backend/services/clinical_journal.py backend/services/anchor_worker.py scripts/test_clinical_journal.py scripts/test_anchor_ganache.py backend/manage_site.py backend/services/site_enrollment.py scripts/test_site_mysql.py backend/test_site_http.py backend/wsgi.py backend/services/runtime_infra.py backend/services/kms_providers.py fl_core/pki_crl.py fl_core/threshold_custodian.py
@@ -140,3 +143,19 @@ jobs:
           export SHC_SITE_STORE_ID=$(cat /proc/sys/kernel/random/uuid)
           export CLAMAV_HOST=scanner.example.invalid
           docker compose -f docker-compose.site.yml --profile federation config --quiet
+      - name: Verify production topology and bootstrap secret scope
+        run: python3 scripts/check_compose.py
+
+      - name: Build production images and check the locked environment
+        shell: bash
+        run: |
+          set -eu
+          docker build --platform linux/amd64 -t shc-portal:ci .
+          docker build --platform linux/amd64 -t shc-worker:ci -f Dockerfile.hospital .
+          for image in shc-portal:ci shc-worker:ci; do
+            docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+              "$image" python -c 'import os, flwr, tenseal, sklearn, redis, gunicorn; assert os.getuid() != 0; assert not os.path.exists("/app/.env")'
+          done
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            shc-portal:ci python backend/production_entry.py serve 2>launch-error && exit 1
+          grep -Fq "Production launch stopped" launch-error

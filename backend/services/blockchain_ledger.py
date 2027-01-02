@@ -178,7 +178,7 @@ class BlockchainLedger:
         try:
             self.w3 = Web3(create_web3_provider(GANACHE_RPC_URL))
             if not self.w3.is_connected():
-                self.last_rpc_error = f"RPC node unreachable at {GANACHE_RPC_URL}."
+                self.last_rpc_error = "Configured RPC node unreachable."
                 return False
 
             if not os.path.isfile(DEPLOYED_CONTRACT_PATH):
@@ -219,9 +219,10 @@ class BlockchainLedger:
             self.contract = self.w3.eth.contract(address=self.contract_address, abi=self.contract_abi)
             self.last_rpc_error = None
             return True
-        except Exception as e:
-            self.last_rpc_error = str(e)
-            print(f"[BlockchainLedger Note] Ganache not connected ({e}), using resilient local ledger.")
+        except Exception:
+            # Provider exceptions may contain endpoint tokens or private filesystem paths.
+            self.last_rpc_error = "Unable to initialize the configured registry connection."
+            self.contract = None
             return False
 
     def check_live_ganache(self) -> bool:

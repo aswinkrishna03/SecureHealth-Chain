@@ -79,6 +79,8 @@ mission-window/
 deploy/tls/
 private-site-client/
 *.site.env
+*.production.env
+private-deployment/
 *.key
 *.pem
 *.crt

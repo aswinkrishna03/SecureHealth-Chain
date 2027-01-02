@@ -6,6 +6,10 @@
 
 ---
 
+## Production infrastructure
+
+See the [hospital deployment runbook](docs/PRODUCTION_DEPLOYMENT.md) for the isolated Linux stack, secret files, release checks, monitoring and rollback. Live use requires external services, site approval and an independently verified recovery plan.
+
 ## Single-hospital staging
 
 Review the [integration and rollout notes](docs/INTEGRATION_FIXES.md) for staff access, session expiry, clinical scheduling and WSGI deployment.

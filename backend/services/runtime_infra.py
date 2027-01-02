@@ -94,6 +94,19 @@ class RequestMetrics:
             }
 
 
+class RateLimitUnavailable(RuntimeError):
+    """A mandatory shared rate limiter could not process the request."""
+
+
+def redis_required():
+    return os.getenv("REQUIRE_REDIS", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def require_rate_store():
+    if redis_required():
+        raise RateLimitUnavailable("Required rate limiter unavailable.") from None
+
+
 class RedisRateLimitStore:
     """
     Optional shared Redis store for multi-replica rate limiting (requires `redis` package
@@ -107,6 +120,8 @@ class RedisRateLimitStore:
         self._init_error: Optional[str] = None
         if self.redis_url:
             self._connect()
+        else:
+            require_rate_store()
 
     def _connect(self) -> None:
         try:
@@ -117,9 +132,11 @@ class RedisRateLimitStore:
             self._init_error = None
         except Exception as exc:
             self._client = None
-            self._init_error = str(exc)
-            if os.getenv("REQUIRE_REDIS", "0").strip() in ("1", "true", "yes"):
-                raise RuntimeError(f"REQUIRE_REDIS=1 but Redis is unreachable: {exc}") from exc
+            self._init_error = type(exc).__name__
+            require_rate_store()
+
+    def ready(self):
+        return not redis_required() or bool(self._client and self._client.ping())
 
     @property
     def active(self) -> bool:
@@ -191,7 +208,7 @@ class APIRateLimiter:
         ("/api/abdm/validate-bundle", 30, 60),
         ("/api/", 120, 60),
     )
-    EXEMPT_PATHS = {"/api/health", "/api/readiness"}
+    EXEMPT_PATHS = {"/api/health", "/api/readiness", "/api/readiness/site"}
 
     def __init__(self, redis_store: Optional[RedisRateLimitStore] = None):
         self._lock = threading.Lock()
@@ -228,7 +245,8 @@ class APIRateLimiter:
                     return False, retry
                 return True, 0
             except Exception:
-                pass
+                require_rate_store()
+        require_rate_store()
 
         with self._lock:
             if len(self._buckets) > 10_000:
@@ -279,7 +297,6 @@ class SessionIdleTracker:
 
 
 request_metrics = RequestMetrics()
-api_rate_limiter = APIRateLimiter(
-    redis_store=RedisRateLimitStore() if os.getenv("REDIS_URL", "").strip() else None
-)
+shared_rate_store = RedisRateLimitStore()
+api_rate_limiter = APIRateLimiter(redis_store=shared_rate_store)
 session_idle_tracker = SessionIdleTracker()

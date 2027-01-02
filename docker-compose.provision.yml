@@ -1,0 +1,7 @@
+# Temporary overlay for initial account bootstrap, never used by the steady-state stack.
+services:
+  portal:
+    secrets: [bootstrap_admin_email, bootstrap_admin_password]
+secrets:
+  bootstrap_admin_email: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/bootstrap_admin_email"}
+  bootstrap_admin_password: {file: "${SHC_SECRET_DIR:?Set the protected secret directory}/bootstrap_admin_password"}

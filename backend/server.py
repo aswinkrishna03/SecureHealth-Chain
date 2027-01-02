@@ -59,7 +59,7 @@ if os.getenv("SHC_IDENTITY_AUDIT") == "1":
 
 from services.crypto_service import calculate_ehr_hash
 from services.qr_service import generate_ehr_qr_code, render_ehr_qr
-from services import clinical_journal, anchor_worker
+from services import clinical_journal, anchor_worker, site_health
 from services.clinical_workflows import (
     ClinicalWorkflowError,
     ClinicalWorkflowsService,
@@ -88,7 +88,8 @@ from services.abdm_service import (
     validate_abdm_bundle,
 )
 from services.anchor_outbox import AnchorOutboxWorker
-from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics
+from services.runtime_infra import (api_rate_limiter, emit_json_log, request_metrics,
+                                    RateLimitUnavailable, shared_rate_store)
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -708,6 +709,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 SITE.preflight()
                 SITE.check_request(urllib.parse.parse_qs(parsed.query, keep_blank_values=True), query=True)
             handler()
+        except RateLimitUnavailable:
+            self.send_json(503, {"success": False, "message": "Request controls unavailable. Retry later."},
+                           extra_headers=[("Retry-After", "10")])
         except clinical_journal.WriteConflict as exc:
             self.send_json(409, {"success": False, "message": str(exc)})
         except clinical_journal.InvalidWrite as exc:
@@ -726,6 +730,13 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
     def handle_get(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/readiness/site":
+            result = site_health.site_readiness(
+                SITE, hospital_db_manager, db_service, identity_registry, blockchain_ledger,
+                clamd_ready, shared_rate_store.ready, _delivery_thread)
+            self.send_json(200 if result["ready"] else 503, result)
+            return
 
         if (PERSISTENT and path.startswith("/api/")
                 and path not in {"/api/health", "/api/readiness"} and not db_service.probe_database()):
@@ -1013,6 +1024,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, {
                 "success": True,
                 "metrics": request_metrics.snapshot(),
+                "delivery": site_health.delivery_stats(SITE) if STRICT_SITE else None,
                 "rate_limit_backend": login_rate_limiter.backend_name,
             })
             return
@@ -1043,7 +1055,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             scanner_ok = clamd_ready() if scanner_required else None
             site_ok = not STRICT_SITE or any(h["hospital_id"] == SITE.hospital
                                             for h in identity_registry.discover_active_verified_hospitals())
-            ready = bool(db_ok and site_ok and registry_ok and not issue and tls_valid and scanner_ok is not False)
+            limits_ok = site_health.probe(shared_rate_store.ready)
+            ready = bool(db_ok and site_ok and registry_ok and not issue and tls_valid and limits_ok
+                         and scanner_ok is not False)
             import importlib.util as _ilu
             sqlcipher_ok = _ilu.find_spec("sqlcipher3") is not None
             self.send_json(200 if ready else 503, {
@@ -1062,6 +1076,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "clamav_ready": scanner_ok,
                 "rate_limit_backend": login_rate_limiter.backend_name,
                 "redis_configured": bool(os.getenv("REDIS_URL", "").strip()),
+                "rate_limit_ready": limits_ok,
                 "kms_provider": (os.getenv("SHC_KMS_PROVIDER") or "env").strip().lower(),
                 "sqlcipher_available": sqlcipher_ok,
                 "json_logs_enabled": os.getenv("SHC_JSON_LOGS", "0").strip().lower() in ("1", "true", "yes"),
@@ -4751,6 +4766,16 @@ class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPSe
     daemon_threads = True
 
 
+_delivery_thread = None
+
+
+def prepare_site_storage():
+    # Initialize existing bound databases at startup, never during an operational probe.
+    if STRICT_SITE:
+        SITE.preflight()
+        clinical_workflows.ensure_tables(SITE.hospital)
+
+
 def delivery_enabled():
     return os.getenv("DISABLE_OUTBOX_WORKER", "0").strip().lower() not in ("1", "true", "yes", "on")
 
@@ -4770,12 +4795,15 @@ def start_anchor_worker():
             return False
         return doctor_access_allowed(identity_registry, job["hospital_id"], job["doctor_ref"])
 
-    return anchor_worker.start(hospital_db_manager, blockchain_ledger, delivery_sites, delivery_allowed)
+    global _delivery_thread
+    stop, _delivery_thread = anchor_worker.start(hospital_db_manager, blockchain_ledger, delivery_sites, delivery_allowed)
+    return stop, _delivery_thread
 
 
 def run_server():
     if DEPLOYMENT_MODE in {"staging", "production"} and not db_service.probe_database():
         raise RuntimeError("Persistent database unavailable. Refusing to start.")
+    prepare_site_storage()
     recovered_jobs = fl_job_manager.recover_interrupted_jobs()
     if recovered_jobs:
         print(f" [*] Recovered {len(recovered_jobs)} interrupted FL job(s): {recovered_jobs}")

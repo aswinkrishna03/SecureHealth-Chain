@@ -139,6 +139,7 @@ def _start_runtime(server):
         stack.enter_context(server.SITE.runtime_lock())
         if server.DEPLOYMENT_MODE in {"staging", "production"} and not server.db_service.probe_database():
             raise RuntimeError("Persistent database unavailable. Refusing to start.")
+        server.prepare_site_storage()
         if server.delivery_enabled():
             server.anchor_outbox_worker.start()
             stack.callback(server.anchor_outbox_worker.stop)
