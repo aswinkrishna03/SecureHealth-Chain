@@ -67,6 +67,15 @@ class Phase10SecurityHardeningTests(unittest.TestCase):
             bad = ship_audit_checkpoint.verify_worm_ndjson(log)
             self.assertFalse(bad["valid"])
 
+    def test_gate2_model_adoption_requires_cmo_and_no_auto_adopt(self):
+        with open(os.path.join(ROOT, "backend", "server.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('if not doctor.get("is_head_doctor"):', src)
+        self.assertIn('if body.get("confirmed") is not True:', src)
+        self.assertIn('GLOBAL_MODEL_ADOPTED_BY_CMO', src)
+        self.assertIn('"adoption_mode": "pending_cmo_approval"', src)
+        self.assertNotIn('Persist redistributed global model in every participating hospital', src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

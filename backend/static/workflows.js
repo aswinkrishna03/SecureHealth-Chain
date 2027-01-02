@@ -89,11 +89,16 @@
         }
 
         async function applyGlobalModelUpdate() {
+            const note = window.prompt('CMO Benchmark Approval — enter a short review note (min 8 chars):', 'Reviewed local metrics and SHA-256 hash');
+            if (!note || note.trim().length < 8) {
+                alert('Approval cancelled: enter a review note of at least 8 characters.');
+                return;
+            }
             try {
                 const res = await apiFetch(`${API_BASE}/api/doctor/apply-global-model`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({})
+                    body: JSON.stringify({ confirmed: true, approval_note: note.trim() })
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Could not apply global model');
@@ -1904,8 +1909,17 @@
         }
 
         async function syncLatestGlobalModel() {
+            const note = window.prompt('CMO Benchmark Approval — enter a short review note (min 8 chars):', 'Reviewed local metrics and SHA-256 hash');
+            if (!note || note.trim().length < 8) {
+                alert('Approval cancelled: enter a review note of at least 8 characters.');
+                return;
+            }
             try {
-                const res = await apiFetch(`${API_BASE}/api/doctor/apply-global-model`, {method: 'POST', body: '{}'});
+                const res = await apiFetch(`${API_BASE}/api/doctor/apply-global-model`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ confirmed: true, approval_note: note.trim() })
+                });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'Sync failed');
                 await fetchDoctorEdgeFLInfo();

@@ -1848,10 +1848,29 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
 
         # 1. AUTHENTICATION & ACCOUNT SECURITY (MODULE 1)
         # ==========================================
-        # API: Doctor Apply Global Model (verifies SHA-256 & persists into hospital's own SQLite DB!)
+        # API: Doctor Apply Global Model (Gate 2: strictly CMO / Head Doctor explicit sign-off + SHA-256!)
         if path == "/api/doctor/apply-global-model":
             doctor = self.require_role("doctor")
             if not doctor:
+                return
+            if not doctor.get("is_head_doctor"):
+                self.send_json(403, {
+                    "success": False,
+                    "message": "Only the hospital's Head Doctor (CMO) can approve and promote a global model as the active benchmark.",
+                })
+                return
+            if body.get("confirmed") is not True:
+                self.send_json(400, {
+                    "success": False,
+                    "message": "Explicit human confirmation (confirmed: true) is required before adopting a global model.",
+                })
+                return
+            approval_note = str(body.get("approval_note") or "").strip()
+            if len(approval_note) < 8:
+                self.send_json(400, {
+                    "success": False,
+                    "message": "Provide a short CMO review note (at least 8 characters) explaining benchmark approval.",
+                })
                 return
             gm_meta = _load_real_global_model_meta()
             if not gm_meta or not gm_meta.get("coefficients"):
@@ -1869,7 +1888,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             expected = str(gm_meta.get("global_model_hash") or "")
             hash_ok = bool(expected and recomputed.lower() == expected.lower())
             if not hash_ok:
-                self.send_json(409, {"success": False, "message": "Global model hash mismatch â€” refused to adopt tampered weights."})
+                self.send_json(409, {"success": False, "message": "Global model hash mismatch — refused to adopt tampered weights."})
                 return
             latest_round = int(gm_meta.get("round") or 1)
             hospital_db_manager.save_adopted_global_model(
@@ -1879,6 +1898,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 blockchain_block=gm_meta.get("blockchain_block"),
                 verified_hash_match=True,
             )
+            try:
+                db_service.save_audit_log(
+                    record_uuid=f"MODEL-ADOPT-{hid}-R{latest_round}",
+                    action="GLOBAL_MODEL_ADOPTED_BY_CMO",
+                    actor=str(doctor.get("email") or doctor.get("id")),
+                    role="cmo",
+                    status="APPROVED",
+                    details=f"hospital={hid} round={latest_round} hash={recomputed[:18]} note={approval_note[:160]}",
+                )
+            except Exception:
+                pass
             new_model = {
                 "active_round": latest_round,
                 "model_name": gm_meta.get("model"),
@@ -1888,13 +1918,15 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "blockchain_block": gm_meta.get("blockchain_block"),
                 "verified_hash_match": True,
                 "is_global": True,
+                "approved_by": doctor.get("email"),
+                "approval_note": approval_note[:300],
                 "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
             DOCTOR_ACTIVE_MODELS[doctor["email"]] = new_model
             self.send_json(200, {
                 "success": True,
                 "active_model": new_model,
-                "message": f"Verified SHA-256 hash and saved Global Model Round #{latest_round} into {os.path.basename(hospital_db_manager.db_path(hid))}."
+                "message": f"CMO approved and saved Global Model Round #{latest_round} into {os.path.basename(hospital_db_manager.db_path(hid))}."
             })
             return
 
@@ -4244,16 +4276,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 json.dump(global_payload, gf, indent=2)
             archive_global_model(global_payload)
 
-            # Persist redistributed global model in every participating hospital's isolated DB
-            for _, _, w in eligible:
-                hospital_db_manager.save_adopted_global_model(
-                    w["hospital_id"], next_round, global_hash,
-                    {"coefficients": global_payload["coefficients"], "intercept": global_payload["intercept"]},
-                    blockchain_tx_hash=receipt.get("tx_hash"),
-                    blockchain_block=receipt.get("block_number"),
-                    verified_hash_match=True,
-                )
-
+            # Gate 2: NEVER auto-adopt a new global model into hospital DBs!
+            # Each hospital's Head Doctor (CMO) must independently review & approve via /api/doctor/apply-global-model.
             FL_STATE["total_rounds"] = next_round
             FL_STATE["current_accuracy"] = weighted_acc
             FL_STATE["last_global_hash"] = global_hash
@@ -4264,7 +4288,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "tx_hash": receipt.get("tx_hash"), "blockchain_block": receipt.get("block_number"),
                 "on_chain": bool(receipt.get("on_chain", False)),
                 "participating_hospitals": [w["hospital_id"] for _, _, w in eligible],
-                "distributed": True, "updated_at": global_payload["updated_at"],
+                "distributed": False, "adoption_mode": "pending_cmo_approval",
+                "updated_at": global_payload["updated_at"],
             }
             db_service.save_fl_round(
                 round_number=next_round, global_model_hash=global_hash,
