@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     name VARCHAR(100) NOT NULL,
     email VARCHAR(120) NOT NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
-    role ENUM('admin', 'doctor', 'patient') NOT NULL,
+    role ENUM('admin', 'doctor', 'patient', 'pharmacist', 'lab_tech') NOT NULL,
     hospital_id VARCHAR(64) DEFAULT 'HOSP-METRO-01',
     hospital_name VARCHAR(150) DEFAULT 'Metro Health General Hospital',
     specialty VARCHAR(100) DEFAULT 'General Medicine',
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS user_sessions (
     user_agent VARCHAR(255) DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     expires_at DOUBLE NOT NULL,
+    last_activity_at DOUBLE DEFAULT NULL,
     INDEX idx_session_user (user_id),
     INDEX idx_session_exp (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

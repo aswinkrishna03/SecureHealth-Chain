@@ -48,6 +48,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test_sync_ui.js
 
+      - name: Exercise clinic permissions and interrupted refreshes
+        run: node scripts/test_clinic_ui.js
+
       - name: Exercise site enrollment and review forms
         run: node scripts/test_site_ui.js
 

@@ -18,7 +18,7 @@ def check_deployment(env):
         return mode
     unsafe = [key for key in ("ALLOW_DEV_MNEMONIC", "ENABLE_DEMO_SEED",
               "ALLOW_DEV_CMO_AUTOSIGN", "SECUREHEALTH_ENABLE_TAMPER_DEMO",
-              "ALLOW_LEGACY_CONTRACT_PATHS") if env.get(key, "").strip().lower() in {"1","true","yes","on"}]
+              "ALLOW_LEGACY_CONTRACT_PATHS", "DISABLE_API_RATE_LIMIT") if env.get(key, "").strip().lower() in {"1","true","yes","on"}]
     for key in ("KMS_MASTER_KEK", "MFA_ENCRYPTION_KEY"):
         if len(env.get(key, "").strip()) < 32:
             unsafe.append(key)

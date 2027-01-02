@@ -8,6 +8,8 @@
 
 ## Single-hospital staging
 
+Review the [integration and rollout notes](docs/INTEGRATION_FIXES.md) for staff access, session expiry, clinical scheduling and WSGI deployment.
+
 See [Phase 1 hospital isolation and enrollment](docs/SITE_DEPLOYMENT.md) for the opt-in, new-volume workflow, test commands and release limits. Existing installations stay in their current mode. Do not point site provisioning at an existing hospital or a shared schema.
 
 See [Phase 2 clinical writes and recovery](docs/PHASE2_RECOVERY.md) for retry-safe submissions, the administrator queue and encrypted backup drills. Restored sites remain quarantined pending independent review.

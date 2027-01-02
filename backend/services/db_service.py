@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from contextlib import closing
 from typing import Dict, Any, List, Optional
 
 # Load .env file if present
@@ -40,6 +41,7 @@ def load_env_file():
 load_env_file()
 
 from .site_scope import Site, StoreUnavailable, ScopeDenied
+from .runtime_infra import session_idle_tracker
 from . import site_enrollment
 
 # Password hashing utilities
@@ -588,10 +590,15 @@ class DatabaseService:
                     user_agent VARCHAR(255) DEFAULT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     expires_at DOUBLE NOT NULL,
+                    last_activity_at DOUBLE DEFAULT NULL,
                     INDEX idx_session_user (user_id),
                     INDEX idx_session_exp (expires_at)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+
+            self._ensure_column_exists(cursor, "user_sessions", "last_activity_at", "DOUBLE DEFAULT NULL")
+            cursor.execute("SELECT last_activity_at FROM user_sessions LIMIT 0")
+            cursor.fetchall()
 
             # Table 2C: Single-use password_reset_tokens (SHA-256 digests only)
             cursor.execute("""
@@ -1447,6 +1454,7 @@ class DatabaseService:
             "expires_at": float(expires_at)
         }
         if self._local_sessions():
+            session_obj["last_activity_at"] = datetime.datetime.now(datetime.timezone.utc).timestamp()
             self.sessions_cache[token_hash] = session_obj
         if self.is_connected:
             try:
@@ -1455,9 +1463,8 @@ class DatabaseService:
                 now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
                 cursor.execute("DELETE FROM user_sessions WHERE expires_at < %s;", (now_ts,))
                 cursor.execute("""
-                    INSERT INTO user_sessions (token_hash, user_id, ip_address, user_agent, expires_at)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at), ip_address = VALUES(ip_address), user_agent = VALUES(user_agent);
+                    INSERT INTO user_sessions (token_hash, user_id, ip_address, user_agent, expires_at, last_activity_at)
+                    VALUES (%s, %s, %s, %s, %s, UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)));
                 """, (token_hash, user["id"], safe_ip, safe_ua, float(expires_at)))
                 cursor.close()
                 conn.close()
@@ -1469,23 +1476,37 @@ class DatabaseService:
         now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
         cached = self.sessions_cache.get(token_hash) if self._local_sessions() else None
         if cached:
-            if cached["expires_at"] < now_ts:
+            if (cached["expires_at"] <= now_ts or
+                    now_ts - cached.get("last_activity_at", 0) > session_idle_tracker.idle_timeout_seconds):
                 self.delete_session(token_hash)
                 return None
+            cached["last_activity_at"] = now_ts
             return cached
         if self.is_connected:
             try:
-                conn = self._get_raw_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT * FROM user_sessions WHERE token_hash = %s LIMIT 1;", (token_hash,))
-                row = cursor.fetchone()
-                cursor.close()
-                conn.close()
-                if not row:
-                    return None
-                if float(row["expires_at"]) < now_ts:
-                    self.delete_session(token_hash)
-                    return None
+                # Serialize checks across processes. Older rows age from their original issue time.
+                with closing(self._get_raw_connection()) as conn, closing(conn.cursor()) as cursor:
+                    cursor.execute("START TRANSACTION")
+                    try:
+                        cursor.execute("""SELECT *, UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) AS db_now,
+                            COALESCE(last_activity_at, UNIX_TIMESTAMP(created_at)) AS last_seen
+                            FROM user_sessions WHERE token_hash=%s FOR UPDATE""", (token_hash,))
+                        row = cursor.fetchone()
+                        if not row:
+                            conn.rollback()
+                            return None
+                        now_ts = float(row["db_now"])
+                        if (float(row["expires_at"]) <= now_ts or row["last_seen"] is None or
+                                now_ts - float(row["last_seen"]) > session_idle_tracker.idle_timeout_seconds):
+                            cursor.execute("DELETE FROM user_sessions WHERE token_hash=%s", (token_hash,))
+                            conn.commit()
+                            return None
+                        cursor.execute("""UPDATE user_sessions SET last_activity_at=GREATEST(
+                            COALESCE(last_activity_at,0),%s) WHERE token_hash=%s""", (now_ts, token_hash))
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
                 user_row = self.get_user_by_id(int(row["user_id"]))
                 if not user_row:
                     return None
@@ -1556,7 +1577,7 @@ class DatabaseService:
             try:
                 conn = self._get_raw_connection()
                 cursor = conn.cursor()
-                cursor.execute("SELECT token_hash, ip_address, user_agent, created_at, expires_at FROM user_sessions WHERE user_id = %s AND expires_at >= %s ORDER BY created_at DESC LIMIT 20;", (user_id, now_ts))
+                cursor.execute("SELECT token_hash, ip_address, user_agent, created_at, expires_at FROM user_sessions WHERE user_id = %s AND expires_at > UNIX_TIMESTAMP() AND COALESCE(last_activity_at, UNIX_TIMESTAMP(created_at)) >= UNIX_TIMESTAMP() - %s ORDER BY created_at DESC LIMIT 20;", (user_id, session_idle_tracker.idle_timeout_seconds))
                 rows = cursor.fetchall()
                 cursor.close()
                 conn.close()
@@ -1572,7 +1593,8 @@ class DatabaseService:
             except Exception as e:
                 self.last_error = str(e)
         for th, s in self.sessions_cache.items():
-            if int(s.get("user_id", -1)) == int(user_id) and s.get("expires_at", 0) >= now_ts:
+            if (int(s.get("user_id", -1)) == int(user_id) and s.get("expires_at", 0) > now_ts
+                    and now_ts - s.get("last_activity_at", 0) <= session_idle_tracker.idle_timeout_seconds):
                 items.append({
                     "session_id": th[:10],
                     "ip_address": s.get("ip_address") or "unknown",
@@ -1581,6 +1603,44 @@ class DatabaseService:
                     "is_current": (th == current_token_hash)
                 })
         return items
+
+    def replace_password_and_revoke(self, user_id, previous_hash, replacement_hash):
+        """Commit the new password and invalidate outstanding credentials together."""
+        if self._local_sessions():
+            user = self.users_by_id.get(user_id)
+            if not user or user.get("password_hash") != previous_hash:
+                return None
+            self.update_user_password(user_id, replacement_hash)
+            for cache in (self.reset_tokens_cache, self.mfa_challenges_cache):
+                for token, item in list(cache.items()):
+                    if item["user_id"] == user_id:
+                        cache.pop(token, None)
+            return self.delete_other_sessions(user_id)
+        if not self.is_connected:
+            return None
+        try:
+            with closing(self._get_raw_connection()) as conn, closing(conn.cursor()) as cur:
+                cur.execute("START TRANSACTION")
+                try:
+                    cur.execute("""UPDATE users SET password_hash=%s, password_changed_at=CURRENT_TIMESTAMP,
+                                   failed_login_attempts=0, locked_until=NULL
+                                   WHERE id=%s AND BINARY password_hash=%s""",
+                                (replacement_hash, user_id, previous_hash))
+                    if cur.rowcount != 1:
+                        conn.rollback()
+                        return None
+                    cur.execute("DELETE FROM user_sessions WHERE user_id=%s", (user_id,))
+                    count = cur.rowcount
+                    cur.execute("DELETE FROM password_reset_tokens WHERE user_id=%s", (user_id,))
+                    cur.execute("DELETE FROM mfa_challenges WHERE user_id=%s", (user_id,))
+                    conn.commit()
+                    return count
+                except Exception:
+                    conn.rollback()
+                    raise
+        except Exception as exc:
+            self.last_error = type(exc).__name__
+            return None
 
     def update_user_password(self, user_id: int, new_password_hash: str) -> bool:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()

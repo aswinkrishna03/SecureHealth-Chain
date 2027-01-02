@@ -3,18 +3,23 @@ SecureHealth Chain - Pluggable Drug Safety & Interaction Adapter
 
 Allows connecting an authorized external drug-interaction REST endpoint
 (`DRUG_INTERACTION_API_URL` + optional `DRUG_INTERACTION_API_KEY`).
-When unconfigured or unreachable, transparently falls back to the local
-reference helper in `clinical_workflows.py` and always labels the exact
-source (`"external_api"` vs `"local_helper"`) so clinicians never mistake
-a local helper for a licensed RxNorm/SNOMED/commercial CDS database.
+Reports whether the external service responded, the local reference helper
+was used, or a configured provider failed. The prescribing workflow blocks
+configured provider failures in protected deployments.
 """
 
 import json
 import os
 import urllib.request
+from urllib.parse import urlsplit
 from typing import Any, Dict, List
 
 from services.clinical_workflows import check_active_interactions, check_allergy_match
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def evaluate_medication_safety(
@@ -34,6 +39,9 @@ def evaluate_medication_safety(
 
     if api_url:
         try:
+            endpoint = urlsplit(api_url)
+            if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
+                raise ValueError("The configured provider requires HTTPS without embedded credentials.")
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -47,14 +55,19 @@ def evaluate_medication_safety(
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            if isinstance(body.get("warnings"), list):
-                for w in body["warnings"]:
-                    s = str(w).strip()
-                    if s and s not in warnings:
-                        warnings.append(s)
-                source = "external_api"
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout_seconds) as resp:
+                raw = resp.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("Unexpected provider response size.")
+            body = json.loads(raw.decode("utf-8"))
+            if not isinstance(body, dict) or not isinstance(body.get("warnings"), list):
+                raise ValueError("Invalid provider response.")
+            for item in body["warnings"]:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError("Invalid warning format.")
+                if item.strip() not in warnings:
+                    warnings.append(item.strip())
+            source = "external_api"
         except Exception:
             local_w = check_active_interactions(medication_name, active_med_names)
             if local_w:
@@ -67,6 +80,6 @@ def evaluate_medication_safety(
 
     return {
         "source": source,
-        "licensed_cds_verified": source == "external_api",
+        "licensed_cds_verified": False,  # An HTTP response cannot establish provider licensing.
         "warnings": warnings,
     }

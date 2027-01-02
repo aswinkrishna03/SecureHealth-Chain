@@ -128,6 +128,11 @@ def has_link(db, user, doctor_id=None):
     with transaction(db) as cur:
         if user["role"] == "doctor":
             cur.execute("SELECT 1 FROM site_doctors WHERE user_id=%s AND doctor_id=%s", (user["id"], doctor_id))
+        elif user["role"] in ("lab_tech", "pharmacist"):
+            # A current operator-provisioned account is the site's staff assignment.
+            cur.execute("""SELECT 1 FROM users WHERE id=%s AND role=%s AND hospital_id=%s
+                           AND is_verified=TRUE AND email=%s""",
+                        (user["id"], user["role"], db.site.hospital, user["email"]))
         elif user["role"] == "patient":
             cur.execute("SELECT 1 FROM site_invitations WHERE patient_id=%s AND email_digest=%s",
                         (user["id"], digest(db.site.store + "/email/" + user["email"].lower())))

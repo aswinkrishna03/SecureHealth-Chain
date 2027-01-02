@@ -39,7 +39,7 @@ class DeploymentTests(unittest.TestCase):
                     check_deployment({**settings, field: ""})
 
     def test_no_demo_or_reused_keys(self):
-        for override in [{"ENABLE_DEMO_SEED":"1"}, {"ALLOW_DEV_MNEMONIC":"1"},
+        for override in [{"ENABLE_DEMO_SEED":"1"}, {"DISABLE_API_RATE_LIMIT":"1"}, {"ALLOW_DEV_MNEMONIC":"1"},
                          {"MFA_ENCRYPTION_KEY": self.settings["KMS_MASTER_KEK"]},
                          {"PUBLIC_BASE_URL":"http://hospital.example"}]:
             with self.assertRaises(RuntimeError):

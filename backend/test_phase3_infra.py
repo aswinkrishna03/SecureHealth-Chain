@@ -231,6 +231,28 @@ class WSGIAdapterTests(unittest.TestCase):
 
         importlib.reload(wsgi_mod)
 
+        from unittest.mock import MagicMock
+        server = MagicMock()
+        server.DEPLOYMENT_MODE = "production"
+        server.db_service.probe_database.return_value = False
+        with self.assertRaises(RuntimeError):
+            wsgi_mod._start_runtime(server)
+        server.SITE.runtime_lock.return_value.__exit__.assert_called_once()
+        server.db_service.probe_database.return_value = True
+        server.delivery_enabled.return_value = False
+        with wsgi_mod._start_runtime(server):
+            server.start_anchor_worker.assert_not_called()
+            server.anchor_outbox_worker.start.assert_not_called()
+        server.delivery_enabled.return_value = True
+        stop, thread = MagicMock(), MagicMock()
+        server.start_anchor_worker.return_value = (stop, thread)
+        with wsgi_mod._start_runtime(server):
+            server.anchor_outbox_worker.start.assert_called_once()
+            stop.set.assert_not_called()
+        stop.set.assert_called_once()
+        thread.join.assert_called_once()
+        server.anchor_outbox_worker.stop.assert_called_once()
+
         def call_wsgi(path: str, extra_env=None):
             captured = {}
 
@@ -256,6 +278,15 @@ class WSGIAdapterTests(unittest.TestCase):
         self.assertTrue(st.startswith("200"))
         self.assertEqual(hdrs.get("x-request-id"), "trace-abc12345")
         self.assertEqual(data["status"], "ok")
+
+        class UnreadableBody:
+            def read(self, size):
+                raise AssertionError("Oversized bodies must be rejected before buffering")
+        for value, expected in (("8388609", "413"), ("-1", "400"), ("oops", "400")):
+            status, _, _ = call_wsgi("/api/health", {"CONTENT_LENGTH": value, "wsgi.input": UnreadableBody()})
+            self.assertTrue(status.startswith(expected))
+        self.assertTrue(call_wsgi("/api/health", {"CONTENT_LENGTH": "8"})[0].startswith("400"))
+        self.assertTrue(call_wsgi("/api/health", {"HTTP_TRANSFER_ENCODING":"chunked"})[0].startswith("400"))
 
         # Malformed request ID must be replaced, never echoed
         st, hdrs, _ = call_wsgi("/api/health", {"HTTP_X_REQUEST_ID": "bad id!@"})
@@ -285,6 +316,10 @@ class InfraConfigTests(unittest.TestCase):
     def test_dockerfile_compose_and_nginx_hardening(self):
         with open(os.path.join(ROOT, "Dockerfile"), "r", encoding="utf-8") as f:
             dockerfile = f.read()
+        with open(os.path.join(ROOT, ".dockerignore"), encoding="utf8") as ctx:
+            allowed = set(ctx.read().splitlines())
+        for required in ("backend/requirements-prod.txt", "backend/wsgi.py"):
+            self.assertIn("!" + required, allowed)
         self.assertIn("requirements-prod.txt", dockerfile)
         self.assertIn("gunicorn", dockerfile)
         self.assertIn("backend.wsgi:application", dockerfile)

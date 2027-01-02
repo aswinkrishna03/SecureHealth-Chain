@@ -129,7 +129,7 @@ def drill(tmp, folder, env, key):
         assert conn.execute("SELECT status FROM doctor_identities").fetchone()[0] == "SUSPENDED"
     with pymysql.connect(host="127.0.0.1", port=int(env["MYSQL_PORT"]), user=key,
                          password=env["MYSQL_PASSWORD"], database=target_db) as db, db.cursor() as cur:
-        for table, expected in (("users", 5), ("user_sessions", 0), ("password_reset_tokens", 0),
+        for table, expected in (("users", 7), ("user_sessions", 0), ("password_reset_tokens", 0),
                                 ("mfa_challenges", 0), ("site_doctors", 1), ("site_invitations", 1)):
             cur.execute("SELECT COUNT(*) FROM " + table)
             assert cur.fetchone()[0] == expected, table
@@ -162,7 +162,7 @@ def run(mysql):
                            SHC_TEST_ROOT=str(tmp), PYTHONUTF8="1")
                 for command in (["backend/services/site_scope.py", "--provision"], ["backend/services/site_scope.py"],
                                 ["backend/test_site_http.py"]):
-                    subprocess.run([sys.executable, "-u"] + command, cwd=folder, env=env, check=True, timeout=150)
+                    subprocess.run([sys.executable, "-u"] + command, cwd=folder, env=env, check=True, timeout=240)
                 drill(tmp, folder, env, key)
                 worker_check = """
 import sys

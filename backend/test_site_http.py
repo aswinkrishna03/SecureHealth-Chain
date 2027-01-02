@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def exercise(server, port):
     review = dict(credential_expires_at=expiry, evidence_doc_ref="fixture-review",
                   review_reason="Independent test review", verification_source="manual_document_review")
 
-    def request(path, token="", body=None, expected=200, key=None):
+    def request(path, token="", body=None, expected=200, key=None, *, retried=False):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json"}
         if key:
@@ -35,6 +36,13 @@ def exercise(server, port):
                          None if body is None else json.dumps(body), headers=headers)
             response = conn.getresponse()
             result = json.loads(response.read())
+            if response.status == 429 and expected != 429 and path.startswith("auth/") and not retried:
+                # Seven independent fixtures share one IP. Respect the production rate window.
+                delay = int(response.getheader("Retry-After"))
+                assert 1 <= delay <= 60
+                conn.close()
+                time.sleep(delay + 1)
+                return request(path, token, body, expected, key, retried=True)
             assert response.status == expected, (path, response.status, expected)
             return result
         finally:
@@ -43,7 +51,7 @@ def exercise(server, port):
     def login(email):
         return request("auth/login", body=dict(email=email, password=password))["token"]
 
-    from manage_site import add_reviewer
+    from manage_site import add_reviewer, add_operator_account
     add_reviewer("Fixture Reviewer", "review@example.test", password)
     add_reviewer("Fixture Approver", "approve@example.test", password)
     admin = login("operator@example.test")
@@ -108,12 +116,15 @@ def exercise(server, port):
     doc = login(doctor["email"])
     did = server.get_doctor_chain_id(db.get_user_by_email(doctor["email"]))
     request("ehr/list", doc, expected=403)
+    assert not request("clinical/summary", patient)["doctors"]
     check = dict(review, doctor_id=did, verify_affiliation=True)
     request("identity/doctors/verify", admin, check, 403)
     request("identity/doctors/verify", reviewer, dict(check, evidence_doc_ref=""), 400)
     request("identity/doctors/verify", reviewer, dict(check, verification_source="authoritative_registry_api"), 503)
     request("identity/doctors/verify", reviewer, check)
     assert request("auth/me", doc)["user"]["is_verified"]
+    doctor_uid = db.get_user_by_email(doctor["email"])["id"]
+    assert request("clinical/summary", patient)["doctors"][0]["id"] == doctor_uid
     assert not request("auth/me", doc)["user"]["is_head_doctor"]
     request("identity/doctors/cmo/authorize", approver, dict(doctor_id=did, hospital_id=hid,
                                                             signer_address="0x" + "0" * 40), 400)
@@ -130,11 +141,47 @@ def exercise(server, port):
 
     request(profile, doc, expected=403)
     assert not request("ehr/patients", doc)["patients"]
+    assert not request("clinical/summary", doc)["patients"]
+    add_operator_account("Pharmacy Fixture", "pharmacy@example.test", password, "pharmacist")
+    add_operator_account("Lab Fixture", "lab@example.test", password, "lab_tech")
+    pharmacy, lab = login("pharmacy@example.test"), login("lab@example.test")
+    request("labs", pharmacy, expected=403)
+    request("prescriptions", lab, expected=403)
+    request("prescriptions/create", pharmacy, {}, 403)
+    request("labs/create", lab, {}, 403)
+    request("ehr/list", lab, expected=403)
+    assert request("auth/sessions", pharmacy)["sessions"]
+    assert not request("clinical/summary", pharmacy)["doctors"]
+    assert set(request("clinical/summary", lab)["summary"]) == {"labs_pending","labs_critical","labs_total"}
     request("patient/consent/history?patient_id=" + str(pid), doc, expected=403)
     consent(True)
     assert request("ehr/patients", doc)["patients"][0]["id"] == pid
     request(profile, doc)
+    assert request("clinical/summary", doc)["patients"][0]["id"] == pid
+    rx_data = dict(patient_id=pid, medication_name="Synthetic item", dosage="fixture", frequency="test")
+    request("prescriptions/create", doc, dict(rx_data, allergy_override="false"), 400)
+    request("prescriptions/create", doc, dict(rx_data, ehr_record_uuid="UNKNOWN"), 409)
+    rx = request("prescriptions/create", doc, rx_data, 201)["prescription"]
+    order = request("labs/create", doc, dict(patient_id=pid, test_name="Fixture test"), 201)["lab_order"]
+    dispense = dict(rx_uuid=rx["rx_uuid"], status="DISPENSED")
+    collect = dict(order_uuid=order["order_uuid"], status="SAMPLE_COLLECTED")
+    assert len(request("prescriptions", pharmacy)["prescriptions"]) == 1
+    assert len(request("labs", lab)["labs"]) == 1
     consent(False)
+    for token in (doc, pharmacy):
+        request("prescriptions/status", token, dispense, 403)
+        assert not request("prescriptions", token)["prescriptions"]
+    for token in (doc, lab):
+        request("labs/status", token, collect, 403)
+        assert not request("labs", token)["labs"]
+    request("abdm/export/lab?order_uuid=" + order["order_uuid"], lab, expected=403)
+    request("abdm/export/prescription?rx_uuid=" + rx["rx_uuid"], pharmacy, expected=403)
+    consent(True)
+    request("prescriptions/status", pharmacy, dispense)
+    request("labs/status", lab, collect)
+    consent(False)
+    request("labs/result", lab, dict(order_uuid=order["order_uuid"], result_value="Synthetic"), 403)
+    print("PASS scoped staff, patient directory privacy, prescription and lab consent on reads, writes and exports")
     request(profile, doc, expected=403)
     record = dict(patient_id=pid, diagnosis="Synthetic workflow test", clinical_metrics={"age": 40})
     request("ehr/create", doc, record, 403)
@@ -184,6 +231,9 @@ def exercise(server, port):
     request("ehr/list", doc, expected=403)
     request("identity/doctors/verify", reviewer, check, 403)
     assert not request("auth/me", doc)["user"]["is_verified"]
+    assert not request("clinical/summary", patient)["doctors"]
+    request("appointments/create", patient, dict(doctor_id=doctor_uid, scheduled_at=expiry), 403)
+    print("PASS pending and suspended clinicians excluded from appointment booking")
     print("PASS private by default, consent grant and withdrawal, local EHR, treating doctor, suspended session")
     from services.site_scope import ScopeDenied
     from services.hospital_db_manager import HospitalDatabaseManager
@@ -212,6 +262,20 @@ def exercise(server, port):
     assert worker.get_report_bytes(hid, report_id)[1] == content
     assert worker.list_ehrs(hid)[0]["version"] == 2
     print("PASS pre-rotation clinical history and encrypted report remain readable after key rotation")
+    with contextlib.closing(db._get_raw_connection()) as conn, contextlib.closing(conn.cursor()) as cur:
+        cur.execute("UPDATE user_sessions SET last_activity_at=UNIX_TIMESTAMP()-3601 WHERE token_hash=%s",
+                    (server.hash_session_token(lab),))
+    request("auth/me", lab, expected=401)
+    assert db.get_session(server.hash_session_token(lab)) is None
+    next_password = "B8!" + secrets.token_hex(20)
+    change = request("auth/change-password", pharmacy, dict(current_password=password, new_password=next_password))
+    assert change["token"] != pharmacy
+    request("auth/me", pharmacy, expected=401)
+    assert request("auth/me", change["token"])["user"]["role"] == "pharmacist"
+    with contextlib.closing(db._get_raw_connection()) as conn, contextlib.closing(conn.cursor()) as cur:
+        cur.execute("UPDATE users SET is_verified=FALSE WHERE email=%s", ("pharmacy@example.test",))
+    request("prescriptions", change["token"], expected=403)
+    print("PASS persisted idle expiry, bearer session rotation, old token rejection and staff revocation")
     request("identity/hospitals/credentials", admin, dict(hospital_id=hid, legal_registration_no="TEST-100",
             institutional_licence_no="TEST-202", evidence_doc_sha256=evidence, evidence_doc_ref="fixture"))
     assert not request("hospitals/public-list")["hospitals"]

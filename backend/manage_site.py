@@ -1,4 +1,4 @@
-"""Provision an independent reviewer via the hospital's operator console."""
+"""Provision an administrator or verified staff account through the site operator console."""
 import argparse
 import getpass
 import os
@@ -9,6 +9,12 @@ from services.deployment import check_deployment
 
 
 def add_reviewer(name, email, password):
+    return add_operator_account(name, email, password, "admin")
+
+
+def add_operator_account(name, email, password, role):
+    if role not in ("admin", "pharmacist", "lab_tech"):
+        raise ValueError("Unsupported operator account.")
     check_deployment(os.environ)
     site = Site.from_env(os.environ)
     if not site.hospital:
@@ -29,18 +35,21 @@ def add_reviewer(name, email, password):
         if not cursor.fetchone():
             raise RuntimeError("Complete the initial administrator bootstrap first.")
         cursor.execute("""INSERT INTO users(name,email,password_hash,role,hospital_id,hospital_name,is_verified)
-                          VALUES (%s,%s,%s,'admin',%s,%s,TRUE)""",
-                       (name, email, hash_password(password), site.hospital, site.hospital))
+                          VALUES (%s,%s,%s,%s,%s,%s,TRUE)""",
+                       (name, email, hash_password(password), role, site.hospital, site.hospital))
         cursor.execute("""INSERT INTO audit_logs(record_uuid,action,status)
-                          VALUES (%s,'ADMIN_PROVISIONED_BY_OPERATOR','CREATED')""",
-                       ("ADMIN-" + str(cursor.lastrowid),))
+                          VALUES (%s,%s,'CREATED')""",
+                       (role.upper() + "-" + str(cursor.lastrowid), role.upper() + "_PROVISIONED_BY_OPERATOR"))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--add-admin", action="store_true", required=True,
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--add-admin", action="store_true",
                         help="Grant a new, independent administrator full local admin permissions.")
-    parser.parse_args()
+    actions.add_argument("--add-staff", choices=("pharmacist", "lab_tech"),
+                         help="Provision a staff account after verifying its role and affiliation.")
+    args = parser.parse_args()
     if not os.isatty(0):
         raise SystemExit("An interactive operator terminal is required.")
     name = input("Full name > ")
@@ -50,7 +59,7 @@ if __name__ == "__main__":
         raise SystemExit("Passwords differ.")
     try:
         with Site.from_env(os.environ).runtime_lock():
-            add_reviewer(name, email, password)
+            add_operator_account(name, email, password, args.add_staff or "admin")
     except Exception:
-        raise SystemExit("Administrator creation failed. Check the account details and site configuration.") from None
-    print("Site administrator created. Complete MFA enrollment before use.")
+        raise SystemExit("Account creation failed. Check the account details and site configuration.") from None
+    print("Site account created. Complete MFA enrollment before use.")

@@ -41,7 +41,7 @@
     }
 
     async function apiJson(url, opts) {
-        const res = await fetch(url, Object.assign({ credentials: "same-origin" }, opts || {}));
+        const res = await apiFetch(url, opts || {});
         let data = {};
         try {
             data = await res.json();
@@ -76,13 +76,22 @@
         el.innerHTML = items.map(it => `<option value="${esc(getVal(it))}">${esc(getLabel(it))}</option>`).join("");
     }
 
+    function visibleTabs(role) {
+        if (role === "pharmacist") return ["prescriptions"];
+        if (role === "lab_tech") return ["labs"];
+        return ["doctor", "patient"].includes(role) ? ["appointments", "prescriptions", "labs"] : [];
+    }
+
     function switchSubtab(name) {
+        const allowed = visibleTabs(document.body.dataset.role);
+        if (!allowed.includes(name)) name = allowed[0];
         clinicState.subtab = name;
         ["appointments", "prescriptions", "labs"].forEach(tab => {
             const panel = byId(`clinic-panel-${tab}`);
             if (panel) panel.classList.toggle("hidden", tab !== name);
         });
         document.querySelectorAll("[data-clinic-tab]").forEach(btn => {
+            btn.hidden = !allowed.includes(btn.getAttribute("data-clinic-tab"));
             const active = btn.getAttribute("data-clinic-tab") === name;
             btn.className = active
                 ? "px-4 py-2 rounded-lg text-sm font-medium bg-blue-600 text-white transition"
@@ -152,11 +161,11 @@
         const doc = canDispenseRx();
         tbody.innerHTML = rows.map(r => {
             const btns = [];
-            if (doc && r.status === "ACTIVE") {
+            if (doc && r.hash_valid && r.status === "ACTIVE") {
                 btns.push(`<button type="button" data-rx-act="DISPENSED" data-id="${esc(r.rx_uuid)}" class="text-xs px-2 py-1 rounded bg-emerald-600 text-white mr-1">Dispense</button>`);
                 btns.push(`<button type="button" data-rx-act="CANCELLED" data-id="${esc(r.rx_uuid)}" class="text-xs px-2 py-1 rounded bg-red-600 text-white">Cancel</button>`);
             }
-            if (doc && r.status === "DISPENSED") {
+            if (doc && r.hash_valid && r.status === "DISPENSED") {
                 btns.push(`<button type="button" data-rx-act="COMPLETED" data-id="${esc(r.rx_uuid)}" class="text-xs px-2 py-1 rounded bg-blue-600 text-white mr-1">Complete</button>`);
             }
             btns.push(`<button type="button" data-abdm-rx="${esc(r.rx_uuid)}" class="text-xs px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-100">Export ABDM</button>`);
@@ -210,7 +219,9 @@
         }).join("");
     }
 
+    let refreshSequence = 0;
     async function refreshClinicWorkspace() {
+        const sequence = ++refreshSequence;
         const role = document.body.dataset.role || "";
         const doc = isDoctor();
         const aptPat = byId("apt-patient-wrap");
@@ -221,8 +232,17 @@
         const labForm = byId("form-lab-create");
         if (rxForm) rxForm.classList.toggle("hidden", !doc);
         if (labForm) labForm.classList.toggle("hidden", !doc);
-        if (role === "pharmacist") switchSubtab("prescriptions");
-        else if (role === "lab_tech") switchSubtab("labs");
+        const allowed = visibleTabs(role);
+        switchSubtab(clinicState.subtab);
+        for (const [stat, tab] of [["apt", "appointments"], ["rx", "prescriptions"], ["lab", "labs"]]) {
+            const tile = byId("clinic-stat-" + stat);
+            if (tile) {
+                tile.parentElement.hidden = !allowed.includes(tab);
+                tile.textContent = "—";
+            }
+            byId("clinic-" + stat + "-tbody")?.replaceChildren();
+        }
+        if (!allowed.length) return;
 
         try {
             const emptyOk = Promise.resolve({ appointments: [], prescriptions: [], labs: [] });
@@ -232,6 +252,7 @@
                 (role === "doctor" || role === "patient" || role === "pharmacist") ? apiJson("/api/prescriptions") : emptyOk,
                 (role === "doctor" || role === "patient" || role === "lab_tech") ? apiJson("/api/labs") : emptyOk,
             ]);
+            if (sequence !== refreshSequence || role !== document.body.dataset.role) return;
             const s = sumData.summary || {};
             if (byId("clinic-stat-apt")) byId("clinic-stat-apt").textContent = String(s.appointments_upcoming || 0);
             if (byId("clinic-stat-rx")) byId("clinic-stat-rx").textContent = String(s.prescriptions_active || 0);
@@ -249,13 +270,21 @@
 
             fillSelect("apt-doctor-id", clinicState.doctors, d => d.id, d => `${d.name} (${d.specialty})`);
             ["apt-patient-id", "rx-patient-id", "lab-patient-id"].forEach(id => {
+                const field = byId(id);
+                const previous = field?.value;
                 fillSelect(id, clinicState.patients, p => p.id, p => `${p.name} (#${p.id})`);
+                if (field) {
+                    field.add(new Option("Choose a patient", ""), 0);
+                    field.value = clinicState.patients.some(p => String(p.id) === previous) ? previous : "";
+                }
             });
 
             renderAppointments(aptData.appointments || []);
             renderPrescriptions(rxData.prescriptions || []);
             renderLabs(labData.labs || []);
         } catch (err) {
+            if (sequence !== refreshSequence) return;
+            ["apt-patient-id", "rx-patient-id", "lab-patient-id", "apt-doctor-id"].forEach(id => byId(id)?.replaceChildren());
             showBanner(err.message, "err");
         }
     }
@@ -300,6 +329,13 @@
             }
         });
 
+        // Never carry a prior patient's warning acknowledgment to another prescription.
+        for (const id of ["rx-patient-id", "rx-medication", "rx-dosage", "rx-frequency"]) {
+            byId(id)?.addEventListener("input", () => {
+                byId("rx-allergy-override").checked = false;
+                byId("rx-override-reason").value = "";
+            });
+        }
         byId("form-rx-create")?.addEventListener("submit", async (e) => {
             e.preventDefault();
             clearBanner();
@@ -321,7 +357,12 @@
                         allergy_override_reason: byId("rx-override-reason")?.value || "",
                     }),
                 });
-                showBanner(res.allergy_warning ? `Prescription issued with override: ${res.allergy_warning}` : "Prescription issued and hash-sealed.", res.allergy_warning ? "warn" : "ok");
+                const provider = res.prescription?.safety_source;
+                const source = provider === "external_api" ? "External service responded."
+                    : provider === "local_helper_fallback" ? "External service unavailable. Local checks only."
+                    : "Local checks only.";
+                const message = res.allergy_warning ? "Saved with override. " + res.allergy_warning : "Prescription saved.";
+                showBanner(message + " " + source, res.allergy_warning || provider === "local_helper_fallback" ? "warn" : "ok");
                 e.target.reset();
                 refreshClinicWorkspace();
             } catch (err) {

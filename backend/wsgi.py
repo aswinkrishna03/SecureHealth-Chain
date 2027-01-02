@@ -5,13 +5,15 @@ Lets any production WSGI server (Gunicorn on Linux/Docker, Waitress on Windows)
 serve the exact existing `SecureHealthHandler` routes, headers, cookies, and
 middleware without duplicating a single endpoint:
 
-    Linux / Docker:  gunicorn -w 4 -b 0.0.0.0:5000 backend.wsgi:application
+    Linux / Docker:  gunicorn -w 1 --threads 8 -b 0.0.0.0:5000 backend.wsgi:application
     Windows:         waitress-serve --listen=0.0.0.0:5000 backend.wsgi:application
 
 Also starts the transactional EHR anchor outbox worker once per process unless
 `DISABLE_OUTBOX_WORKER=1`.
 """
 
+import atexit
+from contextlib import ExitStack
 import importlib.util
 import io
 import os
@@ -82,12 +84,20 @@ def _build_raw_request(environ: dict) -> bytes:
     query = environ.get("QUERY_STRING", "")
     target = f"{path}?{query}" if query else path
 
-    try:
-        content_length = int(environ.get("CONTENT_LENGTH") or 0)
-    except (TypeError, ValueError):
-        content_length = 0
+    raw_length = str(environ.get("CONTENT_LENGTH") or "0")
+    if not raw_length.isascii() or not raw_length.isdecimal() or len(raw_length) > 10:
+        raise ValueError("Invalid body length")
+    content_length = int(raw_length)
+    if content_length > 8 * 1024 * 1024:
+        raise OverflowError
+    if any(c in target or c in method for c in ("\r", "\n", "\x00", " ")):
+        raise ValueError("Invalid request target")
+    if environ.get("HTTP_TRANSFER_ENCODING") or environ.get("HTTP_CONTENT_LENGTH") is not None:
+        raise ValueError("Ambiguous request framing")
     body = environ["wsgi.input"].read(content_length) if content_length > 0 else b""
 
+    if len(body) != content_length:
+        raise ValueError("Incomplete body")
     header_lines = [f"{method} {target} HTTP/1.1"]
     host = environ.get("HTTP_HOST") or f"{environ.get('SERVER_NAME', '127.0.0.1')}:{environ.get('SERVER_PORT', '5000')}"
     header_lines.append(f"Host: {host}")
@@ -102,11 +112,18 @@ def _build_raw_request(environ: dict) -> bytes:
     if environ.get("HTTP_X_FORWARDED_FOR") is None and environ.get("REMOTE_ADDR"):
         header_lines.append(f"X-Real-IP: {environ['REMOTE_ADDR']}")
 
+    if any("\r" in line or "\n" in line or "\x00" in line for line in header_lines):
+        raise ValueError("Invalid header")
     return ("\r\n".join(header_lines) + "\r\n\r\n").encode("iso-8859-1") + body
 
 
 def application(environ: dict, start_response: Callable) -> Iterable[bytes]:
-    raw_req = _build_raw_request(environ)
+    try:
+        raw_req = _build_raw_request(environ)
+    except (ValueError, OverflowError) as exc:
+        status = "413 Payload Too Large" if isinstance(exc, OverflowError) else "400 Bad Request"
+        start_response(status, [("Content-Type", "application/json"), ("Cache-Control", "no-store")])
+        return [b'{"success":false,"message":"Invalid request body or headers."}']
     sock = _SyntheticSocket(raw_req)
     client_addr = (str(environ.get("REMOTE_ADDR") or "127.0.0.1"), int(environ.get("REMOTE_PORT") or 0))
     srv = _DummyServer(str(environ.get("SERVER_NAME") or "127.0.0.1"), int(environ.get("SERVER_PORT") or _shc_server.PORT))
@@ -116,12 +133,20 @@ def application(environ: dict, start_response: Callable) -> Iterable[bytes]:
     return [body]
 
 
-if os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"):
-    try:
-        _shc_server.anchor_outbox_worker.start()
-    except Exception:
-        pass
-    try:
-        _shc_server.start_anchor_worker()
-    except Exception:
-        pass
+def _start_runtime(server):
+    # Keep the same site maintenance lock as the interactive server for the worker lifetime.
+    with ExitStack() as stack:
+        stack.enter_context(server.SITE.runtime_lock())
+        if server.DEPLOYMENT_MODE in {"staging", "production"} and not server.db_service.probe_database():
+            raise RuntimeError("Persistent database unavailable. Refusing to start.")
+        if server.delivery_enabled():
+            server.anchor_outbox_worker.start()
+            stack.callback(server.anchor_outbox_worker.stop)
+            stop, thread = server.start_anchor_worker()
+            stack.callback(thread.join, 5)
+            stack.callback(stop.set)
+        return stack.pop_all()
+
+
+_runtime = _start_runtime(_shc_server)
+atexit.register(_runtime.close)

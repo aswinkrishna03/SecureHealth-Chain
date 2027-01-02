@@ -2,6 +2,8 @@
 **
 !backend/
 !backend/requirements.txt
+!backend/requirements-prod.txt
+!backend/wsgi.py
 !backend/server.py
 !backend/manage_site.py
 !backend/site_recovery.py

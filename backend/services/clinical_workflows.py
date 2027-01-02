@@ -19,6 +19,7 @@ Design guarantees:
 import datetime
 import hashlib
 import json
+import os
 import re
 import uuid
 from contextlib import closing
@@ -111,6 +112,8 @@ CREATE TABLE IF NOT EXISTS appointments (
 );
 CREATE INDEX IF NOT EXISTS idx_appointments_hospital_slot
     ON appointments (hospital_id, doctor_id, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_appointments_patient_slot
+    ON appointments (hospital_id, patient_id, scheduled_at);
 
 CREATE TABLE IF NOT EXISTS prescriptions (
     rx_uuid TEXT PRIMARY KEY,
@@ -294,6 +297,40 @@ class ClinicalWorkflowsService:
     # Appointments
     # ------------------------------------------------------------------
 
+    def restricted_patients(self, hospital_id, actor):
+        """Include patients whose only saved data is a clinical order or an appointment."""
+        self.ensure_tables(hospital_id)
+        with closing(self.db_manager._connect(hospital_id)) as conn:
+            ids = {int(r[0]) for r in conn.execute("""
+                SELECT patient_id FROM appointments UNION SELECT patient_id FROM prescriptions
+                UNION SELECT patient_id FROM lab_orders""")}
+            if actor["role"] in ("pharmacist", "lab_tech"):
+                # Staff have no treating-doctor or emergency exception.
+                return ids - {int(r[0]) for r in conn.execute(
+                    "SELECT patient_id FROM patient_consents WHERE record_sharing_consent=1")}
+        return self.db_manager.filter_sharing_restricted_patients(
+            hospital_id, int(actor["id"]), candidates=ids)
+
+    def _check_write(self, conn, hospital_id, actor, pid, *roles):
+        from .site_scope import ScopeDenied
+        role = actor.get("role")
+        if role not in roles or actor.get("hospital_id") != hospital_id:
+            raise ClinicalWorkflowError("Account cannot perform this action at this hospital.", 403)
+        if role == "patient":
+            if int(actor["id"]) != int(pid):
+                raise ClinicalWorkflowError("You can only modify your own appointments.", 403)
+            return
+        if role == "doctor":
+            try:
+                clinical_journal.check_consent(conn, pid, actor["id"], bool(self.db_manager.site.hospital))
+                return
+            except ScopeDenied:
+                pass
+        elif actor.get("is_verified") and conn.execute(
+                "SELECT 1 FROM patient_consents WHERE patient_id=? AND record_sharing_consent=1", (pid,)).fetchone():
+            return
+        raise ClinicalWorkflowError("Record sharing is unavailable for this account.", 403)
+
     def create_appointment(
         self,
         hospital_id: str,
@@ -325,18 +362,21 @@ class ClinicalWorkflowsService:
         with closing(self.db_manager._connect(hospital_id)) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                self._check_write(conn, hospital_id, actor, patient_id, "doctor", "patient")
                 conflict = conn.execute(
                     """
                     SELECT appointment_uuid FROM appointments
-                    WHERE hospital_id = ? AND doctor_id = ? AND scheduled_at = ?
+                    WHERE hospital_id = ? AND (doctor_id = ? OR patient_id = ?)
                       AND status IN ('SCHEDULED', 'CONFIRMED', 'CHECKED_IN')
+                      AND unixepoch(scheduled_at) < unixepoch(?) + ? * 60
+                      AND unixepoch(scheduled_at) + duration_minutes * 60 > unixepoch(?)
                     LIMIT 1;
                     """,
-                    (hospital_id, int(doctor_id), slot_iso),
+                    (hospital_id, int(doctor_id), int(patient_id), slot_iso, dur, slot_iso),
                 ).fetchone()
                 if conflict:
                     raise ClinicalWorkflowError(
-                        "That doctor already has an active appointment at the selected time slot.",
+                        "That time overlaps an active appointment for the patient or doctor.",
                         409,
                     )
                 conn.execute(
@@ -417,8 +457,7 @@ class ClinicalWorkflowsService:
                 ).fetchone()
                 if not existing:
                     raise ClinicalWorkflowError("Appointment not found in your hospital.", 404)
-                if actor.get("role") == "patient" and int(existing["patient_id"]) != int(actor["id"]):
-                    raise ClinicalWorkflowError("You can only modify your own appointments.", 403)
+                self._check_write(conn, hospital_id, actor, existing["patient_id"], "doctor", "patient")
                 cur_status = str(existing["status"])
                 if target_status not in VALID_APPOINTMENT_TRANSITIONS.get(cur_status, set()):
                     raise ClinicalWorkflowError(
@@ -471,6 +510,8 @@ class ClinicalWorkflowsService:
         allergy_override_reason: str = "",
     ) -> Tuple[Dict[str, Any], Optional[str]]:
         self.ensure_tables(hospital_id)
+        if type(allergy_override) is not bool or not isinstance(allergy_override_reason, str):
+            raise ClinicalWorkflowError("Supply an explicit boolean override and a text justification.", 400)
         med = str(medication_name or "").strip()[:160]
         dose = str(dosage or "").strip()[:80]
         freq = str(frequency or "").strip()[:80]
@@ -504,6 +545,9 @@ class ClinicalWorkflowsService:
         safety = evaluate_medication_safety(med, patient_allergies, active_meds)
         warnings_list = list(safety.get("warnings") or [])
         safety_source = str(safety.get("source") or "local_helper")
+        if safety_source == "local_helper_fallback" and os.getenv("SHC_ENV", "production").lower() not in (
+                "dev", "local", "development", "test", "testing"):
+            raise ClinicalWorkflowError("Configured medication review service unavailable. No prescription saved.", 503)
         warning = " ".join(warnings_list) if warnings_list else None
         clean_override_reason = str(allergy_override_reason or "").strip()[:300]
         if warning and not allergy_override:
@@ -541,6 +585,16 @@ class ClinicalWorkflowsService:
         with closing(self.db_manager._connect(hospital_id)) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                self._check_write(conn, hospital_id, doctor, patient_id, "doctor")
+                if clean_ehr and not conn.execute(
+                        "SELECT 1 FROM ehr_records WHERE record_uuid=? AND patient_id=? AND hospital_id=?",
+                        (clean_ehr, patient_id, hospital_id)).fetchone():
+                    raise ClinicalWorkflowError("The linked record must belong to this patient.", 409)
+                latest = [r[0] for r in conn.execute(
+                    "SELECT medication_name FROM prescriptions WHERE hospital_id=? AND patient_id=? AND status='ACTIVE'",
+                    (hospital_id, int(patient_id)))]
+                if sorted(latest) != sorted(active_meds):
+                    raise ClinicalWorkflowError("Active prescriptions changed. Review the updated chart.", 409)
                 conn.execute(
                     """
                     INSERT INTO prescriptions (
@@ -567,7 +621,7 @@ class ClinicalWorkflowsService:
                 clinical_journal.event(conn, "rx_created", rx_uuid, 1, int(doctor["id"]), detail)
                 row = conn.execute("SELECT * FROM prescriptions WHERE rx_uuid = ?;", (rx_uuid,)).fetchone()
                 conn.commit()
-                return _row_to_rx(dict(row)), warning
+                return dict(_row_to_rx(dict(row)), safety_source=safety_source), warning
             except Exception:
                 conn.rollback()
                 raise
@@ -612,6 +666,9 @@ class ClinicalWorkflowsService:
                 ).fetchone()
                 if not existing:
                     raise ClinicalWorkflowError("Prescription not found in your hospital.", 404)
+                self._check_write(conn, hospital_id, doctor, existing["patient_id"], "doctor", "pharmacist")
+                if not _row_to_rx(dict(existing))["hash_valid"]:
+                    raise ClinicalWorkflowError("Prescription integrity check failed. Request a review.", 409)
                 cur_status = str(existing["status"])
                 if target_status not in VALID_RX_TRANSITIONS.get(cur_status, set()):
                     raise ClinicalWorkflowError(
@@ -670,6 +727,7 @@ class ClinicalWorkflowsService:
         with closing(self.db_manager._connect(hospital_id)) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                self._check_write(conn, hospital_id, doctor, patient_id, "doctor")
                 conn.execute(
                     """
                     INSERT INTO lab_orders (
@@ -739,6 +797,7 @@ class ClinicalWorkflowsService:
                 ).fetchone()
                 if not existing:
                     raise ClinicalWorkflowError("Lab order not found in your hospital.", 404)
+                self._check_write(conn, hospital_id, doctor, existing["patient_id"], "doctor", "lab_tech")
                 cur_status = str(existing["status"])
                 if target_status not in VALID_LAB_TRANSITIONS.get(cur_status, set()):
                     raise ClinicalWorkflowError(
@@ -790,6 +849,7 @@ class ClinicalWorkflowsService:
                 ).fetchone()
                 if not existing:
                     raise ClinicalWorkflowError("Lab order not found in your hospital.", 404)
+                self._check_write(conn, hospital_id, doctor, existing["patient_id"], "doctor", "lab_tech")
                 cur_status = str(existing["status"])
                 if cur_status in {"COMPLETED", "CANCELLED"}:
                     raise ClinicalWorkflowError(f"Cannot record results on a {cur_status} lab order.", 409)
@@ -825,7 +885,15 @@ class ClinicalWorkflowsService:
         hospital_id: str,
         patient_id: Optional[int] = None,
         restricted_patient_ids: Optional[Set[int]] = None,
+        role: str = "doctor",
     ) -> Dict[str, Any]:
+        if role == "pharmacist":
+            rxs = self.list_prescriptions(hospital_id, restricted_patient_ids=restricted_patient_ids)
+            return {"prescriptions_total": len(rxs), "prescriptions_active": sum(r["status"] == "ACTIVE" for r in rxs)}
+        if role == "lab_tech":
+            labs = self.list_lab_orders(hospital_id, restricted_patient_ids=restricted_patient_ids)
+            return {"labs_total": len(labs), "labs_critical": sum(l.get("abnormal_flag") == "CRITICAL" for l in labs),
+                    "labs_pending": sum(l["status"] in {"ORDERED", "SAMPLE_COLLECTED", "IN_PROGRESS"} for l in labs)}
         apts = self.list_appointments(hospital_id, patient_id=patient_id, restricted_patient_ids=restricted_patient_ids)
         rxs = self.list_prescriptions(hospital_id, patient_id=patient_id, restricted_patient_ids=restricted_patient_ids)
         labs = self.list_lab_orders(hospital_id, patient_id=patient_id, restricted_patient_ids=restricted_patient_ids)

@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import closing
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -33,6 +34,49 @@ class Phase4ClinicalWorkflowsTests(unittest.TestCase):
         self.dbm.ensure_hospital_db("HOSP-A")
         self.dbm.ensure_hospital_db("HOSP-B")
         self.svc = ClinicalWorkflowsService(self.dbm)
+
+    def test_configured_provider_failure_and_override_types(self):
+        args = ("HOSP-A", DOC_A, 20, "Patient One", "Fixture", "Test", "Test")
+        for invalid in ("false", 1, [], None):
+            with self.assertRaises(ClinicalWorkflowError):
+                self.svc.create_prescription(*args, allergy_override=invalid)
+        with patch.dict(os.environ, {"SHC_ENV":"production", "DRUG_INTERACTION_API_URL":"http://example.invalid"}):
+            with patch("urllib.request.build_opener") as call:
+                with self.assertRaises(ClinicalWorkflowError) as err:
+                    self.svc.create_prescription(*args)
+                self.assertEqual(err.exception.status_code, 503)
+                call.assert_not_called()
+        self.assertEqual(self.svc.list_prescriptions("HOSP-A"), [])
+
+    def test_staff_consent_and_tampered_order(self):
+        args = ("HOSP-A", DOC_A, 20, "Patient One", "Fixture", "Test", "Test")
+        rx, _ = self.svc.create_prescription(*args)
+        staff = dict(id=70, role="pharmacist", hospital_id="HOSP-A", is_verified=True, name="Staff")
+        with self.assertRaises(ClinicalWorkflowError) as err:
+            self.svc.update_prescription_status("HOSP-A", staff, rx["rx_uuid"], "DISPENSED")
+        self.assertEqual(err.exception.status_code, 403)
+        self.dbm.set_patient_consent("HOSP-A", 20, False, True)
+        with closing(self.dbm._connect("HOSP-A")) as conn, conn:
+            conn.execute("UPDATE prescriptions SET dosage='changed'")
+        with self.assertRaises(ClinicalWorkflowError) as err:
+            self.svc.update_prescription_status("HOSP-A", staff, rx["rx_uuid"], "DISPENSED")
+        self.assertEqual(err.exception.status_code, 409)
+        self.assertEqual(self.svc.list_prescriptions("HOSP-A")[0]["status"], "ACTIVE")
+
+    def test_overlapping_slots_and_back_to_back_visits(self):
+        def book(patient, doctor, start, minutes=30):
+            return self.svc.create_appointment("HOSP-A", dict(PAT_A, id=patient), patient, "Fixture",
+                                               doctor, "Clinician", start, minutes)
+        first = book(20, 10, "2027-02-01T23:45:00Z")
+        for pid, did, start in ((21, 10, "2027-02-02T00:05:00Z"),
+                                (20, 11, "2027-02-02T05:30:00+05:30"),
+                                (21, 10, "2027-02-01T23:30:00Z")):
+            with self.assertRaises(ClinicalWorkflowError) as err:
+                book(pid, did, start)
+            self.assertEqual(err.exception.status_code, 409)
+        book(20, 10, "2027-02-02T00:15:00Z")
+        self.svc.update_appointment_status("HOSP-A", PAT_A, first["appointment_uuid"], "CANCELLED")
+        book(20, 10, "2027-02-01T23:45:00Z")
 
     def test_appointments_double_booking_roles_and_isolation(self):
         apt = self.svc.create_appointment(

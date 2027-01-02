@@ -88,7 +88,7 @@ from services.abdm_service import (
     validate_abdm_bundle,
 )
 from services.anchor_outbox import AnchorOutboxWorker
-from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics, session_idle_tracker
+from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -393,10 +393,6 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         token_hash = hash_session_token(token)
         session = db_service.get_session(token_hash)
         if not session:
-            session_idle_tracker.forget(token_hash)
-            return None
-        if not session_idle_tracker.touch_and_check(token_hash):
-            db_service.delete_session(token_hash)
             return None
         return self.current_identity(session["user"])
 
@@ -430,6 +426,21 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(
                 user["hospital_id"], int(user["id"]), int(patient_id)):
             raise ScopeDenied()
+
+    def appointment_doctor(self, account, hospital_id):
+        """Recheck the directory and the selected clinician when a patient books."""
+        if not account or account.get("role") != "doctor" or account.get("hospital_id") != hospital_id:
+            return None
+        if STRICT_SITE:
+            try:
+                current = self.current_identity(account)
+            except ScopeDenied:
+                return None
+            return current if current["is_verified"] else None
+        if DEPLOYMENT_MODE in {"staging", "production"} or not account.get("is_verified"):
+            if not doctor_access_allowed(identity_registry, hospital_id, get_doctor_chain_id(account)):
+                return None
+        return account
 
     def build_session_cookie(self, token: str, max_age: int) -> str:
         is_https = self.is_https_request()
@@ -483,9 +494,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         if not user:
             self.send_json(401, {"success": False, "message": "Sign in to continue"})
             return None
-        if user.get("role") in ("doctor", "patient") and not user.get("hospital_id"):
+        if user.get("role") in ("doctor", "patient", "pharmacist", "lab_tech") and not user.get("hospital_id"):
             self.send_json(403, {"success": False, "message": "Hospital assignment required."})
             return None
+        if user["role"] in ("pharmacist", "lab_tech") and not self.path.startswith("/api/auth/"):
+            if not user.get("is_verified") or not any(h["hospital_id"] == user["hospital_id"]
+                    for h in identity_registry.discover_active_verified_hospitals()):
+                self.send_json(403, {"success": False, "message": "Active staff privileges required."})
+                return None
         if STRICT_SITE and user["role"] == "doctor" and not self.path.startswith("/api/auth/"):
             if not user["is_verified"]:
                 self.send_json(403, {"success": False, "message": "Current clinical privileges and an active hospital are required."})
@@ -986,7 +1002,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 "status": "ok",
                 "service": "securehealth-chain-site" if STRICT_SITE else "securehealth-chain-central",
                 "rate_limit_backend": login_rate_limiter.backend_name,
-                "anchor_worker_enabled": os.getenv("DISABLE_OUTBOX_WORKER", "0").strip() not in ("1", "true", "yes"),
+                "anchor_worker_enabled": delivery_enabled(),
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             })
             return
@@ -1107,7 +1123,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/sessions":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             current_hash = hash_session_token(self.extract_session_token())
@@ -1698,7 +1714,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 if not rx:
                     self.send_json(404, {"success": False, "message": "Prescription not found in your hospital."})
                     return
-                if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(rx["patient_id"])):
+                if user["role"] != "patient" and int(rx["patient_id"]) in clinical_workflows.restricted_patients(hid, user):
                     self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent."})
                     return
                 bundle = build_abdm_prescription_bundle(
@@ -1717,7 +1733,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not lab:
                 self.send_json(404, {"success": False, "message": "Lab order not found in your hospital."})
                 return
-            if user["role"] == "doctor" and not hospital_db_manager.doctor_can_access_patient(hid, int(user["id"]), int(lab["patient_id"])):
+            if user["role"] != "patient" and int(lab["patient_id"]) in clinical_workflows.restricted_patients(hid, user):
                 self.send_json(403, {"success": False, "message": "Patient withdrew record-sharing consent."})
                 return
             bundle = build_abdm_diagnostic_report_bundle(
@@ -1749,13 +1765,10 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(403, {"success": False, "message": "Account is not bound to a hospital."})
                 return
             pid_filter = int(user["id"]) if user["role"] == "patient" else None
-            restricted = (
-                hospital_db_manager.filter_sharing_restricted_patients(hid, int(user["id"]))
-                if user["role"] == "doctor"
-                else None
-            )
+            restricted = clinical_workflows.restricted_patients(hid, user) if user["role"] != "patient" else None
             if path == "/api/clinical/summary":
-                summary = clinical_workflows.get_summary(hid, patient_id=pid_filter, restricted_patient_ids=restricted)
+                summary = clinical_workflows.get_summary(hid, patient_id=pid_filter, restricted_patient_ids=restricted,
+                                                         role=user["role"])
                 doctors = [
                     {
                         "id": d["id"],
@@ -1763,7 +1776,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         "specialty": d.get("specialty") or "General Medicine",
                         "is_head_doctor": bool(d.get("is_head_doctor", False)),
                     }
-                    for d in db_service.get_doctors_for_hospital(hid)
+                    for candidate in (db_service.get_doctors_for_hospital(hid) if user["role"] in ("doctor", "patient") else ())
+                    if (d := self.appointment_doctor(candidate, hid))
                 ]
                 patients = []
                 if user["role"] == "doctor":
@@ -1775,7 +1789,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         p_limit, p_offset = 200, 0
                     p_query = (qs.get("q", [""])[0] or "").strip()
                     rows_p = db_service.get_patients_for_hospital(hid, limit=p_limit, offset=p_offset, search=p_query)
-                    patients = [p for p in rows_p if not restricted or int(p["id"]) not in restricted]
+                    restricted = hospital_db_manager.filter_sharing_restricted_patients(
+                        hid, int(user["id"]), candidates=[int(p["id"]) for p in rows_p])
+                    patients = [p for p in rows_p if int(p["id"]) not in restricted]
                 self.send_json(200, {
                     "success": True,
                     "hospital_id": hid,
@@ -3014,7 +3030,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/mfa/setup":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             secret = generate_totp_secret()
@@ -3033,7 +3049,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/mfa/enable":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             pending = db_service.get_latest_mfa_setup_challenge(user["id"])
@@ -3069,7 +3085,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/mfa/disable":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             current_password = body.get("password", "")
@@ -3110,13 +3126,17 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if hmac.compare_digest(current_password, new_password):
                 self.send_json(400, {"success": False, "message": "New password must be different from your current password."})
                 return
-            db_service.update_user_password(user["id"], hash_password(new_password))
-            db_service.clear_db_login_lockout(user["id"])
-            old_hash = hash_session_token(self.extract_session_token())
-            revoked = db_service.delete_other_sessions(user["id"], keep_token_hash=None)
-            session_idle_tracker.forget(old_hash)
+            revoked = db_service.replace_password_and_revoke(
+                user["id"], db_user["password_hash"], hash_password(new_password))
+            if revoked is None:
+                self.send_json(503, {"success": False, "message": "Password change could not be confirmed. Sign in again."})
+                return
             # Rotate session token immediately to prevent session fixation
             new_sess = self._issue_session(db_user)
+            if not db_service.get_session(hash_session_token(new_sess["token"])):
+                self.send_json(503, {"success": False, "message": "Password changed. Please sign in again."},
+                               extra_headers=[("Set-Cookie", self.build_session_cookie("", 0))])
+                return
             db_service.save_audit_log(
                 record_uuid=f"PWD-{secrets.token_hex(4).upper()}",
                 action="AUTH_PASSWORD_CHANGED",
@@ -3126,7 +3146,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             )
             self.send_json(
                 200,
-                {"success": True, "message": f"Password updated. Session rotated and {revoked} previous session(s) signed out."},
+                {**self.session_response(new_sess), "message": f"Password updated. Session rotated and {revoked} previous session(s) signed out."},
                 extra_headers=[("Set-Cookie", new_sess["cookie"])],
             )
             return
@@ -3191,9 +3211,11 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             if not ok:
                 self.send_json(400, {"success": False, "message": reason})
                 return
-            db_service.update_user_password(user_id, hash_password(new_password))
-            db_service.clear_db_login_lockout(user_id)
-            revoked = db_service.delete_other_sessions(user_id, keep_token_hash=None)
+            revoked = db_service.replace_password_and_revoke(
+                user_id, user["password_hash"], hash_password(new_password))
+            if revoked is None:
+                self.send_json(503, {"success": False, "message": "Reset could not be confirmed. Request a fresh link."})
+                return
             login_rate_limiter.record_success(ip, user.get("email", ""))
             login_rate_limiter.record_success(ip, f"reset:{user.get('email', '')}")
             db_service.save_audit_log(
@@ -3207,7 +3229,7 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/sessions/revoke-others":
-            user = self.require_role("admin", "doctor", "patient")
+            user = self.require_role("admin", "doctor", "patient", "pharmacist", "lab_tech")
             if not user:
                 return
             current_hash = hash_session_token(self.extract_session_token())
@@ -4585,9 +4607,9 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         raw_did = body.get("doctor_id")
                         if not raw_did or not str(raw_did).isdigit():
                             raise ClinicalWorkflowError("Choose a valid doctor at your hospital.", 400)
-                        doc = db_service.get_user_by_id(int(raw_did))
-                        if not doc or doc.get("role") != "doctor" or doc.get("hospital_id") != hid:
-                            raise ClinicalWorkflowError("Selected doctor does not belong to your hospital.", 403)
+                        doc = self.appointment_doctor(db_service.get_user_by_id(int(raw_did)), hid)
+                        if not doc:
+                            raise ClinicalWorkflowError("Selected doctor is unavailable at this hospital.", 403)
                         did = int(doc["id"])
                         doctor_name = str(doc.get("name") or "Doctor")
                     else:
@@ -4655,8 +4677,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
                         instructions=body.get("instructions", ""),
                         ehr_record_uuid=body.get("ehr_record_uuid", ""),
                         patient_allergies=str(profile.get("allergies") or ""),
-                        allergy_override=bool(body.get("allergy_override", False)),
-                        allergy_override_reason=str(body.get("allergy_override_reason") or ""),
+                        allergy_override=body.get("allergy_override", False),
+                        allergy_override_reason=body.get("allergy_override_reason", ""),
                     )
                     self.send_json(201, {"success": True, "prescription": rx, "allergy_warning": warning})
                     return
@@ -4729,6 +4751,10 @@ class ThreadedSecureHealthServer(socketserver.ThreadingMixIn, socketserver.TCPSe
     daemon_threads = True
 
 
+def delivery_enabled():
+    return os.getenv("DISABLE_OUTBOX_WORKER", "0").strip().lower() not in ("1", "true", "yes", "on")
+
+
 def start_anchor_worker():
     def delivery_sites():
         return [SITE.hospital] if STRICT_SITE else [h["hospital_id"] for h in db_service.get_all_hospitals()]
@@ -4783,14 +4809,17 @@ def run_server():
         print(" [*] Demo accounts disabled.")
     print(f" [*] Rate Limit Backend:        {login_rate_limiter.backend_name}")
     print("=" * 70)
-    stop, delivery = start_anchor_worker()
+    stop, delivery = None, None
     try:
+        if delivery_enabled():
+            stop, delivery = start_anchor_worker()
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] Server shutdown.")
     finally:
-        stop.set()
-        delivery.join(timeout=5)
+        if stop is not None:
+            stop.set()
+            delivery.join(timeout=5)
         httpd.server_close()
 
 if __name__ == "__main__":
