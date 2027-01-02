@@ -39,6 +39,9 @@ jobs:
       - name: Verify production launch and outage controls
         run: python backend/test_production.py
 
+      - name: Test synthetic preview access gate
+        run: python scripts/test_render_preview.py
+
       - name: Check site boundaries
         run: |
           python -m py_compile backend/site_recovery.py backend/services/clinical_journal.py backend/services/anchor_worker.py scripts/test_clinical_journal.py scripts/test_anchor_ganache.py backend/manage_site.py backend/services/site_enrollment.py scripts/test_site_mysql.py backend/test_site_http.py backend/wsgi.py backend/services/runtime_infra.py backend/services/kms_providers.py fl_core/pki_crl.py fl_core/threshold_custodian.py

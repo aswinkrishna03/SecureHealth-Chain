@@ -5,6 +5,8 @@
 !backend/requirements-prod.txt
 !backend/requirements-linux.lock
 !backend/production_entry.py
+!scripts/
+!scripts/render_preview.py
 !backend/wsgi.py
 !backend/server.py
 !backend/manage_site.py

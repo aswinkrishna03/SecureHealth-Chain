@@ -1,0 +1,16 @@
+# Disposable synthetic Render environment only. Never mount hospital data into this image.
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends mariadb-server-core libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY backend/requirements-linux.lock ./backend/
+RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r backend/requirements-linux.lock \
+    && python -m pip check
+COPY backend ./backend
+COPY scripts/render_preview.py ./backend/render_preview.py
+COPY fl_core ./fl_core
+COPY blockchain/build ./blockchain/build
+RUN useradd -m -r preview
+USER preview
+CMD ["python", "backend/render_preview.py"]
