@@ -132,11 +132,15 @@
         const ROLE_TABS = {
             doctor: ['tab-doctor', 'tab-doctor-edge-fl', 'tab-clinic', 'tab-predict', 'tab-verify'],
             patient: ['tab-patient', 'tab-clinic'],
+            pharmacist: ['tab-clinic'],
+            lab_tech: ['tab-clinic'],
             admin: ['tab-fl', 'tab-blockchain']
         };
         const ROLE_DEFAULT_TAB = {
             doctor: 'tab-doctor',
             patient: 'tab-patient',
+            pharmacist: 'tab-clinic',
+            lab_tech: 'tab-clinic',
             admin: 'tab-fl'
         };
 

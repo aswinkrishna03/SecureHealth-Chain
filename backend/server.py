@@ -1669,7 +1669,8 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path in ("/api/abdm/export/prescription", "/api/abdm/export/lab"):
-            user = self.require_role("doctor", "patient")
+            allowed_exp = ("doctor", "patient", "pharmacist") if path.endswith("/prescription") else ("doctor", "patient", "lab_tech")
+            user = self.require_role(*allowed_exp)
             if not user:
                 return
             hid = user.get("hospital_id")
@@ -1721,7 +1722,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
         # PHASE 4: APPOINTMENTS, PRESCRIPTIONS & LABS (GET)
         # ==========================================
         if path in ("/api/clinical/summary", "/api/appointments", "/api/prescriptions", "/api/labs"):
-            user = self.require_role("doctor", "patient")
+            if path == "/api/clinical/summary":
+                user = self.require_role("doctor", "patient", "pharmacist", "lab_tech")
+            elif path == "/api/prescriptions":
+                user = self.require_role("doctor", "patient", "pharmacist")
+            elif path == "/api/labs":
+                user = self.require_role("doctor", "patient", "lab_tech")
+            else:
+                user = self.require_role("doctor", "patient")
             if not user:
                 return
             hid = user.get("hospital_id")
@@ -4500,8 +4508,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
             "/api/labs/status",
             "/api/labs/result",
         ):
-            is_apt = path.startswith("/api/appointments/")
-            user = self.require_role("doctor", "patient") if is_apt else self.require_role("doctor")
+            if path.startswith("/api/appointments/"):
+                user = self.require_role("doctor", "patient")
+            elif path == "/api/prescriptions/status":
+                user = self.require_role("doctor", "pharmacist")
+            elif path in ("/api/labs/status", "/api/labs/result"):
+                user = self.require_role("doctor", "lab_tech")
+            else:
+                user = self.require_role("doctor")
             if not user:
                 return
             hid = user.get("hospital_id")

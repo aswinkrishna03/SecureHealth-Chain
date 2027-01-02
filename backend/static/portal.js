@@ -24,7 +24,7 @@ function selectWorkspace(tab, user) {
     toggleMenu(false);
     const patient = user.role === 'patient';
     document.body.dataset.role = user.role;
-    get('role').textContent = user.is_head_doctor ? 'Head doctor' : ({patient:'Patient',admin:'Administrator',doctor:'Doctor'})[user.role];
+    get('role').textContent = user.is_head_doctor ? 'Head doctor' : ({patient:'Patient',admin:'Administrator',doctor:'Doctor',pharmacist:'Pharmacist',lab_tech:'Lab technician'})[user.role];
     const name = user.name || get('role').textContent;
     get('signed-in-user').textContent = name;
     get('initials').textContent = name.replace(/^Dr\.?\s+/i,'').split(/\s+/).slice(0,2).map(i=>i[0]).join('').toUpperCase();

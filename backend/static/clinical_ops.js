@@ -60,6 +60,16 @@
         return document.body.dataset.role === "doctor";
     }
 
+    function canDispenseRx() {
+        const r = document.body.dataset.role;
+        return r === "doctor" || r === "pharmacist";
+    }
+
+    function canProcessLabs() {
+        const r = document.body.dataset.role;
+        return r === "doctor" || r === "lab_tech";
+    }
+
     function fillSelect(id, items, getVal, getLabel) {
         const el = byId(id);
         if (!el) return;
@@ -139,7 +149,7 @@
             tbody.innerHTML = '<tr><td colspan="6" class="py-4 text-center text-slate-500">No prescriptions recorded yet.</td></tr>';
             return;
         }
-        const doc = isDoctor();
+        const doc = canDispenseRx();
         tbody.innerHTML = rows.map(r => {
             const btns = [];
             if (doc && r.status === "ACTIVE") {
@@ -172,7 +182,7 @@
             tbody.innerHTML = '<tr><td colspan="6" class="py-4 text-center text-slate-500">No laboratory orders yet.</td></tr>';
             return;
         }
-        const doc = isDoctor();
+        const doc = canProcessLabs();
         tbody.innerHTML = rows.map(l => {
             const btns = [];
             if (doc && l.status === "ORDERED") {
@@ -201,6 +211,7 @@
     }
 
     async function refreshClinicWorkspace() {
+        const role = document.body.dataset.role || "";
         const doc = isDoctor();
         const aptPat = byId("apt-patient-wrap");
         const aptDoc = byId("apt-doctor-wrap");
@@ -210,13 +221,16 @@
         const labForm = byId("form-lab-create");
         if (rxForm) rxForm.classList.toggle("hidden", !doc);
         if (labForm) labForm.classList.toggle("hidden", !doc);
+        if (role === "pharmacist") switchSubtab("prescriptions");
+        else if (role === "lab_tech") switchSubtab("labs");
 
         try {
+            const emptyOk = Promise.resolve({ appointments: [], prescriptions: [], labs: [] });
             const [sumData, aptData, rxData, labData] = await Promise.all([
                 apiJson("/api/clinical/summary"),
-                apiJson("/api/appointments"),
-                apiJson("/api/prescriptions"),
-                apiJson("/api/labs"),
+                (role === "doctor" || role === "patient") ? apiJson("/api/appointments") : emptyOk,
+                (role === "doctor" || role === "patient" || role === "pharmacist") ? apiJson("/api/prescriptions") : emptyOk,
+                (role === "doctor" || role === "patient" || role === "lab_tech") ? apiJson("/api/labs") : emptyOk,
             ]);
             const s = sumData.summary || {};
             if (byId("clinic-stat-apt")) byId("clinic-stat-apt").textContent = String(s.appointments_upcoming || 0);

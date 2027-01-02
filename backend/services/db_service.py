@@ -537,7 +537,7 @@ class DatabaseService:
                     name VARCHAR(100) NOT NULL,
                     email VARCHAR(120) NOT NULL UNIQUE,
                     password_hash VARCHAR(255) NOT NULL,
-                    role ENUM('admin', 'doctor', 'patient') NOT NULL,
+                    role ENUM('admin', 'doctor', 'patient', 'pharmacist', 'lab_tech') NOT NULL,
                     hospital_id VARCHAR(64) DEFAULT 'HOSP-METRO-01',
                     hospital_name VARCHAR(150) DEFAULT 'Metro Health General Hospital',
                     specialty VARCHAR(100) DEFAULT 'General Medicine',
@@ -551,6 +551,12 @@ class DatabaseService:
             """)
 
             # Migrate users columns if missing
+            try:
+                cursor.execute(
+                    "ALTER TABLE users MODIFY COLUMN role ENUM('admin', 'doctor', 'patient', 'pharmacist', 'lab_tech') NOT NULL;"
+                )
+            except Exception:
+                pass
             self._ensure_column_exists(cursor, "users", "hospital_id", "VARCHAR(64) DEFAULT 'HOSP-METRO-01'")
             self._ensure_column_exists(cursor, "users", "specialty", "VARCHAR(100) DEFAULT 'General Medicine'")
             self._ensure_column_exists(cursor, "users", "license_number", "VARCHAR(50) DEFAULT NULL")
