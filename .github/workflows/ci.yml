@@ -73,6 +73,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python backend/test_phase9_completion.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python backend/test_phase10_security_hardening.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/security_route_audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/a11y_audit.py
       - name: Verify ledger and record labels
         run: node scripts/test_ledger_ui.js

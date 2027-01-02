@@ -88,7 +88,7 @@ from services.abdm_service import (
     validate_abdm_bundle,
 )
 from services.anchor_outbox import AnchorOutboxWorker
-from services.runtime_infra import emit_json_log, request_metrics
+from services.runtime_infra import api_rate_limiter, emit_json_log, request_metrics
 from services.auth_security import (
     DUMMY_PASSWORD_HASH,
     validate_password_strength,
@@ -676,6 +676,14 @@ class SecureHealthHandler(http.server.BaseHTTPRequestHandler):
     def dispatch_scoped(self, handler):
         try:
             parsed = urllib.parse.urlparse(self.path)
+            allowed_rl, retry_rl = api_rate_limiter.check(parsed.path, self.client_ip())
+            if not allowed_rl:
+                self.send_json(
+                    429,
+                    {"success": False, "message": "Too many requests. Please slow down and retry."},
+                    extra_headers=[("Retry-After", str(retry_rl))],
+                )
+                return
             if STRICT_SITE and parsed.path.startswith("/api/") and parsed.path != "/api/health":
                 SITE.preflight()
                 SITE.check_request(urllib.parse.parse_qs(parsed.query, keep_blank_values=True), query=True)

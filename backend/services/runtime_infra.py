@@ -176,4 +176,74 @@ class RedisRateLimitStore:
             self._client.delete(*to_delete)
 
 
+class APIRateLimiter:
+    """
+    Lightweight per-route fixed-window API rate limiter (Redis-backed when configured,
+    bounded in-memory fallback otherwise). Mitigates brute-force, upload DoS, and FL
+    job exhaustion bursts inside the app even before an upstream WAF.
+    """
+
+    DEFAULT_RULES: Tuple[Tuple[str, int, int], ...] = (
+        ("/api/fl/run-flower-network", 5, 60),
+        ("/api/patient/reports/upload", 10, 60),
+        ("/api/fhir/import", 10, 60),
+        ("/api/auth/", 20, 60),
+        ("/api/abdm/validate-bundle", 30, 60),
+        ("/api/", 120, 60),
+    )
+    EXEMPT_PATHS = {"/api/health", "/api/readiness"}
+
+    def __init__(self, redis_store: Optional[RedisRateLimitStore] = None):
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Tuple[int, float]] = {}
+        self._redis = redis_store
+
+    def _rule_for(self, path: str) -> Optional[Tuple[str, int, int]]:
+        if not path.startswith("/api/") or path in self.EXEMPT_PATHS:
+            return None
+        for prefix, limit, window in self.DEFAULT_RULES:
+            if path.startswith(prefix):
+                return prefix, limit, window
+        return None
+
+    def check(self, path: str, client_ip: str, now: Optional[float] = None) -> Tuple[bool, int]:
+        if os.getenv("DISABLE_API_RATE_LIMIT", "0").strip() in ("1", "true", "yes"):
+            return True, 0
+        rule = self._rule_for(path)
+        if rule is None:
+            return True, 0
+        prefix, limit, window = rule
+        ts = float(now if now is not None else time.time())
+        bucket_key = f"{prefix}:{client_ip or 'unknown'}"
+
+        if self._redis is not None and self._redis.active and self._redis._client is not None:
+            try:
+                rkey = f"shc:api:{bucket_key}:{int(ts // window)}"
+                pipe = self._redis._client.pipeline()
+                pipe.incr(rkey)
+                pipe.expire(rkey, window + 2)
+                count, _ = pipe.execute()
+                if int(count) > limit:
+                    retry = max(1, int(window - (ts % window)))
+                    return False, retry
+                return True, 0
+            except Exception:
+                pass
+
+        with self._lock:
+            if len(self._buckets) > 10_000:
+                self._buckets = {k: v for k, v in self._buckets.items() if v[1] > ts}
+            count, reset_at = self._buckets.get(bucket_key, (0, ts + window))
+            if ts >= reset_at:
+                count, reset_at = 0, ts + window
+            count += 1
+            self._buckets[bucket_key] = (count, reset_at)
+            if count > limit:
+                return False, max(1, int(reset_at - ts))
+            return True, 0
+
+
 request_metrics = RequestMetrics()
+api_rate_limiter = APIRateLimiter(
+    redis_store=RedisRateLimitStore() if os.getenv("REDIS_URL", "").strip() else None
+)
