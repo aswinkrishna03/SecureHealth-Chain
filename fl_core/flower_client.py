@@ -47,6 +47,10 @@ from common import (
     train_local_dp_logistic,
 )
 from mtls_transport import start_mtls_flower_client
+from services.site_scope import Site
+
+SITE = Site.from_env(os.environ)
+SITE.preflight()
 from services.blockchain_ledger import blockchain_ledger
 from services.hospital_db_manager import hospital_db_manager
 from services.identity_registry import IdentityTrustRegistry, identity_registry as default_identity_registry
@@ -93,6 +97,7 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         doctor_id: Optional[str] = None,
         client_cert_path: Optional[str] = None,
     ):
+        SITE.require(hospital_id)
         self.hospital_id = hospital_id.strip().upper()
         self.target_epsilon = float(epsilon)
         self.local_steps = int(local_steps)
@@ -101,10 +106,21 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         # Dynamically resolve hospital, attending doctor, and CMO from authoritative IdentityTrustRegistry
         # (NO hardcoded 4-hospital mapping, NO default fallback, NO fabricated IDs!)
         reg = identity_registry if identity_registry is not None else default_identity_registry
+        self.registry = reg
         resolved = reg.resolve_hospital_fl_identities(self.hospital_id, doctor_id=doctor_id)
         self.doctor_id = resolved["doctor_id"]
         self.head_doctor_id = resolved["head_doctor_id"]
-        self.ckks_pub_ctx = load_ckks_public_context()
+        if SITE.hospital:
+            import tenseal as ts
+            if any(os.path.exists(os.path.join(CERTS_DIR, name))
+                   for name in ("ckks_secret.ctx", "server.key", "ca.key")):
+                raise PermissionError("Custodian, CA and server keys must stay off the hospital worker.")
+            with open(os.path.join(CERTS_DIR, "ckks_public.ctx"), "rb") as stream:
+                self.ckks_pub_ctx = ts.context_from(stream.read())
+            if self.ckks_pub_ctx.has_secret_key():
+                raise PermissionError("A public CKKS context is required.")
+        else:
+            self.ckks_pub_ctx = load_ckks_public_context()
 
         default_cert, _ = _default_client_cert_paths(self.hospital_id)
         self.cert_serial = _read_local_cert_serial(client_cert_path or default_cert)
@@ -112,7 +128,10 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         eth_keys = ensure_hospital_eth_keys()
         node_entry = eth_keys.get("nodes", {}).get(self.hospital_id)
         cmo_entry = eth_keys.get("cmos", {}).get(self.hospital_id)
-        if not node_entry or not cmo_entry:
+        if SITE.hospital and (set(eth_keys.get("nodes", {})) != {SITE.hospital}
+                              or eth_keys.get("cmos")):
+            raise PermissionError("Provision only the hospital node key. CMO signing is independent.")
+        if not node_entry or (not SITE.hospital and not cmo_entry):
             raise PermissionError(
                 f"Local Ethereum signing keys missing for dynamically onboarded hospital '{self.hospital_id}'. "
                 "Provision node/CMO keys securely inside hospital_eth_keys.json (no fallback keys allowed)."
@@ -171,6 +190,13 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         target_epsilon = float(config.get("epsilon", self.target_epsilon))
         update_id = secrets.token_hex(12)
         init_vec = parameters_from_ndarrays(parameters)
+
+        if SITE.hospital:
+            current = self.registry.resolve_hospital_fl_identities(self.hospital_id, doctor_id=self.doctor_id)
+            if (current["head_doctor_id"] != self.head_doctor_id
+                    or current["cmo_signer_address"].lower() != self.cmo_address.lower()
+                    or current["node_address"].lower() != self.node_address.lower()):
+                raise PermissionError("Site credentials changed. Reconnect with the approved identities.")
 
         # 0. Phase 16E: Refresh eligible dataset live before EVERY round (enforces consent withdrawals!)
         consent_snapshot_hash = self._refresh_eligible_dataset()
@@ -371,7 +397,11 @@ def main():
     parser.add_argument("--approval-timeout", type=float, default=180.0, help="Seconds to wait for independent human CMO approval.")
     args = parser.parse_args()
 
-    tls = ensure_fl_tls_certs()
+    SITE.require(args.hospital_id)
+    if SITE.hospital and args.registry_db:
+        parser.error("A site worker uses its bound identity registry.")
+    # A site only receives its own client identity and the public CA.
+    tls = {"ca_cert": os.path.join(CERTS_DIR, "ca.crt")} if SITE.hospital else ensure_fl_tls_certs()
     def_cert, def_key = _default_client_cert_paths(args.hospital_id)
     cert_path = args.client_cert or def_cert
     key_path = args.client_key or def_key
@@ -406,4 +436,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with SITE.runtime_lock():
+        main()

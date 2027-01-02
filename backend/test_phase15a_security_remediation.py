@@ -185,7 +185,9 @@ def run_tests():
 
         # 12. New doctor accounts unverified by default (via create_user)
         from services.db_service import DatabaseService
+        from services.site_scope import Site
         db = DatabaseService.__new__(DatabaseService)
+        db.site = Site()  # This offline fixture bypasses DatabaseService.__init__.
         db.is_connected = False
         db.users_cache = {}
         db.users_by_id = {}

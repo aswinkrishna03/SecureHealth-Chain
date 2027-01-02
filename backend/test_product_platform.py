@@ -49,6 +49,16 @@ def test_consent_gates_training_ehr_inclusion():
             "blockchain_tx_hash": "0x" + "2" * 64,
             "qr_code_url": "/static/qrcodes/EHR-CONSENT-1.png",
         })
+        # Retrying a creation must never replace an existing chart or its history.
+        initial = mgr.get_ehr("HOSP-METRO-01", "EHR-CONSENT-1")
+        assert initial and initial["diagnosis"] == "Screening"
+        try:
+            mgr.save_ehr("HOSP-METRO-01", {**initial, "diagnosis": "Duplicate"})
+            raise AssertionError("Duplicate record ID was accepted")
+        except sqlite3.IntegrityError:
+            pass
+        assert mgr.get_ehr("HOSP-METRO-01", "EHR-CONSENT-1")["diagnosis"] == "Screening"
+        assert len(mgr.get_ehr_versions("HOSP-METRO-01", "EHR-CONSENT-1")) == 1
         _, _, br_no_consent = mgr.load_local_training_matrix("HOSP-METRO-01")
         assert br_no_consent["labeled_ehr_samples"] == base_br["labeled_ehr_samples"], "Unconsented EHR leaked into training!"
 
@@ -86,7 +96,7 @@ def test_break_glass_emergency_access():
 def test_encrypted_backup_and_restore():
     with tempfile.TemporaryDirectory() as td:
         mgr = HospitalDatabaseManager(root_dir=td)
-        src_db = mgr.db_path("HOSP-METRO-01")
+        src_db = mgr.ensure_hospital_db("HOSP-METRO-01")
         bak_file = os.path.join(td, "metro.shbak")
         restored_db = os.path.join(td, "metro.restored.db")
         key = "StrongTestBackupKey-2026!"

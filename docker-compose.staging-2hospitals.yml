@@ -11,7 +11,7 @@ services:
   clamav:
     image: clamav/clamav:stable
     restart: unless-stopped
-    networks: [hospital_a_net, hospital_b_net]
+    networks: [hospital_a_net, hospital_b_net, scanner_net]
     healthcheck:
       test: ["CMD", "clamdcheck"]
       interval: 30s
@@ -23,6 +23,8 @@ services:
     restart: unless-stopped
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     volumes:
       - mysql_staging_data:/var/lib/mysql
@@ -36,8 +38,19 @@ services:
   central:
     build: { context: ., dockerfile: Dockerfile }
     restart: unless-stopped
-    env_file: .env
     environment:
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      GANACHE_URL: ${GANACHE_URL:?Set a container-reachable registry RPC URL}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      TRUST_PROXY: "1"
       SHC_ENV: staging
       SECUREHEALTH_ENV: staging
       ENABLE_DEMO_SEED: "0"
@@ -45,6 +58,7 @@ services:
       ALLOW_DEV_MNEMONIC: "0"
       ALLOW_DEV_CMO_AUTOSIGN: "0"
       SECUREHEALTH_ENABLE_TAMPER_DEMO: "false"
+      SERVER_HOST: "0.0.0.0"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       CLAMAV_HOST: clamav
@@ -62,8 +76,10 @@ services:
       - shared_ca_pub:/app/fl_core/public:ro
       - central_tls:/app/fl_core/certs:ro
       - global_models:/app/fl_core/models
+      - central_staging_data:/app/backend/data
+      - central_staging_data_qr:/app/backend/static/qrcodes
       - central_keystore:/app/backend/data/keystore
-    networks: [central_net, fl_net]
+    networks: [central_net, fl_net, scanner_net]
     read_only: false
     security_opt: ["no-new-privileges:true"]
 
@@ -134,6 +150,8 @@ services:
     networks: [central_net]
 
 volumes:
+  central_staging_data:
+  central_staging_data_qr:
   mysql_staging_data:
   central_keystore:
   central_tls:
@@ -148,6 +166,8 @@ volumes:
   hosp_b_identity:
 
 networks:
+  scanner_net:
+    internal: true
   central_net:
   fl_net:
   hospital_a_net:

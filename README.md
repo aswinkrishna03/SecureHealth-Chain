@@ -6,6 +6,12 @@
 
 ---
 
+## Single-hospital staging
+
+See [Phase 1 hospital isolation and enrollment](docs/SITE_DEPLOYMENT.md) for the opt-in, new-volume workflow, test commands and release limits. Existing installations stay in their current mode. Do not point site provisioning at an existing hospital or a shared schema.
+
+See [Phase 2 clinical writes and recovery](docs/PHASE2_RECOVERY.md) for retry-safe submissions, the administrator queue and encrypted backup drills. Restored sites remain quarantined pending independent review.
+
 ## 1. Grounding in Recent Research (The EPP-BCFL Paper)
 
 This project is directly designed and implemented around the breakthrough research publication:
@@ -96,39 +102,47 @@ This project is directly designed and implemented around the breakthrough resear
 
 ---
 
-## 4. Quick Start & Execution Guide
+## 4. Fresh Device Quickstart
 
-### Prerequisites
-1. **Python 3.10+** (installed with `pip`)
-2. **Node.js & npm** (installed)
-3. **Ganache** (`npm install -g ganache` or Ganache GUI)
-4. **MySQL / MariaDB** (e.g. XAMPP, WAMP, or standalone MySQL service)
+Read the [production readiness review](docs/PRODUCTION_READINESS.md) for deployment prerequisites, tested device sizes and open release criteria.
 
----
+Use a clean clone and a private **development** database. Keep patient data out of this setup. Python serves the portal from `backend/static`.
 
-### Step 1: Start Live Ethereum Ganache Blockchain
-Run the provided startup batch script from the project root:
-```cmd
-blockchain\start_ganache.bat
-```
-*This starts a local Ethereum blockchain on `127.0.0.1:7545` with the deterministic mnemonic and 10 pre-funded accounts (1000 ETH each).*
+1. Install Python 3.11+ with pip, Node.js and npm, Ganache (`npm install -g ganache`), and a local MySQL server. Python 3.11 is the tested version. Check TenSEAL wheel availability for your OS and CPU.
+2. In a virtual environment at the repository root, run `python -m pip install -r backend/requirements.txt`. Preview setup and create your local configuration using one of these wrappers.
 
----
+**Windows PowerShell**
 
-### Step 2: Install Python Dependencies
-```cmd
-pip install -r backend/requirements.txt
+```powershell
+.\scripts\setup.ps1 --dry-run
+.\scripts\setup.ps1 --skip-mysql --skip-ganache
 ```
 
----
+**macOS and Linux**
 
-### Step 3 — Run the local portal with synthetic data
+```sh
+sh scripts/setup.sh --dry-run
+sh scripts/setup.sh --skip-mysql --skip-ganache
+```
+
+The wrappers call `scripts/bootstrap_dev.py`. The `--dry-run` option previews changes. The `--check-only` option exits 1 for incomplete checks. Both modes avoid project and database writes. Local connections are checked unless skipped. Unsafe settings stop setup with exit 2. Never use this tool for staging or production.
+
+3. Review the generated `.env` privately. Keep both modes set to `development` and leave demo seeding, mnemonic and CMO autosigning disabled. Set `MYSQL_HOST` to loopback and configure `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER` and `MYSQL_PASSWORD` for a dedicated schema account. Grant schema-scoped privileges including CREATE and ALTER for service initialization. Existing files are preserved. `backend/.env` takes precedence over the root file and shell variables override file values. Restore the original keys and configuration for existing installations.
+4. Start loopback Ganache with private development accounts and persistent storage. Set `GANACHE_URL` (default `http://127.0.0.1:7545`). On a **new** chain, deploy the Solidity registry from `blockchain/contracts/SecureHealthRegistry.sol` using the matching `blockchain/build/SecureHealthRegistry.abi` and `.bin` artifacts. Verify deployment receipt status 1 and contract code. Configure `blockchain/build/deployed_contract.json` locally with the resulting `contractAddress`, `deployer`, `chainId` and `abi`. Preserve existing deployment history and keep machine-specific changes out of commits. The legacy `deploy_to_ganache.py` registers example institutions, so avoid it on an unseeded network.
+5. Run `python scripts/bootstrap_dev.py` and then `python scripts/bootstrap_dev.py --check-only`. Setup creates missing tables from `backend/schema.sql`, CA/server credentials, four development hospital client pairs and separated CKKS contexts. Restore incomplete sets from backup. The hospital dry-run and identity checks use a temporary registry snapshot with public address metadata and read-only MySQL queries. Setup never registers hospitals, sends transactions or creates accounts.
+6. Only on a **new empty database**, privately set `BOOTSTRAP_ADMIN_EMAIL` and a strong unique `BOOTSTRAP_ADMIN_PASSWORD` in the server process environment. Start `python backend/server.py`. After the account is persisted, remove both variables and restart. Never point these settings at an existing account. Open http://127.0.0.1:5000. The `/api/health` endpoint checks liveness. The `/api/readiness` endpoint can return 503 until the database, registry, Flower TLS files and a hash-checked global research model are available.
+7. `SERVER_HOST` defaults to `127.0.0.1`. Central containers bind to `0.0.0.0` inside Docker so Nginx can reach `central:5000`. Keep laptop runs on loopback. See `python scripts/local_https_proxy.py --help` for local TLS options.
+
+Git ignores `.env`, `.env.local`, `backend/data/` (databases, reports, backups and keystores), `backend/static/qrcodes/`, `fl_core/certs/`, local model archives, `deploy/tls/` and `mission-window/`. Ignore rules do not untrack existing files. See [known limitations](docs/KNOWN_LIMITATIONS.md) before deployment.
+
+### Optional isolated demo
 
 Use an isolated local checkout and disposable database. The commands below are for Windows Command Prompt. The test credentials are enabled only by explicit development settings. See [portal setup](docs/PORTAL.md) for the staging and production requirements.
 
 ```cmd
 set SHC_ENV=development
 set SECUREHEALTH_ENV=development
+set DISABLE_DEMO_SEED=0
 set ENABLE_DEMO_SEED=1
 set ALLOW_DEV_MNEMONIC=1
 python backend/server.py
@@ -142,7 +156,7 @@ Open http://127.0.0.1:5000 in a browser. Demo accounts follow.
 
 ---
 
-### Step 4: Run the Complete E2E Integration Test Suite
+### Integration tests
 To verify live on-chain transactions, smart contract execution, DP-SGD edge training, and FedAvg aggregation:
 ```cmd
 python backend/test_blockchain_fl_e2e.py

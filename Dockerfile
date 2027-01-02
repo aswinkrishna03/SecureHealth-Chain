@@ -16,7 +16,8 @@ COPY fl_core ./fl_core
 COPY blockchain/build ./blockchain/build
 
 # Run as non-root user
-RUN useradd -m -r securehealth && chown -R securehealth:securehealth /app
+RUN mkdir -p /app/backend/data/keystore /app/backend/data/hospitals /app/backend/static/qrcodes /app/fl_core/models /app/fl_core/certs \
+    && useradd -m -r securehealth && chown -R securehealth:securehealth /app
 USER securehealth
 
 EXPOSE 5000 8085

@@ -8,6 +8,8 @@ services:
     restart: unless-stopped
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     volumes:
       - mysql_data:/var/lib/mysql
@@ -24,8 +26,29 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    env_file: .env
     environment:
+      MYSQL_USER: ${SHC_MYSQL_USER:-securehealth_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a dedicated MySQL app password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-securehealth_db}
+      GANACHE_URL: ${GANACHE_URL:?Set a container-reachable registry RPC URL}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      SHC_ENV: ${SHC_ENV:-production}
+      SECUREHEALTH_ENV: ${SECUREHEALTH_ENV:-production}
+      FORCE_HTTPS: ${FORCE_HTTPS:-1}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      KMS_MASTER_KEK: ${KMS_MASTER_KEK:?Provide KMS_MASTER_KEK}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?Provide MFA_ENCRYPTION_KEY}
+      CLAMAV_HOST: ${CLAMAV_HOST:-}
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+      REQUIRE_CLAMAV: ${REQUIRE_CLAMAV:-0}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      SERVER_HOST: "0.0.0.0"
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       DISABLE_DEMO_SEED: "1"
@@ -37,6 +60,8 @@ services:
     volumes:
       - fl_certs:/app/fl_core/certs:ro
       - global_models:/app/fl_core/models
+      - central_data:/app/backend/data
+      - central_data_qr:/app/backend/static/qrcodes
     networks:
       - central_net
       - fl_transport_net
@@ -86,6 +111,8 @@ services:
     profiles: ["fl-nodes"]
 
 volumes:
+  central_data:
+  central_data_qr:
   mysql_data:
   fl_certs:
   global_models:

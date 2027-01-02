@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <title>SecureHealth Chain - Federated Learning & Blockchain EHR Platform</title>
     <link rel="stylesheet" href="/static/utilities.css">
     <link rel="stylesheet" href="/static/portal.css">
@@ -119,11 +119,17 @@
                 </div>
                 <div>
                     <label for="reg-hospital" class="block text-xs font-medium text-slate-300 mb-1">Hospital</label>
-                    <select id="reg-hospital" required class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition">
+                    <select id="reg-hospital" aria-describedby="directory-status" required class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl px-3.5 py-2 text-white text-sm focus:outline-none transition">
                         <option value="">Select your registered hospital…</option>
                     </select>
+                    <p id="directory-status" role="status" class="text-sm text-slate-400 mt-2"></p>
                 </div>
                 <div>
+                    <div id="invitation-field" class="hidden">
+                        <label for="reg-invitation" class="block text-xs font-medium mb-1">Hospital invitation code</label>
+                        <input id="reg-invitation" type="password" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="43" class="w-full rounded-xl px-3.5 py-2 text-sm">
+                        <p class="text-xs mt-1 mb-2">Use the code and email confirmed by your hospital.</p>
+                    </div>
                     <label for="reg-password" class="block text-xs font-medium text-slate-300 mb-1">Password</label>
                     <div class="relative">
                         <input id="reg-password" type="password" required minlength="10" data-input="updatePasswordStrength1"  autocomplete="new-password" placeholder="10+ chars, upper, lower & number" class="w-full bg-[#0D1524] border border-[#1E2C48] focus:border-[#0381FE] focus:ring-1 focus:ring-[#0381FE] rounded-xl pl-3.5 pr-11 py-2 text-white text-sm focus:outline-none transition" />
@@ -151,7 +157,7 @@
         </div>
     </div>
     <button id="shade" aria-label="Close navigation" data-click="toggleMenu1" ></button>
-    <header class="appbar"><button class="icon menu" aria-label="Toggle navigation" aria-controls="rail" data-click="toggleMenu2" ><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-menu" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"></line><line x1="4" x2="20" y1="6" y2="6"></line><line x1="4" x2="20" y1="18" y2="18"></line></svg></button>
+    <header class="appbar"><button class="icon menu" aria-label="Toggle navigation" aria-controls="rail" aria-expanded="false" data-click="toggleMenu2" ><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-menu" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"></line><line x1="4" x2="20" y1="6" y2="6"></line><line x1="4" x2="20" y1="18" y2="18"></line></svg></button>
         <div class="location"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-hospital" aria-hidden="true"><path d="M12 6v4"></path><path d="M14 14h-4"></path><path d="M14 18h-4"></path><path d="M14 8h-4"></path><path d="M18 12h2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h2"></path><path d="M18 22V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v18"></path></svg><span id="facility"></span></div>
         <div class="telemetry">
                 <div id="db-status-pill" class="hidden lg:flex items-center gap-1.5 text-[11px] text-slate-400 px-2 py-1 rounded-md bg-slate-900/80 border border-slate-800" title="Database Status">
@@ -166,7 +172,7 @@
         <button class="icon" id="theme" aria-label="Switch color theme"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg></button>
         <button class="account" data-click="openSecurityModal1"  aria-label="Account security"><span id="initials"></span><span><strong id="signed-in-user"></strong><small id="role"></small></span></button>
     </header>
-    <nav id="rail" aria-label="Primary"><div class="brand"><svg viewBox="0 0 44 44" width="40" height="40" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#00786e"/><path d="M17 9h10v8h8v10h-8v8H17v-8H9V17h8Z" fill="white"/><path d="M6 22h10l3-5 5 11 3-6h11" stroke="#00786e" fill="none" stroke-width="2" stroke-linejoin="round"/></svg><span>SecureHealth <b>Chain</b></span></div>
+    <nav id="rail" tabindex="-1" aria-label="Primary"><div class="brand"><svg viewBox="0 0 44 44" width="40" height="40" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#00786e"/><path d="M17 9h10v8h8v10h-8v8H17v-8H9V17h8Z" fill="white"/><path d="M6 22h10l3-5 5 11 3-6h11" stroke="#00786e" fill="none" stroke-width="2" stroke-linejoin="round"/></svg><span>SecureHealth <b>Chain</b></span></div>
         <div class="links"><small>Workspace</small>
             <button data-click="showTab1"  id="nav-doctor" class="tab-btn py-3 border-b-2 border-[#0381FE] text-blue-400 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-folder-heart" aria-hidden="true"><path d="M11 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v1.5"></path><path d="M13.9 17.45c-1.2-1.2-1.14-2.8-.2-3.73a2.43 2.43 0 0 1 3.44 0l.36.34.34-.34a2.43 2.43 0 0 1 3.45-.01v0c.95.95 1 2.53-.2 3.74L17.5 21Z"></path></svg>Patient records</button>
             <button data-click="showTab2"  id="nav-doctor-edge-fl" class="tab-btn py-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-network" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"></rect><rect x="2" y="16" width="6" height="6" rx="1"></rect><rect x="9" y="2" width="6" height="6" rx="1"></rect><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"></path><path d="M12 12V8"></path></svg>Model training</button>
@@ -920,7 +926,7 @@
                     </div>
 
                     <div class="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-500">
-                        <span>Consensus: PoS-BFT Ganache</span>
+                        <span id="fl-ledger-network">Checking network…</span>
                         <span id="verify-timestamp">Timestamp: --</span>
                     </div>
                 </div>
@@ -1046,8 +1052,8 @@
                     <button data-click="loadAdminHospitalPanel1"  class="text-xs text-slate-300 hover:text-white border border-slate-700 bg-slate-900/70 rounded-lg px-3 py-1.5 transition">Refresh</button>
                 </div>
 
-                <div class="overflow-x-auto">
-                    <table class="w-full text-left text-xs text-slate-300">
+                <div class="overflow-x-auto inventory">
+                    <table aria-label="Hospital storage" class="w-full text-left text-xs text-slate-300">
                         <thead class="bg-[#0B1120]/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-800/90">
                             <tr>
                                 <th class="px-3 py-2 font-medium">Hospital ID</th>
@@ -1063,17 +1069,71 @@
                 </div>
 
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-800/90">
+                    <section id="anchor-panel" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" aria-labelledby="anchor-title">
+                        <h5 id="anchor-title" class="font-semibold">Record synchronization</h5>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label for="anchor-site">Hospital</label>
+                            <select id="anchor-site"></select>
+                            <button id="anchor-refresh" type="button">Refresh</button>
+                        </div>
+                        <p id="anchor-summary" role="status"></p>
+                        <p>Showing up to 100 pending or flagged versions. Check the ledger configuration before retrying.</p>
+                        <ul id="anchor-jobs"></ul>
+                    </section>
+                    <form id="site-review" data-submit="siteReview" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" autocomplete="off">
+                        <h5 class="font-semibold">Independent credential review</h5>
+                        <p id="review-summary" role="status"></p>
+                        <div class="enrollment-fields">
+                            <label>Review action
+                                <select id="review-action" required>
+                                    <option value="hospital">Verify hospital documents</option>
+                                    <option value="activate">Activate verified hospital</option>
+                                    <option value="doctor">Verify clinician and affiliation</option>
+                                    <option value="suspend">Suspend clinician</option>
+                                </select>
+                            </label>
+                            <label id="review-doctor-field" class="hidden">Clinician<select id="review-doctor"></select></label>
+                            <label>Credential expiry, local time<input id="review-expiry" type="datetime-local"></label>
+                            <label>Protected evidence reference<input id="review-evidence" maxlength="200"></label>
+                            <label class="wide">Decision reason<input id="review-reason" maxlength="300"></label>
+                        </div>
+                        <p id="review-details" class="break-all"></p>
+                        <label class="flex items-center gap-2"><input type="checkbox" required>I independently checked the supporting documentation and the selected action.</label>
+                        <button type="submit" class="bg-[#0381FE] text-white rounded-xl px-4 py-2">Record decision</button>
+                        <p id="review-result" role="status"></p>
+                    </form>
+                    <form id="patient-invites" data-submit="patientInvite" class="hidden lg:col-span-2 rounded-xl p-4 space-y-3 text-sm" autocomplete="off">
+                        <h5 class="font-semibold">Patient enrollment</h5>
+                        <p>Match the patient to a chart in your hospital system. Use its local reference only. Keep government IDs and medical information out of this form.</p>
+                        <div class="enrollment-fields">
+                            <label>Verified email<input id="invite-email" type="email" maxlength="120" required></label>
+                            <label>Local chart reference<input id="invite-chart" minlength="4" maxlength="80" pattern="[A-Za-z0-9_\-]{4,80}" required></label>
+                        </div>
+                        <label class="flex items-center gap-2"><input type="checkbox" id="invite-checked" required>I verified this patient's identity, email and chart.</label>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="submit" value="issue" class="bg-[#0381FE] text-white rounded-xl px-4 py-2">Issue 30-minute code</button>
+                            <button type="submit" value="revoke" class="rounded-xl px-4 py-2 border">Revoke code</button>
+                        </div>
+                        <p>Issuing a new code invalidates the previous code. Give it directly to the verified patient.</p>
+                        <p id="invite-result" role="status" class="break-all select-text"></p>
+                    </form>
                     <!-- Register Hospital -->
                     <form data-submit="submitRegisterHospital1"  class="bg-[#0B1120]/70 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
                         <h5 class="text-xs font-semibold text-white">Register New Hospital</h5>
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                            <input id="reg-hosp-id" type="text" required placeholder="HOSP-NEW-05" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-name" type="text" required placeholder="Hospital Name" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
-                            <input id="reg-hosp-city" type="text" placeholder="City" class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        <p>Submit institutional evidence for independent review. Use only the hospital’s public node address.</p>
+                        <div class="enrollment-fields">
+                            <label>Hospital ID<input id="reg-hosp-id" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" maxlength="64"></label>
+                            <label>City<input id="reg-hosp-city" maxlength="100"></label>
+                            <label class="wide">Hospital name<input id="reg-hosp-name" required maxlength="150"></label>
+                            <label>Legal registration no.<input id="reg-hosp-legal" required minlength="5" maxlength="31"></label>
+                            <label>Institutional licence<input id="reg-hosp-licence" required minlength="5" maxlength="31"></label>
+                            <label class="wide">Evidence document SHA-256<input id="reg-hosp-evidence" required pattern="(0x)?[0-9a-fA-F]{64}" autocomplete="off"></label>
+                            <label class="wide">Evidence reference (optional)<input id="reg-hosp-ref" maxlength="256"></label>
+                            <label class="wide">Public node address<input id="reg-hosp-node" required pattern="0x[0-9a-fA-F]{40}" autocomplete="off"></label>
                         </div>
                         <div class="flex items-center justify-between">
-                            <span id="reg-hosp-status" class="text-xs text-slate-400"></span>
-                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Register Hospital</button>
+                            <span id="reg-hosp-status" role="status" class="text-xs text-slate-400"></span>
+                            <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Submit for review</button>
                         </div>
                     </form>
 
@@ -1096,16 +1156,17 @@
                                 <option value="Endocrinologist"></option>
                                 <option value="Chief Medical Officer"></option>
                             </datalist>
-                            <input id="asn-doc-lic" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                            <input id="asn-doc-lic" required minlength="5" maxlength="31" aria-label="Medical registration number" type="text" placeholder="License No." class="bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                        </div>
+                        <div class="enrollment-fields">
+                            <label class="wide">Registration council<input id="asn-doc-council" required maxlength="120"></label>
+                            <label class="wide">Credential evidence SHA-256<input id="asn-doc-evidence" required pattern="(0x)?[0-9a-fA-F]{64}" autocomplete="off"></label>
                         </div>
                         <div class="flex items-center justify-between gap-2">
-                            <label class="inline-flex items-center gap-2 text-slate-300">
-                                <input id="asn-doc-cmo" type="checkbox" class="rounded border-slate-700 bg-[#111827]" />
-                                Assign as Head Doctor (CMO)
-                            </label>
+                            <p>CMO authorization requires a separate review and signer registration.</p>
                             <button type="submit" class="px-3.5 py-1.5 bg-[#0381FE] hover:bg-blue-600 text-white rounded-lg font-semibold transition">Add Doctor</button>
                         </div>
-                        <span id="asn-doc-status" class="block text-xs text-slate-400"></span>
+                        <span id="asn-doc-status" role="status" class="block text-xs text-slate-400"></span>
                     </form>
                 </div>
             </div>
@@ -1125,8 +1186,8 @@
                     <span id="bc-contract-addr" class="text-xs font-mono text-emerald-400 block mt-2 truncate">—</span>
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
-                    <span class="text-xs text-slate-400 block">Consensus Protocol</span>
-                    <span class="text-xs font-semibold text-purple-400 block mt-2">Lightweight PoS + BFT</span>
+                    <span class="text-xs text-slate-400 block">Ledger network</span>
+                    <span id="bc-consensus" class="text-xs font-semibold text-purple-400 block mt-2">Checking network…</span>
                 </div>
                 <div class="bg-[#121A2D] border border-[#1E2C48] p-5 rounded-2xl shadow">
                     <span class="text-xs text-slate-400 block">Ethereum Ganache Link</span>
@@ -1161,11 +1222,11 @@
     </main>
 
     <!-- Create EHR Modal -->
-    <div id="create-modal" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="create-modal" role="dialog" aria-modal="true" aria-label="Create health record" tabindex="-1" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h3 class="text-lg font-bold text-white">Create & Blockchain-Seal EHR</h3>
-                <button data-click="closeCreateModal1"  class="text-slate-400 hover:text-white">✕</button>
+                <button data-click="closeCreateModal1" aria-label="Close record form" class="text-slate-400 hover:text-white">✕</button>
             </div>
 
             <!-- Attending Doctor On-Chain Clearance Alert -->
@@ -1221,7 +1282,7 @@
     </div>
 
     <!-- QR Code Preview Modal -->
-    <div id="qr-modal" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="qr-modal" role="dialog" aria-modal="true" aria-label="Record QR code" tabindex="-1" class="hidden fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-sm w-full p-6 shadow-2xl text-center space-y-4">
             <h3 class="text-base font-bold text-white">Blockchain Cryptographic QR Code</h3>
             <div class="p-4 bg-white rounded-xl inline-block shadow-lg mx-auto">
@@ -1236,7 +1297,7 @@
     </div>
 
     <!-- Account Security Modal (Password, 2FA, Active Sessions) -->
-    <div id="security-modal" class="hidden fixed inset-0 z-[110] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+    <div id="security-modal" role="dialog" aria-modal="true" aria-label="Account security" tabindex="-1" class="hidden fixed inset-0 z-[110] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
         <div class="w-full max-w-lg bg-[#121A2D] border border-[#1E2C48] rounded-3xl p-6 shadow-2xl space-y-5 my-auto">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h2 class="text-base font-bold text-white">Account Security</h2>
@@ -1299,7 +1360,7 @@
 
 
     <!-- Doctor Patient Documents Modal (Upload & Review) -->
-    <div id="patient-docs-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="patient-docs-modal" role="dialog" aria-modal="true" aria-label="Patient documents" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="pdocs-title" class="text-sm font-semibold text-white">Patient Documents</h3>
@@ -1327,7 +1388,7 @@
     </div>
 
     <!-- Edit EHR Record Modal -->
-    <div id="edit-ehr-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="edit-ehr-modal" role="dialog" aria-modal="true" aria-label="Edit health record" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-md bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="edit-ehr-title" class="text-sm font-semibold text-white">Update Record</h3>
@@ -1355,7 +1416,8 @@
                 </div>
                 <div>
                     <label for="edit-ehr-note" class="block text-slate-400 mb-1">Change Note</label>
-                    <input id="edit-ehr-note" type="text" placeholder="Reason for revision" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
+                    <label class="hidden" id="confirm-revision-field"><input id="confirm-revision" type="checkbox"> I reviewed this correction and its reason.</label>
+                    <input id="edit-ehr-note" type="text" maxlength="500" placeholder="Reason for revision" class="w-full bg-[#0B1120] border border-slate-800 rounded-lg px-3 py-2 text-white focus:border-[#0381FE] focus:outline-none" />
                 </div>
                 <span id="edit-ehr-status" class="block text-xs text-slate-400"></span>
                 <div class="flex justify-end gap-2 pt-1">
@@ -1367,7 +1429,7 @@
     </div>
 
     <!-- EHR Version History Modal -->
-    <div id="ehr-history-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="ehr-history-modal" role="dialog" aria-modal="true" aria-label="Record history" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h3 id="hist-ehr-title" class="text-sm font-semibold text-white">Version History</h3>
@@ -1378,7 +1440,7 @@
     </div>
 
     <!-- HL7 FHIR R4 Import Modal (Doctor Only) -->
-    <div id="fhir-import-modal" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="fhir-import-modal" role="dialog" aria-modal="true" aria-label="Import FHIR record" tabindex="-1" class="hidden fixed inset-0 z-[115] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="w-full max-w-lg bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <div>
@@ -1410,7 +1472,7 @@
     </div>
 
     <!-- Global Model Update Review Modal -->
-    <div id="modal-global-model-update" class="fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+    <div id="modal-global-model-update" role="dialog" aria-modal="true" aria-label="Research model update" tabindex="-1" class="fixed inset-0 bg-[#0A0F1D]/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
         <div class="bg-[#121A2D] border border-[#1E2C48] rounded-3xl max-w-2xl w-full p-6 shadow-2xl space-y-5">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div class="flex items-center gap-2">
@@ -1420,7 +1482,7 @@
                         <p class="text-xs text-slate-400">Federated Intelligence Upgrade · EPP-BCFL Protocol</p>
                     </div>
                 </div>
-                <button data-click="closeGlobalModelModal1"  class="text-slate-400 hover:text-white text-xl font-bold">&times;</button>
+                <button data-click="closeGlobalModelModal1" aria-label="Close model update" class="text-slate-400 hover:text-white text-xl font-bold">&times;</button>
             </div>
 
             <!-- Before vs After Growth Grid -->
