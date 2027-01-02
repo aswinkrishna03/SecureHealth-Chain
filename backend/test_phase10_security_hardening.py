@@ -35,6 +35,8 @@ class Phase10SecurityHardeningTests(unittest.TestCase):
         report = security_route_audit.run_audit()
         self.assertTrue(report["clean"], json.dumps(report, indent=2))
         self.assertGreater(report["files_scanned"], 40)
+        self.assertGreater(report["api_routes_checked"], 80)
+        self.assertEqual(report["unauthenticated_api_routes"], [])
 
     def test_per_route_api_rate_limiter(self):
         rl = APIRateLimiter()

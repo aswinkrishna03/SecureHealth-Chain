@@ -29,10 +29,86 @@ PUBLIC_API_PREFIXES = (
     "/api/auth/logout",
     "/api/auth/forgot-password",
     "/api/auth/reset-password",
-    "/api/auth/mfa",
+    "/api/auth/mfa/verify",
+    "/api/auth/mfa-verify",
+    "/api/auth/mfa/login",
     "/api/auth/me",
     "/api/hospitals/public",
+    "/api/site/",
 )
+
+
+def _extract_api_paths_from_test(test_node: ast.AST) -> List[str]:
+    paths: List[str] = []
+    if isinstance(test_node, ast.Compare):
+        if isinstance(test_node.left, ast.Name) and test_node.left.id == "path":
+            for op, comp in zip(test_node.ops, test_node.comparators):
+                if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str) and comp.value.startswith("/api/"):
+                    paths.append(comp.value)
+                elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in comp.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.startswith("/api/"):
+                            paths.append(elt.value)
+    elif isinstance(test_node, ast.Call) and isinstance(test_node.func, ast.Attribute) and test_node.func.attr == "startswith":
+        if isinstance(test_node.func.value, ast.Name) and test_node.func.value.id == "path":
+            if test_node.args and isinstance(test_node.args[0], ast.Constant) and isinstance(test_node.args[0].value, str):
+                if test_node.args[0].value.startswith("/api/"):
+                    paths.append(test_node.args[0].value)
+    return paths
+
+
+def _branch_checks_auth(body_nodes: List[ast.stmt]) -> bool:
+    auth_calls = {"require_role", "authenticated_user", "anchor_admin"}
+    for stmt in body_nodes:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in auth_calls:
+                return True
+    return False
+
+
+def _audit_server_routes(server_path: str) -> Dict[str, Any]:
+    with open(server_path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename="backend/server.py")
+    unauth: List[Dict[str, Any]] = []
+    checked = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in ("handle_get", "handle_post"):
+            for stmt in node.body:
+                if isinstance(stmt, ast.If):
+                    paths = _extract_api_paths_from_test(stmt.test)
+                    if not paths:
+                        continue
+                    checked += len(paths)
+                    non_public = [
+                        p for p in paths
+                        if not any(p == pub or p.startswith(pub) for pub in PUBLIC_API_PREFIXES)
+                    ]
+                    if non_public and not _branch_checks_auth(stmt.body):
+                        # Ignore short guard branches that only reject invalid strict-site requests (403/400)
+                        has_403_only = any(
+                            isinstance(s, ast.Call)
+                            and isinstance(s.func, ast.Attribute)
+                            and s.func.attr == "send_json"
+                            and s.args
+                            and isinstance(s.args[0], ast.Constant)
+                            and s.args[0].value in (400, 403, 410)
+                            for st in stmt.body for s in ast.walk(st)
+                        ) and not any(
+                            isinstance(s, ast.Call)
+                            and isinstance(s.func, ast.Attribute)
+                            and s.func.attr == "send_json"
+                            and s.args
+                            and isinstance(s.args[0], ast.Constant)
+                            and s.args[0].value in (200, 201)
+                            for st in stmt.body for s in ast.walk(st)
+                        )
+                        if not has_403_only:
+                            unauth.append({
+                                "method": node.name,
+                                "line": stmt.lineno,
+                                "paths": non_public,
+                            })
+    return {"checked": checked, "unauthenticated": unauth}
 
 
 def _scan_file_ast(path: str) -> Dict[str, List[Dict[str, Any]]]:
@@ -127,12 +203,16 @@ def run_audit() -> Dict[str, Any]:
                 all_dupes.extend(res["dupes"])
                 all_broken.extend(res["broken_self"])
 
+    route_audit = _audit_server_routes(os.path.join(ROOT, "backend", "server.py"))
+    unauth_routes = route_audit["unauthenticated"]
     return {
         "files_scanned": scanned,
+        "api_routes_checked": route_audit["checked"],
         "dangerous_patterns": all_findings,
         "duplicate_class_members": all_dupes,
         "broken_self_calls": all_broken,
-        "clean": not (all_findings or all_dupes or all_broken),
+        "unauthenticated_api_routes": unauth_routes,
+        "clean": not (all_findings or all_dupes or all_broken or unauth_routes),
         "disclaimer": "Automated static AST audit only — does not replace human OWASP ASVS pentesting.",
     }
 
