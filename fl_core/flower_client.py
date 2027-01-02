@@ -47,6 +47,7 @@ from common import (
     train_local_dp_logistic,
 )
 from mtls_transport import start_mtls_flower_client
+from zkp_fedavg import commit_hospital_update, verify_fedavg_zkp
 from services.site_scope import Site
 
 SITE = Site.from_env(os.environ)
@@ -332,8 +333,18 @@ class HospitalFlowerClient(fl.client.NumPyClient):
         )
 
         ct_array = np.frombuffer(ct_bytes, dtype=np.uint8).copy()
+        # Zero-knowledge Pedersen commitment over local DP-noised parameters (perfectly hiding;
+        # secret blindings stay strictly inside this hospital process, NEVER sent to Central!)
+        import json as _json
+        zkp_bundle, zkp_blindings = commit_hospital_update(
+            self.hospital_id, trained["params"], int(len(self.y_train))
+        )
+        self._last_zkp_blindings = zkp_blindings
+        self._last_zkp_bundle = zkp_bundle
+
         fit_metrics = {
             "hospital_id": self.hospital_id,
+            "zkp_commitment_json": _json.dumps(zkp_bundle, separators=(",", ":")),
             "doctor_id": self.doctor_id,
             "head_doctor_id": self.head_doctor_id,
             "node_address": self.node_address,
@@ -381,6 +392,35 @@ class HospitalFlowerClient(fl.client.NumPyClient):
                 "global_hash_verified": False,
                 "adoption_decision": "REJECTED_CHAIN_MISMATCH",
             }
+        # Phase 11: Verify real secp256k1 Pedersen + Schnorr ZKP when present (or fail closed when REQUIRE_ZKP=1)
+        require_zkp = os.getenv("REQUIRE_ZKP", "0").strip().lower() in ("1", "true", "yes")
+        zkp_proof_raw = str(config.get("zkp_proof_json", "") or "").strip()
+        zkp_bundles_raw = str(config.get("zkp_hospital_bundles_json", "") or "").strip()
+        zkp_verified = None
+        if zkp_proof_raw or zkp_bundles_raw or require_zkp:
+            import json as _json
+            try:
+                if not zkp_proof_raw or not zkp_bundles_raw:
+                    raise ValueError("Missing ZKP proof or hospital commitment bundles.")
+                zkp_res = verify_fedavg_zkp(
+                    _json.loads(zkp_proof_raw),
+                    _json.loads(zkp_bundles_raw),
+                    candidate_weights=vec,
+                )
+            except Exception as exc:
+                zkp_res = {"valid": False, "reason": str(exc)}
+            if not zkp_res.get("valid"):
+                metrics = evaluate_parameters(self.x_val, self.y_val, vec)
+                return float(metrics["loss"]), int(len(self.y_val)), {
+                    "hospital_id": self.hospital_id,
+                    "accuracy": float(metrics["accuracy"]),
+                    "roc_auc": float(metrics["roc_auc"] or 0.0),
+                    "f1_score": float(metrics["f1_score"]),
+                    "global_hash_verified": False,
+                    "zkp_verified": False,
+                    "adoption_decision": "REJECTED_ZKP_INVALID",
+                }
+            zkp_verified = True
         # Phase 16G: Evaluate candidate locally BEFORE promoting to active model!
         decision = hospital_db_manager.evaluate_and_promote_candidate_model(
             self.hospital_id,
@@ -399,6 +439,7 @@ class HospitalFlowerClient(fl.client.NumPyClient):
             "roc_auc": float(metrics["roc_auc"] or 0.0),
             "f1_score": float(metrics["f1_score"]),
             "global_hash_verified": bool(decision.get("adopted")),
+            "zkp_verified": zkp_verified,
             "adoption_decision": str(decision.get("decision")),
         }
 

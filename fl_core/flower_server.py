@@ -136,6 +136,7 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
         self.round_history: List[Dict] = []
         self.last_global_params: Optional[np.ndarray] = None
         self.last_global_meta: Dict = {}
+        self.last_zkp_commitments: List[Dict[str, Any]] = []
         self.last_error: Optional[str] = None
         self._model_version_counter: int = 0
 
@@ -165,6 +166,12 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
             eval_ins.config["global_model_hash"] = self.last_global_meta.get("global_model_hash", "")
             eval_ins.config["global_tx_hash"] = str(self.last_global_meta.get("blockchain_tx_hash", ""))
             eval_ins.config["global_block"] = int(self.last_global_meta.get("blockchain_block") or 0)
+            if self.last_global_meta.get("zkp_proof_json"):
+                eval_ins.config["zkp_proof_json"] = str(self.last_global_meta["zkp_proof_json"])
+            if self.last_global_meta.get("zkp_hospital_bundles"):
+                eval_ins.config["zkp_hospital_bundles_json"] = json.dumps(
+                    self.last_global_meta["zkp_hospital_bundles"], separators=(",", ":")
+                )
             enriched.append((client, eval_ins))
         return enriched
 
@@ -173,8 +180,10 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
     ) -> Tuple[List[Tuple[int, bytes]], List[str], List[Dict]]:
         encrypted_items: List[Tuple[int, bytes]] = []
         accepted_hospitals: List[str] = []
+        zkp_bundles: List[Dict[str, Any]] = []
         seen_hospitals = set()
         rejected: List[Dict] = []
+        require_zkp = os.getenv("REQUIRE_ZKP", "0").strip().lower() in ("1", "true", "yes")
 
         chain_id = blockchain_ledger.get_chain_id()
         contract_addr = blockchain_ledger.contract_address or ""
@@ -367,11 +376,36 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
                     _reject(replay_res.get("reason", "replayed or expired update"))
                     continue
 
+            zkp_raw = str(metrics.get("zkp_commitment_json", "") or "").strip()
+            parsed_zkp = None
+            if zkp_raw:
+                try:
+                    cand_zkp = json.loads(zkp_raw)
+                    if (
+                        isinstance(cand_zkp, dict)
+                        and cand_zkp.get("hospital_id") == hid
+                        and int(cand_zkp.get("num_params", 0)) == NUM_PARAMS
+                        and isinstance(cand_zkp.get("commitments"), list)
+                        and len(cand_zkp["commitments"]) == NUM_PARAMS
+                    ):
+                        parsed_zkp = cand_zkp
+                    else:
+                        raise ValueError("malformed ZKP commitment bundle")
+                except Exception as exc:
+                    _reject(f"invalid ZKP commitment: {exc}")
+                    continue
+            elif require_zkp:
+                _reject("missing required Pedersen ZKP commitment (REQUIRE_ZKP=1)")
+                continue
+
             seen_hospitals.add(hid)
             accepted_hospitals.append(hid)
             encrypted_items.append((int(fit_res.num_examples), ct_bytes))
+            if parsed_zkp is not None:
+                zkp_bundles.append(parsed_zkp)
             print(f"[Flower Gate] R#{server_round} ACCEPTED {hid} (update={update_id[:10]}..., node={expected_node[:10]}..., CMO={expected_cmo[:10]}..., CKKS={len(ct_bytes)}B)")
 
+        self.last_zkp_commitments = zkp_bundles
         return encrypted_items, accepted_hospitals, rejected
 
     def aggregate_fit(
@@ -463,6 +497,8 @@ class StrictVerifiedCKKSFedAvg(fl.server.strategy.FedAvg):
             "on_chain": True,
             "total_weight": total_weight,
             "validation": val_check,
+            "zkp_commitments_count": len(self.last_zkp_commitments),
+            "zkp_hospital_bundles": list(self.last_zkp_commitments),
             "ckks_total_bytes": sum(len(ct) for _, ct in encrypted_items),
         }
         self.last_global_meta = meta

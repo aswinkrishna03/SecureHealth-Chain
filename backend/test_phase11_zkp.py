@@ -73,6 +73,18 @@ class Phase11ZKPTests(unittest.TestCase):
         r5 = zkp_fedavg.verify_fedavg_zkp(proof, bad_bundles)
         self.assertFalse(r5["valid"])
 
+    def test_flower_client_and_server_zkp_wiring(self):
+        with open(os.path.join(ROOT, "fl_core", "flower_client.py"), "r", encoding="utf-8") as f:
+            fc = f.read()
+        self.assertIn("commit_hospital_update(", fc)
+        self.assertIn("zkp_commitment_json", fc)
+        self.assertIn("REJECTED_ZKP_INVALID", fc)
+        with open(os.path.join(ROOT, "fl_core", "flower_server.py"), "r", encoding="utf-8") as f:
+            fs = f.read()
+        self.assertIn("zkp_hospital_bundles_json", fs)
+        self.assertIn("self.last_zkp_commitments", fs)
+        self.assertIn("REQUIRE_ZKP", fs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
